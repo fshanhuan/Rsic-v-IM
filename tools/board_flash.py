@@ -69,6 +69,12 @@ def tcl_quote(path):
     return '"%s"' % p
 
 
+PS7_INIT = None  # 可选：ps7_init.tcl 路径，由 --ps7-init 设置。
+# 为什么需要它：JTAG 下载只写 PS 内存，**不会跑 ps7_init**，所以 MIO48/49（UART1 TX/RX）
+# 不会被复用成 UART 功能 —— 固件把字节写进 TX FIFO，引脚上没有任何波形（实测 FIFO 满、SR=TXFULL、
+# 串口 0 字节）。ps7_init 负责 MIO/时钟/DDR；ps7_post_config 负责 PL 重配后重开 level shifter。
+
+
 def build_tcl(bit, elf, banner_note=True):
     """生成完整 Tcl 脚本（字符串）。四步 + 每步 echo，便于看日志断点。"""
     bit_q = tcl_quote(bit)
@@ -83,20 +89,41 @@ def build_tcl(bit, elf, banner_note=True):
         "set bit_file %s" % bit_q,
         "set elf_file %s" % elf_q,
         "",
+        "# xsdb in file/batch mode does NOT auto-connect; without this every",
+        "# hardware command fails with 'Invalid target. Use connect'.",
+        "connect",
+        "after 400",
+        "",
+        'puts "board_flash: 0/4 select APU"',
+        'targets -set -filter {name =~ "APU*"}',
+        "",
         'puts "board_flash: 1/4 rst -system"',
         "rst -system",
+        "after 800",
+        'targets -set -filter {name =~ "APU*"}',
         "",
         'puts "board_flash: 2/4 fpga -file $bit_file"',
         "fpga -file $bit_file",
         "",
         'puts "board_flash: 3/4 dow $elf_file"',
+        'targets -set -filter {name =~ "ARM*#0"}',
         "dow $elf_file",
         "",
         'puts "board_flash: 4/4 con"',
+        'targets -set -filter {name =~ "ARM*#0"}',
         "con",
         "",
         'puts "board_flash: done (bit+elf downloaded, waiting for UART banner)"',
     ]
+    if PS7_INIT:
+        at = lines.index('puts "board_flash: 3/4 dow $elf_file"')
+        lines[at:at] = [
+            'puts "board_flash: 2.5/4 ps7_init (MIO/clock/DDR) + ps7_post_config"',
+            "source %s" % tcl_quote(PS7_INIT),
+            "ps7_init",
+            "ps7_post_config",
+            "",
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -613,6 +640,9 @@ def parse_args(argv=None):
     p.add_argument("--xsdb", default=DEFAULT_XSDB, help="xsdb.bat 路径")
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--timeout", type=float, default=30.0, help="banner 超时（秒）")
+    p.add_argument("--ps7-init", dest="ps7_init", default=None,
+                   help="ps7_init.tcl 路径：JTAG 下载不会跑它，而它负责 MIO48/49(UART1)/时钟/DDR；"
+                        "不给则 UART1 TX 不出引脚")
     p.add_argument("--xsdb-timeout", type=float, default=180.0, help="xsdb 进程超时")
     p.add_argument("--expect", default=DEFAULT_BANNER,
                    help="banner 正则，默认 %s" % DEFAULT_BANNER)
@@ -626,8 +656,10 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    global PS7_INIT
     force_utf8_stdio()
     args = parse_args(argv)
+    PS7_INIT = os.path.abspath(args.ps7_init) if args.ps7_init else None
     if args.selftest:
         return selftest(args)
     if args.com == "" and not args.dry:

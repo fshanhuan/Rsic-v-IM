@@ -91,7 +91,7 @@ for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
             puts "                  \[-top <module>\] \[-part <part>\] \[-jobs <n>\]"
             puts "                  \[-out <dir>\] \[-xdc <file>\] \[-bdname <name>\]"
             puts "  -srcset axil  只加 board/axil_slave.sv（默认，首次综合最快）"
-            puts "  -srcset core  rtl/ 全部 + board/ 的 board_top 依赖集（真记录仪）"
+            puts "  -srcset core  rtl/*.sv 全部 + board/*.sv 全部（排除 tb_*.sv / rec_mmio_11-22.sv / MDU.sv）"
             puts "  -srcset all   rtl/ + board/ 全部（最慢，找东西时用）"
             puts "  -stage  bd    只建工程 + BD + validate（不综合）"
             exit 0
@@ -139,16 +139,18 @@ puts "================================================================"
 #          空壳的 m_* 侧用常量钉成"当拍授权 + 读回 0xDEADBEEF"，
 #          于是 PS 能立刻验证「M_AXI_GP0 → 互连 → AXI-Lite 从口」这条通路。
 #          一个文件 → 首次综合 1~2 分钟，最适合 B1' 的第一步。
-#   core : rtl/ 的 22 个**模块**文件（`para.sv` / `soc_map.sv` 是 include-only，
-#          带 `ifndef` 守卫、被别人 `include`，不能当编译单元加进来 ——
-#          它们走下面的 include_dirs）+ board/ 里 board_top 的直接依赖（见下）。
-#          BD 的从口换成 **board_top_ps_rec** 的 IP（两个 AXI-Lite 从口：
-#          DRAM 0x4000_0000 / 记录仪 MMIO 0x4001_0000），这就是 v1 的目标形态。
-#          依赖集是照 board_top.sv / board_top_ps_rec.sv 的例化清单数出来的
-#          （soc_bus / myCPU / uart_rx / boot_loader / sync_mem_dp / uart_tx /
-#            plic_lite / sync_mem / axil_slave / ps_ctrl / dram_shared /
-#            rec_mmio / xadc_sampler）。**故意不列**的是 HDMI/I2C/显示/扫描器
-#          那一堆 —— v1 不做，列进来只会让综合变慢。
+#   core : **rtl/*.sv 全部 + board/*.sv 全部**（glob 取，不手工数清单），
+#          只排除三类：
+#            board/tb_*.sv            测试台，有 initial/仿真构造，不进综合
+#            board/rec_mmio_11-22.sv  旧副本，模块名与 rec_mmio.sv 同名（会撞车）
+#            rtl/MDU.sv               11-22 约定不参与编译（EXU 例化 MDU_pipelined）
+#          ★ 历史教训（2026-11-29）：上一版是手工列的 13 个 board 文件，漏了
+#            board/reset_sync.sv，综合报 [Synth 8-439] module 'reset_sync' not found，
+#            整条链在 synth 就死。这里改成"全量 + 明确排除"，就是为了不再靠人眼
+#            对清单。bd 的从口仍是 **board_top_ps_rec** 的 IP（两个 AXI-Lite 从口：
+#            DRAM 0x4000_0000 / 记录仪 MMIO 0x4001_0000），这就是 v1 的目标形态。
+#          `para.sv` / `soc_map.sv` 是 include-only（带 `ifndef` 守卫），这里也照
+#          glob 一并加进去：守卫保证重复 `include` 是空操作，代价只是多解析一次。
 #   all  : rtl/ + board/ 全部 .sv（找东西/对照用；不是上板路径）。
 # =============================================================================
 set RTL_CORE [list \
@@ -161,11 +163,10 @@ set RTL_CORE [list \
     "$RTL_DIR/MDU.sv" "$RTL_DIR/MDU_pipelined.sv" \
     "$RTL_DIR/plic_lite.sv" "$RTL_DIR/clint.sv" \
 ]
-# ★ 为什么 MDU.sv 和 MDU_pipelined.sv 都列：
-#   它们**模块名不同**（`MDU` vs `MDU_pipelined`），`rtl/EXU.sv` 例化的是
-#   `MDU_pipelined`，所以 `MDU` 是一个"编进去但没人用"的模块 —— 综合会把它优化掉。
-#   **不会**撞车（撞车只会发生在同名模块被定义两次时）。
-#   如果将来有人把 MDU.sv 复制成 MDU_pipelined 的副本，那就会真的撞车。
+# ★ 下面两张表是**历史清单**，现在只有 `-srcset all` 还用到 $RTL_CORE；
+#   `-srcset core` 已改成 glob 全量（见 switch 里 core 分支的注释）。
+#   MDU.sv 留在表里只是为了 all 模式，core 模式会把它排除掉。
+#   注意 MDU 与 MDU_pipelined 模块名不同，即便同时编也不会撞车（这只是保留说明）。
 
 set BRD_CORE [list \
     "$BRD_DIR/board_top.sv" "$BRD_DIR/board_top_ps_rec.sv" \
@@ -185,7 +186,36 @@ switch -- $SRCSET {
         set N_AXI_SLV  1
     }
     core {
-        set SRC_LIST   [concat $RTL_CORE $BRD_CORE]
+        # ★★ 2026-11-29 修正：**不再手工数清单**。
+        #   上一版手工列了 13 个 board 文件，漏掉 board/reset_sync.sv，综合直接
+        #   [Synth 8-439] module 'reset_sync' not found（board_top 例化了它），
+        #   整条 core 链在 synth 阶段就死。
+        #   现在改成「rtl/*.sv 全量 + board/*.sv 全量 − 明确排除」，靠 glob 而不是
+        #   靠人眼数清单，漏文件的概率归零。排除项只有三类（跑起来会在日志里逐个打印）：
+        #     board/tb_*.sv            测试台：有 initial/仿真构造，不能进综合
+        #     board/rec_mmio_11-22.sv  旧副本：模块名和 rec_mmio.sv **同名**，会撞车
+        #     rtl/MDU.sv               11-22 约定不参与编译（EXU 例化的是 MDU_pipelined）
+        #   其余（hdmi/i2c/显示/扫描器那一堆）**故意一起编进来**：它们在 board_top 的
+        #   generate 分支里是被参数关掉的，不进层次；编进来只是多几秒解析时间，
+        #   换来的是"不会再因为漏一个文件重跑 20 分钟"。
+        set SRC_LIST [list]
+        foreach _f [lsort [concat [glob -nocomplain -directory $RTL_DIR *.sv] \
+                                [glob -nocomplain -directory $BRD_DIR *.sv]]] {
+            set _n [file tail $_f]
+            if {[string match "tb_*" $_n]} {
+                puts "  排除(测试台，不进综合): $_n"
+                continue
+            }
+            if {[string equal $_n "rec_mmio_11-22.sv"]} {
+                puts "  排除(模块名 rec_mmio 与 rec_mmio.sv 重名): $_n"
+                continue
+            }
+            if {[string equal $_n "MDU.sv"]} {
+                puts "  排除(11-22 约定不参与编译): $_n"
+                continue
+            }
+            lappend SRC_LIST $_f
+        }
         set PACK_TOP   $TOP
         set CLK_PORT   "fclk"
         set RST_PORT   "periph_resetn"
@@ -446,6 +476,16 @@ set_property -dict [list \
     CONFIG.C_NUM_BUS_RST {1} \
     CONFIG.C_NUM_PERP_RST {1} \
 ] [get_bd_cells rst_ps7]
+
+#   ★★ 2026-11-29 上板实测：`dcm_locked` **必须显式钉 1**。
+#   它悬空时 BD 当成 0（"时钟未锁定"），proc_sys_reset 就永远不释放 peripheral_aresetn
+#   ⇒ 从口的 AXI-Lite 一直处在复位 ⇒ PS 一读 0x4001_00D0 就**挂死**（不是 abort，是不返回），
+#   固件的表现是"串口一个字都没有、PC 停在 0x14A4"。
+#   症状链：综合实现全绿 → 位流能烧 → UART 能打印（此时还没访问 AXI）→ 第一个 MMIO 读就死。
+#   实测证据：最小固件打印 `PRE-MMIO` 后静默；把访问换成不碰 AXI 的循环就一切正常。
+create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_locked
+set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {1}] [get_bd_cells const_locked]
+connect_bd_net [get_bd_pins const_locked/dout] [get_bd_pins rst_ps7/dcm_locked]
 
 # ---- 5.3 协议转换：PS 的 M_AXI_GP0 是 AXI3，从口是 AXI4-Lite ----
 #   ★ 归档 §32.3 踩过的坑：`axi_interconnect` 的 SI/MI_PROTOCOL 是**只读**属性，

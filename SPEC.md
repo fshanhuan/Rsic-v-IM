@@ -23,6 +23,9 @@
 | H6 | `dac_byte_eff`(idx58) 在 PS 变体里硬接 `8'hFF` | 不可作为 DAC 回读判据 |
 | H7 | OCM 链接区 `0x0..0x2E000`（188,416 B），历史余量 1,304 B | 固件预算 ≤180 KB，全局量先算再加 |
 | H8 | 开机标志不能放 `.bss`，用 OCM 固定地址 `0x1FFF0` | 一次性、读完清零 |
+| H9 | **UART1 参考时钟 = 86.4 MHz（`ps7_init` 之后实测）** ⇒ `BAUDGEN=124, BAUDDIV=6` = 115200 | 旧假设 62.5 MHz（BAUDGEN=89）给出 ~160 kbaud，PC 端 **0 字节**；不跑 `ps7_init` 时时钟档不同，v1 流程一律带 `ps7_init` |
+| H10 | **`proc_sys_reset.dcm_locked` 必须显式钉 1** | 悬空=0 ⇒ `peripheral_aresetn` 永不释放 ⇒ PS 读 AXI-Lite **挂死**（不是 abort，是不返回）；表现为"串口一个字都没有、PC 停在 main" |
+| H11 | JTAG 下载流程必须含 `ps7_init` + `ps7_post_config` | `rst -system` 后不跑 `ps7_init`：MIO48/49 不复用成 UART（FIFO 有数据、引脚无波形）；不跑 `post_config`：PL 重配后 level shifter 关着 |
 
 ---
 

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+﻿/* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 EES331 scope2 contributors -- 裸机固件 v1 接口常量 */
 /* =============================================================================
  * sw/ps/scope_v1.h -- 固件 v1 的**唯一常量表**：寄存器 idx、OCM 地址、帧格式、
@@ -280,7 +280,7 @@ typedef signed int         s32;
  *    不是同一批"的糊涂账（症状是寄存器行为对不上文档）。
  * -------------------------------------------------------------------------- */
 #ifndef SCOPE_FW_VER
-#define SCOPE_FW_VER "0.1.0"
+#define SCOPE_FW_VER "0.1.1"
 #endif
 #ifndef SCOPE_BIT_TAG
 #define SCOPE_BIT_TAG "b0"
@@ -315,12 +315,17 @@ typedef signed int         s32;
 #define UART_BAUDDIV_OFST  0x34U
 #define UART_SR_TXFULL     0x10U
 #define UART_MR_8N1        0x20U
-/* 波特率：板上实测 UART 时钟 = 62.5 MHz（不是 ps7_init 假设的 86.4 MHz，
- * 见 sw/ps/port/xil_shim.c 与 uart_beacon.c）。115200 = 62.5e6/(6*(89+1))，
- * 误差 +0.47%，115200 的接收端能容忍（<2%）。
- * 改 -DSCOPE_UART_CLK_HZ / -DSCOPE_UART_BAUD 时用同一公式重算。 */
+/* 波特率：**实测在 `ps7_init` 之后 UART 参考时钟 = 86.4 MHz**（不是 62.5 MHz）。
+ * 证据（2026-11-29 上板）：跑完 ps7_init 后 UART1 BAUDGEN 被设为 124、BAUDDIV=6；
+ * 由 JTAG 直接往 TX FIFO 写 32 个 0x55，PC 在 115200 下逐字节收全 32 个 0x55。
+ * 反推 clk = 115200 x 6 x (124+1) = 86.4 MHz。
+ * 旧的 62.5 MHz 假设（BAUDGEN=89）在真板上给出 ~160 kbaud，PC 端 0 字节 —— 这就是
+ * "banner 不出" 的根因。115200 = 86.4e6/(6*(124+1))，误差 0。
+ * 注意：**不跑 ps7_init 时 BootROM 的时钟档不同**，那时这个值不成立；v1 的上板流程
+ * 一律带 ps7_init（tools/board_flash.py --ps7-init），所以按 86.4 MHz 写死。 */
+#define SCOPE_UART_CLK_HZ  86400000UL
 #define SCOPE_UART_CD      6U
-#define SCOPE_UART_BAUDGEN 89U
+#define SCOPE_UART_BAUDGEN 124U   /* 86.4e6 / (6 * 115200) - 1 = 124 */
 #define SCOPE_UART_TX_GUARD 50000U  /* 等 TX FIFO 的上限，防外设异常挂死打印 */
 
 /* SLCR（系统级控制寄存器，PS 私有） */
