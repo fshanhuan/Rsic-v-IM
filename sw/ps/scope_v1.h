@@ -1,4 +1,4 @@
-﻿/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright (c) 2026 EES331 scope2 contributors -- 裸机固件 v1 接口常量 */
 /* =============================================================================
  * sw/ps/scope_v1.h -- 固件 v1 的**唯一常量表**：寄存器 idx、OCM 地址、帧格式、
@@ -196,8 +196,25 @@ typedef signed int         s32;
  * -------------------------------------------------------------------------- */
 #define SCOPE_FCLK_HZ     36111110UL
 #define SCOPE_FS_DEN      312UL                  /* 4 × 3 × 26，见 H1 */
-#define SCOPE_FS_HW       (SCOPE_FCLK_HZ / SCOPE_FS_DEN)
+#define SCOPE_FS_HW       (SCOPE_FCLK_HZ / SCOPE_FS_DEN)   /* 理论值：只作文档/参考，STAT 的 fshw= 用实测（§3b） */
 #define SCOPE_FS_OF(rate) (SCOPE_FCLK_HZ / (SCOPE_FS_DEN * (u32)(rate)))
+
+/* -----------------------------------------------------------------------------
+ * 3b. 实测采样率（`STAT` 的 `fshw=` 只能来自实测，不许再用 SCOPE_FS_HW）
+ *   为什么必须实测：SCOPE_FS_HW 就是 fclk/312 的常量，拿它去"验证" fclk/312 是
+ *   循环论证 —— 无论 PL 是不是真按这个速率产生样本，它都是这个数。
+ *   实测方法：读两次 idx40(ADC_CNT)，用窗口内的差值算速率。
+ *     · 窗口 ≥200 ms（1 kHz tick 量化 ⇒ 约 0.5% 分辨率）
+ *     · 最多每 500 ms 重算一次（STAT 只读缓存，绝不阻塞 200 ms）
+ *     · 与理论值 fclk/(312*rate) 偏差 >2% ⇒ STAT 追加 `fsbad=1`
+ * ★ idx40 的语义坑（board/xadc_sampler.sv）：sample_cnt 只在 `S_CAP && !full`
+ *   时 +1 —— **FIFO 满的时候计数停住**（上板表现就是"adc_cnt 停在 1024"）。
+ *   所以测量窗口里必须把 FIFO 抽干，否则空闲态永远测到 0；这一条写进 §5b。
+ * -------------------------------------------------------------------------- */
+#define SCOPE_FS_WIN_MS     200U    /* 测量窗口 ≥ 200 ms */
+#define SCOPE_FS_PERIOD_MS  500U    /* 重算节流：最多 500 ms 一次 */
+#define SCOPE_FS_TOL_PCT    2U      /* 实测 vs 理论允许偏差（%） */
+#define SCOPE_CNT_INVALID   0xFFFFFFFFUL  /* AXI 没配好时 idx40 恒定读回的哨兵值 */
 
 /* -----------------------------------------------------------------------------
  * 4. OCM 布局（链接区 0x0..0x2E000，见 sw/ps/link_ps_v1.ld；H7）

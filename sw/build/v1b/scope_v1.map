@@ -1,0 +1,426 @@
+Archive member included to satisfy reference by file (symbol)
+
+D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+                              sw\build\v1b\scope_v1.o (__aeabi_uidiv)
+D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+                              D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o) (__aeabi_idiv0)
+D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+                              sw\build\v1b\scope_v1.o (__aeabi_uldivmod)
+D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+                              D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o) (__udivmoddi4)
+
+Discarded input sections
+
+ .text          0x00000000        0x0 sw\build\v1b\start_ps_sd.o
+ .data          0x00000000        0x0 sw\build\v1b\start_ps_sd.o
+ .bss           0x00000000        0x0 sw\build\v1b\start_ps_sd.o
+ .ARM.attributes
+                0x00000000       0x21 sw\build\v1b\start_ps_sd.o
+ .text          0x00000000        0x0 sw\build\v1b\scope_v1.o
+ .data          0x00000000        0x0 sw\build\v1b\scope_v1.o
+ .bss           0x00000000        0x0 sw\build\v1b\scope_v1.o
+ .text.memcpy   0x00000000       0x1c sw\build\v1b\scope_v1.o
+ .text.memset   0x00000000       0x18 sw\build\v1b\scope_v1.o
+ .comment       0x00000000       0x3a sw\build\v1b\scope_v1.o
+ .ARM.attributes
+                0x00000000       0x31 sw\build\v1b\scope_v1.o
+ .data          0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .bss           0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .ARM.attributes
+                0x00000000       0x1f D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .data          0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .bss           0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .ARM.attributes
+                0x00000000       0x1f D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .data          0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .bss           0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .ARM.attributes
+                0x00000000       0x1f D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .text          0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+ .data          0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+ .bss           0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+ .ARM.extab.text.__udivmoddi4
+                0x00000000        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+ .ARM.exidx.text.__udivmoddi4
+                0x00000000        0x8 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+ .comment       0x00000000       0x3a D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+ .ARM.attributes
+                0x00000000       0x2f D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+Memory Configuration
+
+Name             Origin             Length             Attributes
+ocm              0x00000000         0x0002e000         xrw
+*default*        0x00000000         0xffffffff
+
+Linker script and memory map
+
+LOAD sw\build\v1b\start_ps_sd.o
+LOAD sw\build\v1b\scope_v1.o
+LOAD D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a
+                0x0001fff0                        _bootrec_addr = 0x1fff0
+                0x0001fff0                        _sd_buf_ceiling = 0x1fff0
+                0x00001800                        _stack_size = 0x1800
+                0x00000800                        _irq_stack_size = 0x800
+                0x00004000                        _sd_buf_min = 0x4000
+                0x0002e000                        _ocm_end = 0x2e000
+
+.text           0x00000000     0x2140
+ *(.text.start)
+ .text.start    0x00000000       0x88 sw\build\v1b\start_ps_sd.o
+                0x00000000                _start
+ *(.text .text.*)
+ .text.str_eq   0x00000088       0x3c sw\build\v1b\scope_v1.o
+ .text.uart_putc
+                0x000000c4       0x28 sw\build\v1b\scope_v1.o
+ .text.uart_puts
+                0x000000ec       0x1c sw\build\v1b\scope_v1.o
+ .text.uart_nl  0x00000108       0x18 sw\build\v1b\scope_v1.o
+ .text.uart_put_hex
+                0x00000120       0x40 sw\build\v1b\scope_v1.o
+ .text.gt_read  0x00000160       0x20 sw\build\v1b\scope_v1.o
+ .text.fs_fifo_discard
+                0x00000180       0x48 sw\build\v1b\scope_v1.o
+ .text.tx_byte_crc
+                0x000001c8       0x30 sw\build\v1b\scope_v1.o
+ .text.tx_u16   0x000001f8       0x1c sw\build\v1b\scope_v1.o
+ .text.bin_begin
+                0x00000214       0x84 sw\build\v1b\scope_v1.o
+ .text.bin_end  0x00000298       0x24 sw\build\v1b\scope_v1.o
+ .text.ok_begin
+                0x000002bc        0xc sw\build\v1b\scope_v1.o
+ .text.trig_flush
+                0x000002c8       0x54 sw\build\v1b\scope_v1.o
+ .text.fn_help  0x0000031c       0xa0 sw\build\v1b\scope_v1.o
+ .text.fn_ver   0x000003bc       0x58 sw\build\v1b\scope_v1.o
+ .text.find_cmd
+                0x00000414       0x40 sw\build\v1b\scope_v1.o
+ .text.parse_u32
+                0x00000454       0x80 sw\build\v1b\scope_v1.o
+ .text.uart_put_u32
+                0x000004d4       0x74 sw\build\v1b\scope_v1.o
+ .text.err_reply
+                0x00000548       0x4c sw\build\v1b\scope_v1.o
+ .text.fn_awg   0x00000594       0x1c sw\build\v1b\scope_v1.o
+ .text.fn_stat  0x000005b0      0x21c sw\build\v1b\scope_v1.o
+ .text.fn_rate  0x000007cc       0xc0 sw\build\v1b\scope_v1.o
+ .text.fn_ns    0x0000088c       0x98 sw\build\v1b\scope_v1.o
+ .text.fn_env   0x00000924       0xc8 sw\build\v1b\scope_v1.o
+ .text.fn_ch    0x000009ec       0x9c sw\build\v1b\scope_v1.o
+ .text.fn_trg   0x00000a88      0x184 sw\build\v1b\scope_v1.o
+ .text.fn_prod  0x00000c0c      0x12c sw\build\v1b\scope_v1.o
+ .text.fn_dac   0x00000d38       0x98 sw\build\v1b\scope_v1.o
+ .text.fn_plchk
+                0x00000dd0       0xf4 sw\build\v1b\scope_v1.o
+ .text.tick_poll
+                0x00000ec4       0xec sw\build\v1b\scope_v1.o
+ .text.fn_lvl   0x00000fb0       0x80 sw\build\v1b\scope_v1.o
+ .text.frame_send
+                0x00001030      0x330 sw\build\v1b\scope_v1.o
+ .text.fn_cap   0x00001360       0x2c sw\build\v1b\scope_v1.o
+ .text.fn_pre   0x0000138c       0x98 sw\build\v1b\scope_v1.o
+ .text.fs_meas_poll
+                0x00001424      0x190 sw\build\v1b\scope_v1.o
+ .text.scope_exec_line
+                0x000015b4      0x1bc sw\build\v1b\scope_v1.o
+                0x000015b4                scope_exec_line
+ .text.scope_poll_cmd
+                0x00001770       0x84 sw\build\v1b\scope_v1.o
+                0x00001770                scope_poll_cmd
+ .text.port_fault
+                0x000017f4       0xa4 sw\build\v1b\scope_v1.o
+                0x000017f4                port_fault
+ .text.startup.main
+                0x00001898      0x4e8 sw\build\v1b\scope_v1.o
+                0x00001898                main
+ .text          0x00001d80      0x274 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+                0x00001d80                __aeabi_uidiv
+                0x00001d80                __udivsi3
+                0x00001fdc                __aeabi_uidivmod
+ .text          0x00001ff4        0x4 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+                0x00001ff4                __aeabi_idiv0
+                0x00001ff4                __aeabi_ldiv0
+ .text          0x00001ff8       0x30 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+                0x00001ff8                __aeabi_uldivmod
+ .text.__udivmoddi4
+                0x00002028      0x118 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+                0x00002028                __udivmoddi4
+                0x00002140                        . = ALIGN (0x4)
+
+.glue_7         0x00002140        0x0
+ .glue_7        0x00002140        0x0 linker stubs
+
+.glue_7t        0x00002140        0x0
+ .glue_7t       0x00002140        0x0 linker stubs
+
+.vfp11_veneer   0x00002140        0x0
+ .vfp11_veneer  0x00002140        0x0 linker stubs
+
+.v4_bx          0x00002140        0x0
+ .v4_bx         0x00002140        0x0 linker stubs
+
+.iplt           0x00002140        0x0
+ .iplt          0x00002140        0x0 sw\build\v1b\start_ps_sd.o
+
+.rodata         0x00002140      0xa3c
+ *(.rodata .rodata.*)
+ .rodata.uart_put_hex.str1.1
+                0x00002140      0x720 sw\build\v1b\scope_v1.o
+                                  0x3 (size before relaxing)
+ .rodata.ok_begin.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                  0x6 (size before relaxing)
+ .rodata.fn_help.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x16 (size before relaxing)
+ .rodata.fn_ver.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x22 (size before relaxing)
+ .rodata.err_reply.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                  0x7 (size before relaxing)
+ .rodata.fn_awg.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x2a (size before relaxing)
+ .rodata.fn_stat.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x63 (size before relaxing)
+ .rodata.fn_rate.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x37 (size before relaxing)
+ .rodata.fn_ns.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x37 (size before relaxing)
+ .rodata.fn_env.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x32 (size before relaxing)
+ .rodata.fn_ch.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x17 (size before relaxing)
+ .rodata.fn_trg.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x74 (size before relaxing)
+ .rodata.fn_prod.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x3d (size before relaxing)
+ .rodata.fn_dac.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x21 (size before relaxing)
+ .rodata.fn_plchk.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x2f (size before relaxing)
+ .rodata.fn_lvl.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x1b (size before relaxing)
+ .rodata.frame_send.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                  0x5 (size before relaxing)
+ .rodata.fn_cap.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                  0xd (size before relaxing)
+ .rodata.fn_pre.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x13 (size before relaxing)
+ .rodata.scope_exec_line.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x2c (size before relaxing)
+ .rodata.port_fault.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                 0x8d (size before relaxing)
+ .rodata.main.str1.1
+                0x00002860        0x0 sw\build\v1b\scope_v1.o
+                                0x1a5 (size before relaxing)
+ .rodata.hx.0   0x00002860       0x11 sw\build\v1b\scope_v1.o
+ .rodata.str1.1
+                0x00002871        0x0 sw\build\v1b\scope_v1.o
+                                0x20c (size before relaxing)
+ *fill*         0x00002871        0x3 
+ .rodata.ALIASES
+                0x00002874       0x18 sw\build\v1b\scope_v1.o
+ .rodata.CMDS   0x0000288c       0xf0 sw\build\v1b\scope_v1.o
+ .rodata        0x0000297c      0x200 sw\build\v1b\scope_v1.o
+                0x00002b7c                        . = ALIGN (0x4)
+
+.rel.dyn        0x00002b7c        0x0
+ .rel.iplt      0x00002b7c        0x0 sw\build\v1b\start_ps_sd.o
+
+.data           0x00002b7c       0x48
+ *(.data.mailbox)
+ .data.mailbox  0x00002b7c       0x48 sw\build\v1b\scope_v1.o
+                0x00002b7c                g_jtag_req
+                0x00002b80                g_jtag_len
+                0x00002b84                g_jtag_line
+ *(.data .data.*)
+                0x00002bc4                        . = ALIGN (0x4)
+
+.igot.plt       0x00002bc4        0x0
+ .igot.plt      0x00002bc4        0x0 sw\build\v1b\start_ps_sd.o
+
+.bss            0x00002bc8      0xae0
+                0x00002bc8                        __bss_start = .
+ *(.bss .bss.*)
+ .bss.g_fs_bad  0x00002bc8        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fs_win_on
+                0x00002bcc        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fs_have
+                0x00002bd0        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fs_calc_ms
+                0x00002bd4        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fs_win_ms
+                0x00002bd8        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fs_win_cnt
+                0x00002bdc        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fshw_meas
+                0x00002be0        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_crc     0x00002be4        0x2 sw\build\v1b\scope_v1.o
+ *fill*         0x00002be6        0x2 
+ .bss.g_gt_last
+                0x00002be8        0x8 sw\build\v1b\scope_v1.o
+ .bss.g_wdt_armed
+                0x00002bf0        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_time_src
+                0x00002bf4        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_last_hint_ms
+                0x00002bf8        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_last_frame_ms
+                0x00002bfc        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_ticks   0x00002c00        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_loops   0x00002c04        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_ms      0x00002c08        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_short   0x00002c0c        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_errs    0x00002c10        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_samples
+                0x00002c14        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_frames  0x00002c18        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_seq     0x00002c1c        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_prod    0x00002c20        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_fmt     0x00002c24        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_env_on  0x00002c28        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_run     0x00002c2c        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_trg_edge
+                0x00002c30        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_trg_en  0x00002c34        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_lvl     0x00002c38        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_ch      0x00002c3c        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_ns      0x00002c40        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_rate    0x00002c44        0x4 sw\build\v1b\scope_v1.o
+ .bss.g_env     0x00002c48      0x200 sw\build\v1b\scope_v1.o
+ .bss.g_samp    0x00002e48      0x800 sw\build\v1b\scope_v1.o
+ .bss.g_argv    0x00003648       0x20 sw\build\v1b\scope_v1.o
+ .bss.g_cmdline
+                0x00003668       0x40 sw\build\v1b\scope_v1.o
+ *(COMMON)
+                0x000036a8                        . = ALIGN (0x4)
+                0x000036a8                        __bss_end = .
+
+.stack          0x000036a8     0x1800
+                0x000036a8                        . = ALIGN (0x8)
+                0x000036a8                        _stack_bottom = .
+                0x00004ea8                        . = (. + _stack_size)
+ *fill*         0x000036a8     0x1800 
+                0x00004ea8                        _stack_top = .
+
+.irq_stack      0x00004ea8      0x800
+                0x00004ea8                        . = ALIGN (0x8)
+                0x00004ea8                        _irq_stack_bottom = .
+                0x000056a8                        . = (. + _irq_stack_size)
+ *fill*         0x00004ea8      0x800 
+                0x000056a8                        _irq_stack_top = .
+
+.sd_buf         0x000056a8      0x958
+                0x00006000                        . = ALIGN (0x1000)
+ *fill*         0x000056a8      0x958 
+                0x00006000                        _sd_buf_base = .
+
+/DISCARD/
+ *(.comment)
+ *(.note*)
+ *(.ARM.attributes)
+ *(.eh_frame*)
+ *(.ARM.exidx*)
+                0x0001fff0                        _sd_buf_end = _bootrec_addr
+                0x00019ff0                        _sd_buf_size = (_sd_buf_end - _sd_buf_base)
+                0x0002e000                        _ocm_free_end = _ocm_end
+                0x00000001                        ASSERT ((_sd_buf_base <= _bootrec_addr), sections grew into/past the boot flag at 0x1FFF0)
+                0x00000001                        ASSERT ((_irq_stack_top <= _sd_buf_base), irq stack overlaps the SD buffer)
+                0x00000001                        ASSERT ((_sd_buf_size >= _sd_buf_min), SD buffer below 16 KB: firmware too big for OCM budget)
+                0x00000001                        ASSERT ((_sd_buf_base < _ocm_end), sections exceed the 0x0..0x2E000 OCM link region)
+OUTPUT(sw\build\v1b\scope_v1.elf elf32-littlearm)
+LOAD linker stubs
+
+.debug_info     0x00000000     0x3b95
+ .debug_info    0x00000000     0x375a sw\build\v1b\scope_v1.o
+ .debug_info    0x0000375a       0x3e D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .debug_info    0x00003798       0x3c D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .debug_info    0x000037d4       0x24 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .debug_info    0x000037f8      0x39d D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_abbrev   0x00000000      0x634
+ .debug_abbrev  0x00000000      0x4d3 sw\build\v1b\scope_v1.o
+ .debug_abbrev  0x000004d3       0x28 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .debug_abbrev  0x000004fb       0x26 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .debug_abbrev  0x00000521       0x14 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .debug_abbrev  0x00000535       0xff D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_loclists
+                0x00000000     0x1780
+ .debug_loclists
+                0x00000000     0x15c9 sw\build\v1b\scope_v1.o
+ .debug_loclists
+                0x000015c9      0x1b7 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_aranges  0x00000000      0x1e0
+ .debug_aranges
+                0x00000000      0x160 sw\build\v1b\scope_v1.o
+ .debug_aranges
+                0x00000160       0x20 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .debug_aranges
+                0x00000180       0x20 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .debug_aranges
+                0x000001a0       0x20 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .debug_aranges
+                0x000001c0       0x20 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_rnglists
+                0x00000000      0x3cc
+ .debug_rnglists
+                0x00000000      0x3b8 sw\build\v1b\scope_v1.o
+ .debug_rnglists
+                0x000003b8       0x14 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_line     0x00000000     0x20a3
+ .debug_line    0x00000000     0x1d99 sw\build\v1b\scope_v1.o
+ .debug_line    0x00001d99       0x69 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .debug_line    0x00001e02       0x4a D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+ .debug_line    0x00001e4c       0x4e D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .debug_line    0x00001e9a      0x209 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_str      0x00000000      0xf05
+ .debug_str     0x00000000      0xf05 sw\build\v1b\scope_v1.o
+                                0x6de (size before relaxing)
+ .debug_str     0x00000f05        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+                                0x1af (size before relaxing)
+ .debug_str     0x00000f05        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+                                0x1b0 (size before relaxing)
+ .debug_str     0x00000f05        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+                                0x190 (size before relaxing)
+ .debug_str     0x00000f05        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+                                0x75e (size before relaxing)
+
+.debug_frame    0x00000000      0x518
+ .debug_frame   0x00000000      0x49c sw\build\v1b\scope_v1.o
+ .debug_frame   0x0000049c       0x20 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+ .debug_frame   0x000004bc       0x2c D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+ .debug_frame   0x000004e8       0x30 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivmoddi4.o)
+
+.debug_line_str
+                0x00000000      0x18e
+ .debug_line_str
+                0x00000000      0x18e D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_udivsi3.o)
+                                0x186 (size before relaxing)
+ .debug_line_str
+                0x0000018e        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_dvmd_tls.o)
+                                0x186 (size before relaxing)
+ .debug_line_str
+                0x0000018e        0x0 D:/tools/arm-none-eabi/bin/../lib/gcc/arm-none-eabi/15.2.1/thumb/v7-a/nofp\libgcc.a(_aeabi_uldivmod.o)
+                                0x182 (size before relaxing)

@@ -31,8 +31,11 @@
 #   # 真记录仪顶层（rtl/ 全 + board/ 依赖集，BD 里换成 board_top_ps_rec 的 IP）
 #   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset core
 #
+#   # 诊断位流：PS7 + 互连 + **原厂 axi_gpio**（不加任何本仓 RTL，综合最快）
+#   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset gpio -stage bit
+#
 # 参数（全部可选，`-tclargs` 后按顺序给）：
-#   -srcset axil|core|all   源文件集合（默认 axil；见 §1 的说明）
+#   -srcset axil|core|all|gpio   源文件集合（默认 axil；见 §1 的说明）
 #   -stage  bd|synth|impl|bit   跑到哪一步（默认 bit）
 #   -top    <module>        被包成 IP 的 RTL 顶层（默认 board_top_ps_rec；
 #                           `-srcset axil` 时实际用的是 axil_slave，见 §1）
@@ -87,19 +90,20 @@ for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
         -bdname { incr _i; set BD_NAME  [lindex $_argv $_i] }
         -h* {
             puts "用法: vivado -mode batch -notrace -source fpga/build_min.tcl \\"
-            puts "        -tclargs \[-srcset axil|core|all\] \[-stage bd|synth|impl|bit\]"
+            puts "        -tclargs \[-srcset axil|core|all|gpio\] \[-stage bd|synth|impl|bit\]"
             puts "                  \[-top <module>\] \[-part <part>\] \[-jobs <n>\]"
             puts "                  \[-out <dir>\] \[-xdc <file>\] \[-bdname <name>\]"
             puts "  -srcset axil  只加 board/axil_slave.sv（默认，首次综合最快）"
             puts "  -srcset core  rtl/*.sv 全部 + board/*.sv 全部（排除 tb_*.sv / rec_mmio_11-22.sv / MDU.sv）"
             puts "  -srcset all   rtl/ + board/ 全部（最慢，找东西时用）"
+            puts "  -srcset gpio  纯诊断：BD 里只放 PS7 + axi_ic + 原厂 axi_gpio（无 RTL、不打包 IP）"
             puts "  -stage  bd    只建工程 + BD + validate（不综合）"
             exit 0
         }
         default { error "未知参数 '$_a'（-help 看用法）" }
     }
 }
-foreach {_n _v _ok} [list -srcset $SRCSET [expr {$SRCSET in {axil core all}}] \
+foreach {_n _v _ok} [list -srcset $SRCSET [expr {$SRCSET in {axil core all gpio}}] \
                           -stage  $STAGE  [expr {$STAGE  in {bd synth impl bit}}]] {
     if {!$_ok} { error "参数 $_n 的值 '$_v' 不合法（见 -help）" }
 }
@@ -184,6 +188,8 @@ switch -- $SRCSET {
         set RST_PORT   "aresetn"
         set NUM_MI     1
         set N_AXI_SLV  1
+        set NO_IP_PACK 0
+        set SLV_NAME   "slave_0"
     }
     core {
         # ★★ 2026-11-29 修正：**不再手工数清单**。
@@ -221,6 +227,8 @@ switch -- $SRCSET {
         set RST_PORT   "periph_resetn"
         set NUM_MI     2
         set N_AXI_SLV  2
+        set NO_IP_PACK 0
+        set SLV_NAME   "slave_0"
     }
     all {
         set SRC_LIST   [concat $RTL_CORE [glob -nocomplain "$BRD_DIR/*.sv"]]
@@ -229,6 +237,26 @@ switch -- $SRCSET {
         set RST_PORT   "periph_resetn"
         set NUM_MI     2
         set N_AXI_SLV  2
+        set NO_IP_PACK 0
+        set SLV_NAME   "slave_0"
+    }
+    gpio {
+        # ★★ 纯诊断分支（2026-11-29 加）：目的是把"PS↔PL 的 AXI 通路到底通不通"
+        #   与"我们自己写的 axil_slave / IP 打包有没有问题"**彻底分开**。
+        #   做法：BD 里**只有** PS7 → axi_interconnect(1SI/1MI) → 原厂 axi_gpio，
+        #   一行本仓 RTL 都不加，也不做 §3 的 IP 打包（所以综合/实现最快）。
+        #   若这个位流能在 0x4001_0000 写进 0xDEADBEEF 再读回来 ⇒ 通路 OK，锅在
+        #   axil_slave / IP 打包；若它一样挂死 ⇒ 锅在 PS7 / 互连 / 复位配置。
+        #   时钟/复位**照抄** core/axil 分支的接法（FCLK_CLK0 + rst_ps7 +
+        #   const_locked 钉 dcm_locked），不另起复位源。
+        set SRC_LIST   [list]
+        set PACK_TOP   ""
+        set CLK_PORT   "s_axi_aclk"      ;# axi_gpio 的 AXI 时钟引脚名
+        set RST_PORT   "s_axi_aresetn"   ;# axi_gpio 的 AXI 复位引脚名（低有效）
+        set NUM_MI     1
+        set N_AXI_SLV  1
+        set NO_IP_PACK 1                 ;# ★ 跳过 §3（不打包 IP）
+        set SLV_NAME   "gpio_slave"
     }
 }
 # 去重（core 模式下 BRD_CORE 与 glob 可能重叠；`lsort -unique` 顺便排序便于比对日志）
@@ -236,7 +264,11 @@ set SRC_LIST [lsort -unique $SRC_LIST]
 foreach _f $SRC_LIST {
     if {![file exists $_f]} { error "缺源文件: $_f（-srcset $SRCSET 需要它）" }
 }
-puts "==> 源文件 $SRC_LIST —— 共 [llength $SRC_LIST] 个 .sv"
+if {[llength $SRC_LIST] == 0} {
+    puts "==> 源文件 0 个（-srcset $SRCSET：BD 里不放本仓 RTL，从口用 Vivado 自带 IP）"
+} else {
+    puts "==> 源文件 $SRC_LIST —— 共 [llength $SRC_LIST] 个 .sv"
+}
 
 # =============================================================================
 # 2) 目录准备
@@ -248,7 +280,8 @@ foreach _d [list $OUT $SRC_DIR] { file mkdir $_d }
 
 # prog.hex：core/all 模式下 board_top 的 IROM_INIT 默认要读它。
 #   抄 build_project_ila.tcl 的做法：拷到工程自己的源目录，让工程自包含、可搬走。
-if {$SRCSET ne "axil"} {
+#   ★ gpio 模式没有任何 RTL，也就没有 IROM，不需要它。
+if {$SRCSET in {core all}} {
     set _hex [file join $ROOT prog.hex]
     if {[file exists $_hex]} {
         file copy -force $_hex [file join $SRC_DIR prog.hex]
@@ -295,6 +328,11 @@ foreach _d [list $PROJ $IP_PROJ $IP_REPO] {
 #     打包的先例，这些参数（尤其 -taxonomy / infer_bus_interfaces 的调用次数）
 #     第一次实跑时按日志校正。
 # =============================================================================
+#   ★★ gpio 分支整段跳过（NO_IP_PACK=1）：从口是 Vivado 自带的 axi_gpio，
+#      没有本仓 RTL 要打包。为了不把既有 axil/core/all 分支的 60 行重新缩进
+#      （那会让 diff 变成"整段重写"，review 时看不出真正改了什么），
+#      这里用 `if {!$NO_IP_PACK}` 把它包起来，块内缩进保持不变。
+if {!$NO_IP_PACK} {
 puts "==> \[3\] 打包从口 IP：$PACK_TOP → $IP_REPO/$IP_NAME"
 create_project -force ip_pack $IP_PROJ -part $PART
 set_property target_language Verilog [current_project]
@@ -360,6 +398,9 @@ foreach _bi [ipx::get_bus_interfaces * -of_objects $_core] {
     puts "  BUSIF  name=$_binm  type=$_bity  busdef=$_bivl"
 }
 close_project
+} else {
+    puts "==> \[3\] 跳过 IP 打包（-srcset $SRCSET：从口用原厂 axi_gpio，没有本仓 RTL 要打包）"
+}
 
 # =============================================================================
 # 4) 建主工程 + 加源 + 加约束
@@ -371,16 +412,26 @@ set_property default_lib work [current_project]
 set_property source_mgmt_mode None [current_project]
 
 # 4.1 IP 仓库
-set_property ip_repo_paths [list $IP_REPO] [current_project]
-update_ip_catalog
-puts "==> ip_repo_paths = [get_property ip_repo_paths [current_project]]"
+#   ★ gpio 模式没有自建 IP：ip_repo_paths 不设（指向不存在的目录会让
+#     update_ip_catalog 报 WARN/ERROR）；axi_gpio 来自 Vivado 自带 catalog。
+if {!$NO_IP_PACK} {
+    set_property ip_repo_paths [list $IP_REPO] [current_project]
+    update_ip_catalog
+    puts "==> ip_repo_paths = [get_property ip_repo_paths [current_project]]"
+} else {
+    puts "==> ip_repo_paths = 未设置（-srcset $SRCSET 不用自建 IP）"
+}
 
 # 4.2 源码（.sv 必须逐个标 SystemVerilog，工程默认按 Verilog 解析会错）
-add_files -norecurse $SRC_LIST
-foreach _f [get_files -of [get_filesets sources_1]] {
-    if {[string equal -nocase [file extension $_f] ".sv"]} {
-        set_property file_type SystemVerilog $_f
+if {[llength $SRC_LIST]} {
+    add_files -norecurse $SRC_LIST
+    foreach _f [get_files -of [get_filesets sources_1]] {
+        if {[string equal -nocase [file extension $_f] ".sv"]} {
+            set_property file_type SystemVerilog $_f
+        }
     }
+} else {
+    puts "==> 源文件: 0 个（-srcset $SRCSET，工程里只有 BD）"
 }
 set_property include_dirs [list $RTL_DIR $SRC_DIR] [current_fileset]
 if {[file exists [file join $SRC_DIR prog.hex]]} {
@@ -409,12 +460,12 @@ if {$EXTRA_XDC ne ""} {
 # =============================================================================
 # 5) 建 BD：PS7 + M_AXI_GP0 + axi_* + AXI-Lite 从口
 # -----------------------------------------------------------------------------
-#   结构（与归档 `记录仪_HDMI_方案.md` §32.2 的图一致，只是从口数量按 srcset 变）：
+#   结构（从口数量按 srcset 变；★ 与归档 §32.2 的差别：**中间没有手工转换器**，
+#         协议转换由互连自己按需在内部做，见 §5.3 的实测说明）：
 #
-#     PS7 M_AXI_GP0 ─► axi_protocol_converter(AXI3→AXI4-Lite)
-#                    ─► axi_interconnect (1 SI / N MI)
-#                    ─┬─ M00 ─► 从口 S_AXI        （axil_slave 空壳 或 board_top 的 DRAM 口）
-#                    └─ M01 ─► 从口 S_AXIL_MMIO   （core 模式：记录仪 MMIO）
+#     PS7 M_AXI_GP0 (AXI3) ─► axi_interconnect (1 SI / N MI)
+#                          ─┬─ M00 ─► 从口 S_AXI        （axil_slave 空壳 或 board_top 的 DRAM 口）
+#                          └─ M01 ─► 从口 S_AXIL_MMIO   （core 模式：记录仪 MMIO）
 #
 #   三个必须显式写出来的连接（漏了就是"能综合、上板不工作"）：
 #     1) FCLK_CLK0 → **M_AXI_GP0_ACLK**：PS 的 AXI 主口自己的时钟，最容易漏；
@@ -487,50 +538,112 @@ create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_locked
 set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {1}] [get_bd_cells const_locked]
 connect_bd_net [get_bd_pins const_locked/dout] [get_bd_pins rst_ps7/dcm_locked]
 
-# ---- 5.3 协议转换：PS 的 M_AXI_GP0 是 AXI3，从口是 AXI4-Lite ----
-#   ★ 归档 §32.3 踩过的坑：`axi_interconnect` 的 SI/MI_PROTOCOL 是**只读**属性，
-#     想靠它做协议转换会失败 ⇒ 必须显式插 axi_protocol_converter。
-#   TODO(未验证)：CONFIG.MI_PROTOCOL/SI_PROTOCOL 的取值字符串。
-create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter:2.1 axi_pc
-set_property -dict [list \
-    CONFIG.SI_PROTOCOL {AXI3} \
-    CONFIG.MI_PROTOCOL {AXI4LITE} \
-    CONFIG.TRANSLATION_MODE {2} \
-] [get_bd_cells axi_pc]
+# ---- 5.3 协议转换：**不再手工插 axi_protocol_converter** ----
+#   ★★ 2026-11-29 的改动（本条取代归档 §32.3 的"必须显式插转换器"）：
+#     症状（上板）：最小固件打印 `PRE-MMIO` 后静默，PS 对 0x400100D0 的**第一次读**
+#     永不返回（不是 data abort，port_fault 没触发）；同一批 MMIO 写却能过去。
+#     ⚠ 写"能过去"**不能**证明写通路通了：AXI 写是 posted，Cortex-A9 的 store 进了
+#       写缓冲就退休，B 响应回不回来都不影响 CPU 往下跑。所以只有读能当"通路活着"的判据。
+#     旧图（core_b1，已上板挂死）里 PS7 M_AXI_GP0（AXI3，ID 宽 12）先经过手工 axi_pc
+#     （SI_PROTOCOL=AXI3 / MI_PROTOCOL=AXI4LITE / TRANSLATION_MODE=2），再把
+#     **AXI4-Lite** 接到 axi_ic 的 S00_AXI。核对 core_b1 的 .bd 可以确认：这样做之后
+#     互连的 s00/m00/m01_couplers 全是**直通**（interface_nets 里 S_AXI 与 M_AXI 同名
+#     相连、里面没有任何 auto_pc），整条链只有一个转换器。
+#   ⇒ 改成 **PS 直连 axi_ic**（不在 PS 与互连之间塞手工 cell），协议转换交给互连按它自己
+#     的规则在里面插（PG059：AXI Interconnect 会自动插所需的 AXI 协议转换器，SI 侧 AXI3
+#     是它支持的输入）。这样做的结构是对的，也是 Vivado 的常规形态。
+#   ⚠⚠ 必须说清楚的一点（2026-11-29 重建 core_b2 后的设计级比对）：
+#     直连之后互连插出来的 `axi_ic/s00_couplers/auto_pc` 与删掉的手工 axi_pc
+#     **是同一个 IP、同一套参数**：两边 .xci 的 76 个参数逐项相同
+#     （SI_PROTOCOL=AXI3 / MI_PROTOCOL=AXI4LITE / TRANSLATION_MODE=2 / C_AXI_ID_WIDTH=12），
+#     综合后 cell 数 76268 → 76269、LUT 36287 → 36283、FF 28977 不变；
+#     唯一差异是 xbar 的 S00_AXI 上 X_INTERFACE_PARAMETER 里
+#     NUM_READ_OUTSTANDING/NUM_WRITE_OUTSTANDING 由 1 变成 8（纯元数据，不进硬件）。
+#     ⇒ 也就是说：**"手工转换器导致读通道断"这个假设没有被设计层面证实**——两种连法
+#     得到的转换级是同一个东西。若 core_b2 上板仍然挂死，不要再往这条线上找，
+#     按"从端到底有没有应答"去查（判别办法见 §5.3 末尾的清单）。
+#   ★ 判据（验收写死）：脚本里**不许**再出现手工的 axi_protocol_converter cell；
+#     .bd 里若还有 axi_protocol_converter，只能是互连/智能互连自动生成的（auto_pc 之类）。
+#   ★ 若直连后 validate_bd_design 报 AXI3/AXI4-Lite 协议不匹配而拒绝：**不要**退回手工
+#     转换器，改用 smartconnect（xilinx.com:ip:smartconnect:1.0，自带协议转换、原生吃
+#     AXI3 SI）：create_bd_cell 后 CONFIG.NUM_SI {1} / NUM_MI $NUM_MI / NUM_CLKS {1}，
+#     时钟改接 aclk、复位改接 aresetn（smartconnect 只有单时钟域，没有 S00/M0x_ACLK）。
+#     注意：本机实测直连**不需要**走这条路（validate 直接过）。
+#   ★ 若板上仍然"第一次读不回"：axil_slave 自带 GNT_TMO 超时（授权/返回超时都会回
+#     SLVERR 放行），所以**只要从端被时钟/复位放活、AR 真的到了从端，读最迟 ~2 拍就回**。
+#     反过来说"永久不回"只有三种可能：
+#       (a) AR 没到从端（互连没路由 / 从端没时钟或还在复位）；
+#       (b) R 回来了但没送到 PS（通道被丢）；
+#       (c) 事务根本没离开 PS。
+#     判别实验（不用重建位流，一组就够了）：
+#       1) 写一笔后立刻 DSB —— 写事务真的要等 B 响应；DSB 卡住 = 从端完全没应答；
+#       2) 读 0x4000_0000（M00 → board_top 里的另一个 axil_slave）—— 它挂不挂；
+#       3) 读 0x4002_0000（两段地址之外）—— 应该 data abort（互连回 DECERR）；
+#          连 abort 都没有 ⇒ 事务没离开 PS。
+#     另外：axil_slave 的 `s_axil_arready` 被 `!w_got` 门控（第 105 行），任何一次
+#     "W 收下但 AW 永远没来"的写会把它永久卡在 w_got=1 ⇒ 之后**所有读都不被受理**
+#     （症状正是"写看着没事、第一个读就死"）。这条在 RTL 侧，本次不动。
 
 # ---- 5.4 互连 ----
-#   TODO(未验证)：NUM_MI 与 MI 协议由互连自动推导；MI 侧接的是 AXI4-Lite，
-#     互连会自动插转换器，不需要再手动配 MI_PROTOCOL（只读）。
+#   NUM_MI 由 srcset 定（axil=1，core=2）；SI/MI 协议由互连依据两端接口自动推导，
+#   MI 侧接的是 AXI4-Lite，互连会自己插 AXI4→AXI4-Lite 的转换，不需要也不能手工配。
 create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect:2.1 axi_ic
 set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI $NUM_MI] [get_bd_cells axi_ic]
 
-# ---- 5.5 从口：把打包好的 IP 放进来 ----
-#   TODO(未验证)：VLNV 的 vendor/library/name/version 必须与 §3 打包时一致；
-#     这里用 glob 在 IP 目录里找（找不到就让 update_ip_catalog 之后再报错）。
-set _vlnv "user.org:user:$IP_NAME:1.0"
-if {[llength [get_ipdefs -quiet $_vlnv]] == 0} {
-    # 兜底：有些版本写成 "user.org:user:<name>:1.0" 之外的规范
-    set _found [get_ipdefs -quiet -filter "NAME == $IP_NAME"]
-    if {[llength $_found]} {
-        set _vlnv [lindex $_found 0]
-        puts "==> IP VLNV 由 filter 得到：$_vlnv"
-    } else {
-        error "IP 仓库里找不到 $IP_NAME（看 $IP_REPO 与 update_ip_catalog 的日志）"
+# ---- 5.5 从口 ----
+#   gpio 模式：从口 = **Xilinx 原厂 axi_gpio**（不是打包 IP）。这是本分支的全部意义：
+#     从口一侧不含任何本仓代码 ⇒ 若这个位流仍然"第一次读就不回"，
+#     嫌疑只能落在 PS7 / 互连 / 复位/时钟这根线上，而不是我们的 axil_slave。
+#   ★ 读写语义（看 axi_gpio_v2_0 的 HDL，不是猜的）：
+#     C_ALL_OUTPUTS=0 且 C_ALL_INPUTS=0 ⇒ 双向模式，GPIO_DATA 的**读**选择是
+#       if (gpio_OE(i)=0 && gpio_OE_Select(0)=0) → 数据寄存器
+#       else                                      → gpio_io_i 引脚（经两级同步）
+#     gpio_OE 就是 GPIO_TRI 寄存器，复位值 C_TRI_DEFAULT=0xFFFFFFFF ⇒ 全"输入"，
+#     即复位后读 GPIO_DATA 走的是**引脚**。所以 §5.8 里把 gpio_io_o 回环到 gpio_io_i，
+#     保证"写什么读什么"（软件先写 GPIO_TRI=0 让 OE=0 也可以达到同样效果）。
+if {$SRCSET eq "gpio"} {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 $SLV_NAME
+    set _slv [get_bd_cells $SLV_NAME]
+    set_property -dict [list \
+        CONFIG.C_GPIO_WIDTH   {32} \
+        CONFIG.C_ALL_OUTPUTS  {0} \
+        CONFIG.C_IS_DUAL      {0} \
+    ] $_slv
+    foreach {_k _v} [list CONFIG.C_GPIO_WIDTH {32} CONFIG.C_ALL_OUTPUTS {0} \
+                          CONFIG.C_IS_DUAL {0}] {
+        set _got ""
+        catch { set _got [get_property $_k $_slv] }
+        puts "  GPIO $_k = $_got   (want $_v)"
     }
+    puts "==> 从口 cell = $SLV_NAME   IP = [get_property VLNV $_slv]"
+} else {
+    # ---- 5.5 从口：把打包好的 IP 放进来 ----
+    #   TODO(未验证)：VLNV 的 vendor/library/name/version 必须与 §3 打包时一致；
+    #     这里用 glob 在 IP 目录里找（找不到就让 update_ip_catalog 之后再报错）。
+    set _vlnv "user.org:user:$IP_NAME:1.0"
+    if {[llength [get_ipdefs -quiet $_vlnv]] == 0} {
+        # 兜底：有些版本写成 "user.org:user:<name>:1.0" 之外的规范
+        set _found [get_ipdefs -quiet -filter "NAME == $IP_NAME"]
+        if {[llength $_found]} {
+            set _vlnv [lindex $_found 0]
+            puts "==> IP VLNV 由 filter 得到：$_vlnv"
+        } else {
+            error "IP 仓库里找不到 $IP_NAME（看 $IP_REPO 与 update_ip_catalog 的日志）"
+        }
+    }
+    create_bd_cell -type ip -vlnv $_vlnv slave_0
+    set _slv [get_bd_cells slave_0]
+    puts "==> 从口 cell = slave_0   IP = [get_property VLNV $_slv]"
 }
-create_bd_cell -type ip -vlnv $_vlnv slave_0
-set _slv [get_bd_cells slave_0]
-puts "==> 从口 cell = slave_0   IP = [get_property VLNV $_slv]"
 
 # ---- 5.6 时钟 / 复位连线（**每一条都必须显式**）----
 #   1) FCLK_CLK0 → **M_AXI_GP0_ACLK**：PS 的 AXI 主口自己的时钟。**最容易漏**，
 #      漏了的现象是"综合实现都过、上板一访问就挂死"，而且不报错。
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
                [get_bd_pins processing_system7_0/M_AXI_GP0_ACLK]
-#   2) 同一个 FCLK_CLK0 → 复位同步器 / 协议转换 / 互连各口 / **从口**
+#   2) 同一个 FCLK_CLK0 → 复位同步器 / 互连各口 / **从口**
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
                [get_bd_pins rst_ps7/slowest_sync_clk] \
-               [get_bd_pins axi_pc/aclk] \
                [get_bd_pins axi_ic/ACLK] \
                [get_bd_pins axi_ic/S00_ACLK]
 for {set _m 0} {$_m < $NUM_MI} {incr _m} {
@@ -541,16 +654,15 @@ for {set _m 0} {$_m < $NUM_MI} {incr _m} {
 #      用 get_bd_pins 连（不是 intf）。名字对不上时打印人话，别闷着报 "no objects matched"。
 if {[catch {
     connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
-                   [get_bd_pins slave_0/$CLK_PORT]
+                   [get_bd_pins $SLV_NAME/$CLK_PORT]
 } _msg]} {
-    puts "WARN: 从口时钟口 slave_0/$CLK_PORT 连不上：$_msg"
+    puts "WARN: 从口时钟口 $SLV_NAME/$CLK_PORT 连不上：$_msg"
     puts "      ↑ 说明 IP 打包时 \$CLK_PORT 没被认成 clock 接口，回 §3 的 IP 接口自检看日志"
 }
 #   4) 复位：PS 的 FCLK_RESET0_N → 同步器；同步器两个输出都来自**同一个**源
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_RESET0_N] \
                [get_bd_pins rst_ps7/ext_reset_in]
 connect_bd_net [get_bd_pins rst_ps7/interconnect_aresetn] \
-               [get_bd_pins axi_pc/aresetn] \
                [get_bd_pins axi_ic/ARESETN] \
                [get_bd_pins axi_ic/S00_ARESETN]
 for {set _m 0} {$_m < $NUM_MI} {incr _m} {
@@ -559,15 +671,17 @@ for {set _m 0} {$_m < $NUM_MI} {incr _m} {
 }
 if {[catch {
     connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn] \
-                   [get_bd_pins slave_0/$RST_PORT]
+                   [get_bd_pins $SLV_NAME/$RST_PORT]
 } _msg]} {
-    puts "WARN: 从口复位口 slave_0/$RST_PORT 连不上：$_msg"
+    puts "WARN: 从口复位口 $SLV_NAME/$RST_PORT 连不上：$_msg"
 }
 
-# ---- 5.7 AXI 连线：PS → 协议转换 → 互连 → 从口 ----
+# ---- 5.7 AXI 连线：PS(M_AXI_GP0, AXI3) **直连** 互连 → 从口 ----
+#   ★ 不在中间放任何手工转换器（理由见 §5.3）。PS7 的 M_AXI_GP0 是 AXI3（带 WID、
+#     ID 宽 12），直连时这些 AXI3 专有信号由互连在内部按需转换，BD 只需连 interface。
+#   ★ 若这里报 "protocol mismatch" 之类：改 smartconnect（见 §5.3 末尾），别退回去插
+#     手工 axi_protocol_converter。
 connect_bd_intf_net [get_bd_intf_pins processing_system7_0/M_AXI_GP0] \
-                    [get_bd_intf_pins axi_pc/S_AXI]
-connect_bd_intf_net [get_bd_intf_pins axi_pc/M_AXI] \
                     [get_bd_intf_pins axi_ic/S00_AXI]
 
 # 找从口的 AXI4-Lite 接口（打包后名字可能是 S_AXIL / S_AXI，不硬编码）
@@ -581,8 +695,15 @@ foreach _ip [get_bd_intf_pins -of_objects $_slv] {
     catch { set _mode [get_property MODE $_ip] }
     set _vlnv_i ""
     catch { set _vlnv_i [get_property VLNV $_ip] }
-    puts "  intf pin [get_property NAME $_ip]  mode=$_mode  vlnv=$_vlnv_i"
-    if {[string match -nocase "*aximm*" $_vlnv_i] || [string match -nocase "S_AXI*" [get_property NAME $_ip]]} {
+    set _pin_nm ""
+    catch { set _pin_nm [get_property NAME $_ip] }
+    puts "  intf pin $_pin_nm  mode=$_mode  vlnv=$_vlnv_i"
+    # ★ 时钟/复位在个别 IP 里也会以 interface pin 出现（名字形如 S_AXI_ACLK），
+    #   它们会被下面的 "S_AXI*" 通配误收 ⇒ 先显式排掉，否则 M00 会连到时钟口上。
+    if {[string match -nocase "*_ACLK" $_pin_nm] || [string match -nocase "*_ARESETN" $_pin_nm]} {
+        continue
+    }
+    if {[string match -nocase "*aximm*" $_vlnv_i] || [string match -nocase "S_AXI*" $_pin_nm]} {
         lappend _axi_slave_intfs $_ip
     }
 }
@@ -632,6 +753,26 @@ if {$SRCSET eq "axil"} {
     connect_bd_net [get_bd_pins const_rvalid/dout] [get_bd_pins slave_0/m_rvalid]
     connect_bd_net [get_bd_pins const_rdata/dout]  [get_bd_pins slave_0/m_rdata]
     puts "==> 空壳：m_gnt=1, m_rvalid=1, m_rdata=0xDEADBEEF（读回值就是通路的判据）"
+} elseif {$SRCSET eq "gpio"} {
+    # gpio 模式：把 gpio_io_o 回环到 gpio_io_i，让 GPIO_DATA 读回 == 写入值。
+    #   为什么需要（不是可选项）：C_ALL_OUTPUTS=0 ⇒ 双向；GPIO_TRI 复位值
+    #   C_TRI_DEFAULT=0xFFFFFFFF（全输入）⇒ 读 GPIO_DATA 走的是**引脚**电平，
+    #   不外接回环的话，写 0xDEADBEEF 只能读回 0x00000000，会把"通路 OK"误判成
+    #   "通路挂死"。回环之后写入值立刻出现在 gpio_io_i 上（经两级同步），
+    #   软件只需 `*0x40010000 = 0xDEADBEEF; read *0x40010000` 两步。
+    #   ★ 另一条同样能读回的路（不依赖回环）：先写 GPIO_TRI(0x4001_0004)=0x0
+    #     把全部 bit 设成输出，此时 GPIO_DATA 的读选择器取**数据寄存器**。
+    #     两条路都留，硬件上互不冲突（tri=0 时读数据寄存器，tri=1 时读引脚=回环）。
+    set _gpio_io_i [get_bd_pins -quiet $SLV_NAME/gpio_io_i]
+    set _gpio_io_o [get_bd_pins -quiet $SLV_NAME/gpio_io_o]
+    if {[llength $_gpio_io_i] && [llength $_gpio_io_o]} {
+        connect_bd_net $_gpio_io_o $_gpio_io_i
+        puts "==> gpio 回环：$SLV_NAME/gpio_io_o → $SLV_NAME/gpio_io_i（写什么读什么）"
+        # gpio_io_t 是输出，不接；悬空不影响 AXI 读写（没有 IOBUF 参与）
+    } else {
+        puts "WARN: 找不到 $SLV_NAME/gpio_io_i|gpio_io_o 引脚（GPIO 被当成接口了？）"
+        puts "      ⇒ 没有回环：读回前请先写 GPIO_TRI(0x40010004)=0x00000000（全输出）"
+    }
 } else {
     # core 模式：板级侧端口（uart_rx）在 BD 里不引出，显式拉 0 免得被当浮空输入
     # TODO(未验证)：uart_rx 这种端口在 BD 里未连接时是否已被自动钉 0。
@@ -654,8 +795,14 @@ if {$SRCSET eq "axil"} {
 #     而是**按接口**取它的 memory map 段（`-of_objects <intf_pin>`）；
 #     取不到才退回按 cell 取（多从口时那会拿到第一个，容易配错窗，所以只当兜底）。
 set _map [list]
-if {$SRCSET eq "axil"} {
-    lappend _map [list 0x40010000 4K $_m00_intf "SEG_M00"]
+if {$SRCSET in {axil gpio}} {
+    # gpio 与 axil 都只有一个从口，给一个 4 KB 窗：
+    #   axi_gpio 的寄存器只有 8 字节（GPIO_DATA 0x0 / GPIO_TRI 0x4），4 KB 是对齐的窗口
+    if {$SRCSET eq "gpio"} {
+        lappend _map [list 0x40010000 4K $_m00_intf "SEG_GPIO"]
+    } else {
+        lappend _map [list 0x40010000 4K $_m00_intf "SEG_M00"]
+    }
 } else {
     lappend _map [list 0x40000000 64K $_m00_intf "SEG_DRAM"]
     lappend _map [list 0x40010000 4K  $_mmio_intf "SEG_MMIO"]
@@ -680,6 +827,7 @@ foreach _e $_map {
 #   ★ generate_target 对工程模式下的 BD 通常是自动的（综合时自己会生成）；
 #     这里加一次只是保险，失败**不算错**，所以包在 catch 里。
 validate_bd_design
+puts "RESULT bd_validate = passed（$BD_NAME，-srcset $SRCSET）"
 save_bd_design
 catch { generate_target all [get_files "$BD_NAME.bd"] }
 puts "==> BD \"$BD_NAME\" validate 通过"
@@ -797,6 +945,11 @@ puts "RESULT stage = $STAGE"
 puts "RESULT xpr   = $PROJ/$PROJ_NAME.xpr"
 puts "RESULT bd    = $BD_NAME"
 puts "RESULT top   = $_top"
+if {$SRCSET eq "gpio"} {
+    puts "RESULT gpio  = axi_gpio @ 0x40010000（4K）  DATA=0x40010000  TRI=0x40010004"
+    puts "RESULT clk   = FCLK_CLK0 → M_AXI_GP0_ACLK / axi_ic ACLK / gpio s_axi_aclk"
+    puts "RESULT rst   = rst_ps7/peripheral_aresetn → gpio s_axi_aresetn（dcm_locked 钉 1）"
+}
 if {[file exists $_bit]} {
     puts "RESULT bit   = $_bit  ([expr {[file size $_bit]/1024}] KB)"
     puts ""
