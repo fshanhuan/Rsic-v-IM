@@ -100,3 +100,6 @@ Desktop.ini
 dfx_runtime.txt
 *.vdi
 
+
+# build outputs (regenerable)
+sw/build/
