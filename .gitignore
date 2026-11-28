@@ -95,3 +95,8 @@ Desktop.ini
 # Simulation traces kept as golden references (and the log that produced them).
 !wave/*.vcd
 !msim/logs/*.log
+
+# Vivado stray files
+dfx_runtime.txt
+*.vdi
+
