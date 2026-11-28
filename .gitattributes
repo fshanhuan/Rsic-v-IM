@@ -1,0 +1,54 @@
+# Git attributes for the EES331 scope/recorder repository.
+# Default: let Git normalise on commit, then pin the families that matter.
+
+* text=auto
+
+# --- shell / build: LF, they run under Git Bash, WSL and CI Linux ----------
+*.sh   text eol=lf
+*.bash text eol=lf
+*.mk   text eol=lf
+Makefile text eol=lf
+
+# --- Windows entry points: CRLF, they are edited and double-clicked here --
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# --- source: LF everywhere (Vivado/iverilog friendly, readable diffs) -----
+*.sv   text eol=lf
+*.svh  text eol=lf
+*.v    text eol=lf
+*.vh   text eol=lf
+*.c    text eol=lf
+*.h    text eol=lf
+*.S    text eol=lf
+*.ld   text eol=lf
+*.py   text eol=lf
+*.tcl  text eol=lf
+*.xdc  text eol=lf
+*.md   text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+
+# --- binaries: never convert, never merge ---------------------------------
+*.bit  binary
+*.bin  binary
+*.dcp  binary
+*.rbt  binary
+*.elf  binary
+*.o    binary
+*.a    binary
+*.7z   binary
+*.zip  binary
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.pdf  binary
+*.ico  binary
+
+# --- language hints / diff drivers ----------------------------------------
+*.sv linguist-language=SystemVerilog
+*.py diff=python
+*.md diff=markdown

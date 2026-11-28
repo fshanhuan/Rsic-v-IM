@@ -1,0 +1,777 @@
+# SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# fpga/build_min.tcl — B1' 最小上板工程（PS7 + M_AXI_GP0 + AXI-Lite 从口）
+# -----------------------------------------------------------------------------
+# 目标（来自 `01_状态与决策/11_实现清单_6天并行计划.md` 的 B1'）：
+#   一条命令建出一个**能出位流**的最小 PS 工程，用来先证明
+#   「工具链 + 器件型号 + BD + 下载链」这条链是活的，再往上堆功能。
+#   验收：`vivado -mode batch -source fpga/build_min.tcl` 跑完 → 得到 .bit
+#        → xsdb 下载 → COM13 上 PS UART1 打出 banner。
+#
+# ★ 本脚本**不**做的事（v1 边界，别在这里加）：
+#   HDMI / ADV7511、ILA、SD/QSPI/PCAP 自启动、FSBL/bootgen、DDR 初始化、
+#   任何"上一次的状态"依赖。启动路径为什么这样定，见 `docs/决策_启动路径.md`。
+#
+# ★ 结构照抄 `build_project_ila.tcl`（11-22 的 v9 工程脚本）：
+#   参数区 → 目录准备 → 建工程 → 加源 → 约束 → （BD）→ 跑流程 → 结果汇总。
+#   那份脚本是**纯 PL 工程（无 BD）**，所以"BD / IP 打包"相关的命令在它里面
+#   找不到同款用法 —— 这些行仍带 `# TODO(未验证)` 前缀作标记，但它们
+#   **已经在 Vivado 2025.2 上实跑通过**：`-srcset axil` 与 `-srcset core` 的
+#   `-stage bd` 都过 `validate_bd_design`；`-srcset axil -stage bit` 一路出到
+#   `soc_min_wrapper.bit`（WNS +21.527 / WHS +0.067）。完整验证矩阵见 `fpga/README.md` §7。
+#   综合/实现/位流那三段用的都是 `build_project_ila.tcl` 里的同款命令。
+#
+# 用法：
+#   # 最小空壳（默认，最快；只加 board/axil_slave.sv 一个文件）
+#   vivado -mode batch -notrace -source fpga/build_min.tcl
+#
+#   # 只建到 BD 通过 validate（不综合，1~3 分钟，改 BD 时反复跑这个）
+#   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -stage bd
+#
+#   # 真记录仪顶层（rtl/ 全 + board/ 依赖集，BD 里换成 board_top_ps_rec 的 IP）
+#   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset core
+#
+# 参数（全部可选，`-tclargs` 后按顺序给）：
+#   -srcset axil|core|all   源文件集合（默认 axil；见 §1 的说明）
+#   -stage  bd|synth|impl|bit   跑到哪一步（默认 bit）
+#   -top    <module>        被包成 IP 的 RTL 顶层（默认 board_top_ps_rec；
+#                           `-srcset axil` 时实际用的是 axil_slave，见 §1）
+#   -part   <part>          默认 xc7z020clg484-1（EES-331）
+#   -jobs   <n>             并行 job 数，默认 4（综合/实现都用它）
+#   -out    <dir>           产物目录，默认 <repo>/fpga/build
+#   -xdc    <file>          额外约束（可选；不给就不加，理由见 §4）
+#   -bdname <name>          BD 名，默认 soc_min
+#   -help                   打印这段用法
+# =============================================================================
+
+# =============================================================================
+# 0) 参数区（★ 所有可调的东西都在这一段，下面的正文只读这些变量）
+# =============================================================================
+
+# ---- 0.1 路径：从脚本自己的位置推仓库根，不写死绝对路径 ----
+#   为什么不用 `E:/FPGA/...`（build_project_ila.tcl 里那种写法）：那份脚本是
+#   为某台机器的某个工作副本写的，搬一次就要改 5 个 set。这里用 [info script]
+#   推，`-out` 覆盖产物位置，源码永远从仓库取。
+set SCRIPT   [file normalize [info script]]
+set FPGA_DIR [file dirname $SCRIPT]
+set ROOT     [file dirname $FPGA_DIR]
+set RTL_DIR  [file join $ROOT rtl]
+set BRD_DIR  [file join $ROOT board]
+
+# ---- 0.2 默认参数（可被 -tclargs 覆盖）----
+set SRCSET   "axil"
+set STAGE    "bit"
+set TOP      "board_top_ps_rec"
+set PART     "xc7z020clg484-1"
+set JOBS     4
+set OUT      [file join $FPGA_DIR build]
+set EXTRA_XDC ""
+set BD_NAME  "soc_min"
+
+# ---- 0.3 解析命令行 ----
+set _argv $argv
+for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
+    set _a [lindex $_argv $_i]
+    # ★ 用 -glob 只为让 `-h*` 同时命中 -help / -h。
+    #   别写成 `switch -- $_a { {-help -h} {...} }` —— Tcl 8.6 的 switch 在
+    #   默认（-exact）模式下**不支持"一个 pattern 写成多元素列表"**，
+    #   会静默走到 default（这个坑实测踩过：-help 被当成"未知参数"）。
+    switch -glob -- $_a {
+        -srcset { incr _i; set SRCSET   [lindex $_argv $_i] }
+        -stage  { incr _i; set STAGE    [lindex $_argv $_i] }
+        -top    { incr _i; set TOP      [lindex $_argv $_i] }
+        -part   { incr _i; set PART     [lindex $_argv $_i] }
+        -jobs   { incr _i; set JOBS     [lindex $_argv $_i] }
+        -out    { incr _i; set OUT      [lindex $_argv $_i] }
+        -xdc    { incr _i; set EXTRA_XDC [lindex $_argv $_i] }
+        -bdname { incr _i; set BD_NAME  [lindex $_argv $_i] }
+        -h* {
+            puts "用法: vivado -mode batch -notrace -source fpga/build_min.tcl \\"
+            puts "        -tclargs \[-srcset axil|core|all\] \[-stage bd|synth|impl|bit\]"
+            puts "                  \[-top <module>\] \[-part <part>\] \[-jobs <n>\]"
+            puts "                  \[-out <dir>\] \[-xdc <file>\] \[-bdname <name>\]"
+            puts "  -srcset axil  只加 board/axil_slave.sv（默认，首次综合最快）"
+            puts "  -srcset core  rtl/ 全部 + board/ 的 board_top 依赖集（真记录仪）"
+            puts "  -srcset all   rtl/ + board/ 全部（最慢，找东西时用）"
+            puts "  -stage  bd    只建工程 + BD + validate（不综合）"
+            exit 0
+        }
+        default { error "未知参数 '$_a'（-help 看用法）" }
+    }
+}
+foreach {_n _v _ok} [list -srcset $SRCSET [expr {$SRCSET in {axil core all}}] \
+                          -stage  $STAGE  [expr {$STAGE  in {bd synth impl bit}}]] {
+    if {!$_ok} { error "参数 $_n 的值 '$_v' 不合法（见 -help）" }
+}
+
+# ---- 0.4 时钟：**这是本脚本最容易被误解的一个数** ----
+#   PCW_FPGA0_PERIPHERAL_FREQMHZ 只写进 FSBL 用的 ps7_init；而本工程的启动路径是
+#   JTAG 下载（不跑 ps7_init）⇒ PS 的 PLL 停在 BootROM 默认档 ⇒ PL 时钟（FCLK_CLK0）
+#   实际是 **36,111,110 Hz**，不是 50 MHz。
+#   写 36.363636（= 27.50 ns 周期，真实 27.69 ns）是**略保守**的安全方向；
+#   为什么不能写 50、更不能写 25/30：见 `docs/决策_启动路径.md` §5.1 的表。
+#   ★ 这一行是"纸面值"，真实值以固件开机时 SLCR 现场解码报出的 `fclk=` 为准。
+set FCLK_MHZ      "36.363636"
+# 换算关系（写死常量必须带出处，SPEC H1）：
+#   fs = fclk / 312 = 115,740.7 Sa/s（4 分频 × 3 序列通道 × 26 周期/转换）
+
+# ---- 0.5 由 >0.2 派生的路径 ----
+set PROJ_NAME "min_proj"
+set PROJ      [file join $OUT $PROJ_NAME]
+set IP_NAME   "min_slave_ip"
+set IP_REPO   [file join $OUT ip_repo]
+set IP_PROJ   [file join $OUT ip_pack]
+set SRC_DIR   [file join $OUT src]        ;# 生成物：prog.hex 等需要"工程自包含"的源
+
+puts "================================================================"
+puts "build_min.tcl  ROOT    = $ROOT"
+puts "               OUT     = $OUT"
+puts "               SRCSET  = $SRCSET   STAGE = $STAGE"
+puts "               PART    = $PART      JOBS  = $JOBS"
+puts "               FCLK    = $FCLK_MHZ MHz（纸面值；JTAG 启动实际 36.111 MHz）"
+puts "================================================================"
+
+# =============================================================================
+# 1) 源文件集合（`-srcset`）
+# -----------------------------------------------------------------------------
+#   axil : **只加 board/axil_slave.sv**。BD 的从口就是这个空壳 ——
+#          它把 AXI-Lite 接到本仓的"简单总线"（m_req/m_gnt/m_we/...），
+#          空壳的 m_* 侧用常量钉成"当拍授权 + 读回 0xDEADBEEF"，
+#          于是 PS 能立刻验证「M_AXI_GP0 → 互连 → AXI-Lite 从口」这条通路。
+#          一个文件 → 首次综合 1~2 分钟，最适合 B1' 的第一步。
+#   core : rtl/ 的 22 个**模块**文件（`para.sv` / `soc_map.sv` 是 include-only，
+#          带 `ifndef` 守卫、被别人 `include`，不能当编译单元加进来 ——
+#          它们走下面的 include_dirs）+ board/ 里 board_top 的直接依赖（见下）。
+#          BD 的从口换成 **board_top_ps_rec** 的 IP（两个 AXI-Lite 从口：
+#          DRAM 0x4000_0000 / 记录仪 MMIO 0x4001_0000），这就是 v1 的目标形态。
+#          依赖集是照 board_top.sv / board_top_ps_rec.sv 的例化清单数出来的
+#          （soc_bus / myCPU / uart_rx / boot_loader / sync_mem_dp / uart_tx /
+#            plic_lite / sync_mem / axil_slave / ps_ctrl / dram_shared /
+#            rec_mmio / xadc_sampler）。**故意不列**的是 HDMI/I2C/显示/扫描器
+#          那一堆 —— v1 不做，列进来只会让综合变慢。
+#   all  : rtl/ + board/ 全部 .sv（找东西/对照用；不是上板路径）。
+# =============================================================================
+set RTL_CORE [list \
+    "$RTL_DIR/myCPU.sv" "$RTL_DIR/IFU.sv" "$RTL_DIR/ICache.sv" \
+    "$RTL_DIR/Branch_Predictor.sv" "$RTL_DIR/IDU.sv" "$RTL_DIR/Reg_Stack.sv" \
+    "$RTL_DIR/RegisterFile.sv" "$RTL_DIR/CSR.sv" "$RTL_DIR/EXU.sv" \
+    "$RTL_DIR/ALU.sv" "$RTL_DIR/LSU.sv" "$RTL_DIR/DCache.sv" \
+    "$RTL_DIR/WBU.sv" "$RTL_DIR/Data_hazard.sv" "$RTL_DIR/Control.sv" \
+    "$RTL_DIR/add.sv" "$RTL_DIR/sext.sv" "$RTL_DIR/Reg.sv" \
+    "$RTL_DIR/MDU.sv" "$RTL_DIR/MDU_pipelined.sv" \
+    "$RTL_DIR/plic_lite.sv" "$RTL_DIR/clint.sv" \
+]
+# ★ 为什么 MDU.sv 和 MDU_pipelined.sv 都列：
+#   它们**模块名不同**（`MDU` vs `MDU_pipelined`），`rtl/EXU.sv` 例化的是
+#   `MDU_pipelined`，所以 `MDU` 是一个"编进去但没人用"的模块 —— 综合会把它优化掉。
+#   **不会**撞车（撞车只会发生在同名模块被定义两次时）。
+#   如果将来有人把 MDU.sv 复制成 MDU_pipelined 的副本，那就会真的撞车。
+
+set BRD_CORE [list \
+    "$BRD_DIR/board_top.sv" "$BRD_DIR/board_top_ps_rec.sv" \
+    "$BRD_DIR/soc_bus.sv" "$BRD_DIR/sync_mem.sv" "$BRD_DIR/sync_mem_dp.sv" \
+    "$BRD_DIR/dram_shared.sv" "$BRD_DIR/ps_ctrl.sv" \
+    "$BRD_DIR/uart_rx.sv" "$BRD_DIR/uart_tx.sv" "$BRD_DIR/boot_loader.sv" \
+    "$BRD_DIR/axil_slave.sv" "$BRD_DIR/rec_mmio.sv" "$BRD_DIR/xadc_sampler.sv" \
+]
+
+switch -- $SRCSET {
+    axil {
+        set SRC_LIST   [list "$BRD_DIR/axil_slave.sv"]
+        set PACK_TOP   "axil_slave"
+        set CLK_PORT   "aclk"
+        set RST_PORT   "aresetn"
+        set NUM_MI     1
+        set N_AXI_SLV  1
+    }
+    core {
+        set SRC_LIST   [concat $RTL_CORE $BRD_CORE]
+        set PACK_TOP   $TOP
+        set CLK_PORT   "fclk"
+        set RST_PORT   "periph_resetn"
+        set NUM_MI     2
+        set N_AXI_SLV  2
+    }
+    all {
+        set SRC_LIST   [concat $RTL_CORE [glob -nocomplain "$BRD_DIR/*.sv"]]
+        set PACK_TOP   $TOP
+        set CLK_PORT   "fclk"
+        set RST_PORT   "periph_resetn"
+        set NUM_MI     2
+        set N_AXI_SLV  2
+    }
+}
+# 去重（core 模式下 BRD_CORE 与 glob 可能重叠；`lsort -unique` 顺便排序便于比对日志）
+set SRC_LIST [lsort -unique $SRC_LIST]
+foreach _f $SRC_LIST {
+    if {![file exists $_f]} { error "缺源文件: $_f（-srcset $SRCSET 需要它）" }
+}
+puts "==> 源文件 $SRC_LIST —— 共 [llength $SRC_LIST] 个 .sv"
+
+# =============================================================================
+# 2) 目录准备
+#    ★ 只删**本脚本自己的产物目录**（$PROJ / $IP_PROJ / $IP_REPO），
+#      绝不碰仓库里的源码；删不掉时给"人话"提示（GUI 开着工程会占用）。
+#    ★ 不删 $OUT 本身：同一份 $OUT 里可以同时留 ip_repo 与上次的工程做对照。
+# =============================================================================
+foreach _d [list $OUT $SRC_DIR] { file mkdir $_d }
+
+# prog.hex：core/all 模式下 board_top 的 IROM_INIT 默认要读它。
+#   抄 build_project_ila.tcl 的做法：拷到工程自己的源目录，让工程自包含、可搬走。
+if {$SRCSET ne "axil"} {
+    set _hex [file join $ROOT prog.hex]
+    if {[file exists $_hex]} {
+        file copy -force $_hex [file join $SRC_DIR prog.hex]
+        puts "==> prog.hex → $SRC_DIR"
+    } else {
+        puts "WARN: 没有 $ROOT/prog.hex，IROM 会读不到初始化文件（综合可能报错）"
+    }
+}
+
+#   每次都是干净的一张图（不区分 -stage）：BD/IP 打包这类东西一旦留旧状态，
+#   症状会是"改了源文件但位流没变"，比重建慢更糟。
+foreach _d [list $PROJ $IP_PROJ $IP_REPO] {
+    if {[file exists $_d]} {
+        if {[catch {file delete -force $_d} _msg]} {
+            puts "================================================================"
+            puts "ERROR: 删不掉 $_d"
+            puts "原因：$_msg"
+            puts "最可能：Vivado GUI 正开着这个工程（$PROJ_NAME.xpr）或 IP 打包工程。"
+            puts "处理：1) GUI 里 File -> Close Project；或"
+            puts "      2) 换一个 -out 目录重跑（例如 -out $OUT/run2）；或"
+            puts "      3) 手工删/改名 $_d 后重跑。"
+            puts "================================================================"
+            error "产物目录被占用，无法重建"
+        }
+    }
+}
+
+# =============================================================================
+# 3) 打包从口 IP（AXI-Lite 从口 → BD 里可连的接口）
+# -----------------------------------------------------------------------------
+#   为什么必须打包、不能用 `create_bd_cell -type module -reference`：
+#     本仓的从口是**离散端口**（s_axil_awaddr / s_axil_awvalid / ...），
+#     而 BD 的互连只认**接口（interface）**。模块引用（module reference）在 BD 里
+#     是一堆离散 pin，没有 Tcl 途径把它们"打组"成 AXI 接口 —— 那是 GUI 的
+#     Create Interface Pin 动作。`ipx::infer_bus_interfaces` 就是干这件事的官方命令，
+#     所以流程是：先把 RTL 包成 IP（自动认出 aximm/clock/reset 接口），再在 BD 里例化。
+#     （归档文档 `_legacy_11-22/AXI_总线化_6_7.md` §#7 记载的正是这条路，且当时
+#       `infer_bus_interfaces` 确实认出了 `s_axil_*`。）
+#
+#   为什么单独开一个工程打包：`ipx::package_project` 会**接管**当前工程并把它变成
+#   IP 工程；在同一个工程里既打包又建 BD 会互相干扰。打完 close_project 再建主工程。
+#
+#   ★ 本节所有 ipx:: 命令都带 TODO(未验证)：本仓 build_project_ila.tcl 里没有 BD/IP
+#     打包的先例，这些参数（尤其 -taxonomy / infer_bus_interfaces 的调用次数）
+#     第一次实跑时按日志校正。
+# =============================================================================
+puts "==> \[3\] 打包从口 IP：$PACK_TOP → $IP_REPO/$IP_NAME"
+create_project -force ip_pack $IP_PROJ -part $PART
+set_property target_language Verilog [current_project]
+set_property default_lib work [current_project]
+# 手工编译顺序（理由同 build_project_ila.tcl §1：2025.2 的自动层次扫描会静默失败）
+set_property source_mgmt_mode None [current_project]
+
+add_files -norecurse $SRC_LIST
+foreach _f [get_files -of [get_filesets sources_1]] {
+    if {[string equal -nocase [file extension $_f] ".sv"]} {
+        set_property file_type SystemVerilog $_f
+    }
+}
+set_property include_dirs [list $RTL_DIR $SRC_DIR] [current_fileset]
+set_property top $PACK_TOP [current_fileset]
+
+# TODO(未验证)：package_project 的参数是 UG896 的常规写法，本仓无先例。
+if {[catch {
+    ipx::package_project -root_dir $IP_REPO -vendor user.org -library user \
+        -taxonomy /UserIP -name $IP_NAME -version 1.0 -import_files -set_current true
+} _msg]} {
+    puts "================================================================"
+    puts "ERROR: ipx::package_project 失败：$_msg"
+    puts "备选（GUI，5 分钟）："
+    puts "  1) Vivado 打开 $IP_PROJ/ip_pack.xpr；"
+    puts "  2) Tools -> Create and Package New IP -> Package your current project；"
+    puts "  3) 在 IP 打包界面里对 \(Re-Package IP\) 逐个 AXI 端口组点"
+    puts "     'Create Interface Pin' 认成 AXI4-Lite 从口；"
+    puts "  4) Review and Package -> Re-Package IP；"
+    puts "  5) 重新跑本脚本时用 -out 指向同一个 \$OUT（ip_repo 已存在时会重建，"
+    puts "     若不想重建，见 README 的'IP 同名遮蔽'一条）。"
+    puts "================================================================"
+    error "IP 打包失败，BD 无法继续"
+}
+
+# ---- 3.1 让 IP 认出接口：AXI4-Lite 从口 + 时钟 + 复位 ----
+#   ★ 顺序：先 aximm（它按端口前缀分组：s_axil_* / s_axil_mmio_*），再 clk/rst。
+#   ★ 为什么调两次 aximm：一次调用按"公共前缀"认一组；两个从口的板级顶层
+#     （board_top_ps_rec 的 s_axil_* 与 s_axil_mmio_*）需要第二次才会被认全。
+#     第一次就把所有组认完时，第二次是空操作（不会报错）。
+#   TODO(未验证)：调用次数与 group 名以实跑日志为准。
+ipx::infer_bus_interfaces xilinx.com:interface:aximm_rtl:1.0 [ipx::current_core]
+if {$N_AXI_SLV > 1} {
+    ipx::infer_bus_interfaces xilinx.com:interface:aximm_rtl:1.0 [ipx::current_core]
+}
+ipx::infer_bus_interface $CLK_PORT xilinx.com:signal:clock_rtl:1.0 [ipx::current_core]
+ipx::infer_bus_interface $RST_PORT xilinx.com:signal:reset_rtl:1.0 [ipx::current_core]
+ipx::save_core [ipx::current_core]
+
+# 自检：把认出来的接口打出来（**实跑时先看这几行**，后面的连线全靠它们）
+#   属性名不一定在每版都一样，所以每个 get_property 都 catch 一下；
+#   宁可打印空，也别在这里 error（自检不该把流程掐死）。
+puts "---- IP 接口自检 ----"
+set _core [ipx::current_core]
+puts "  core = $IP_NAME"
+foreach _bi [ipx::get_bus_interfaces * -of_objects $_core] {
+    set _binm ""
+    catch { set _binm [get_property name $_bi] }
+    set _bity ""
+    catch { set _bity [get_property type $_bi] }
+    set _bivl ""
+    catch { set _bivl [get_property busDefinition $_bi] }
+    puts "  BUSIF  name=$_binm  type=$_bity  busdef=$_bivl"
+}
+close_project
+
+# =============================================================================
+# 4) 建主工程 + 加源 + 加约束
+# =============================================================================
+puts "==> \[4\] 建主工程：$PROJ"
+create_project -force $PROJ_NAME $PROJ -part $PART
+set_property target_language Verilog [current_project]
+set_property default_lib work [current_project]
+set_property source_mgmt_mode None [current_project]
+
+# 4.1 IP 仓库
+set_property ip_repo_paths [list $IP_REPO] [current_project]
+update_ip_catalog
+puts "==> ip_repo_paths = [get_property ip_repo_paths [current_project]]"
+
+# 4.2 源码（.sv 必须逐个标 SystemVerilog，工程默认按 Verilog 解析会错）
+add_files -norecurse $SRC_LIST
+foreach _f [get_files -of [get_filesets sources_1]] {
+    if {[string equal -nocase [file extension $_f] ".sv"]} {
+        set_property file_type SystemVerilog $_f
+    }
+}
+set_property include_dirs [list $RTL_DIR $SRC_DIR] [current_fileset]
+if {[file exists [file join $SRC_DIR prog.hex]]} {
+    add_files -norecurse [list [file join $SRC_DIR prog.hex]]
+    catch { set_property file_type {Memory Initialization Files} \
+            [get_files [file join $SRC_DIR prog.hex]] }
+}
+
+# 4.3 约束
+#   ★ B1' 的空壳/记录仪 BD **一个 PL 引脚都不用**：
+#       PS UART1 走 MIO（由 PS7 自己管，不需要 XDC）、
+#       时钟/复位由 PS 给（BD 内部网络）、
+#       LED/UART/IRQ 这些板级端口在 BD 里不引出。
+#     ⇒ 默认不加 XDC 也能出位流，而且不会有 NSTD-1/UCIO-1（"端口没引脚"）。
+#   ★ 一旦你把 led/uart 引到引脚（`make_bd_pins_external`），就**必须**给 -xdc，
+#     否则 write_bitstream 会卡在 DRC NSTD-1/UCIO-1。
+if {$EXTRA_XDC ne ""} {
+    if {![file exists $EXTRA_XDC]} { error "找不到 -xdc 指定的约束: $EXTRA_XDC" }
+    add_files -fileset constrs_1 -norecurse $EXTRA_XDC
+    puts "==> 约束: $EXTRA_XDC"
+} else {
+    puts "==> 约束: 未加（B1' 无 PL 引脚，见本段注释；要加引脚请给 -xdc）"
+}
+# 顶层此时还没定（要等 BD 的 wrapper），先不 set_property top。
+
+# =============================================================================
+# 5) 建 BD：PS7 + M_AXI_GP0 + axi_* + AXI-Lite 从口
+# -----------------------------------------------------------------------------
+#   结构（与归档 `记录仪_HDMI_方案.md` §32.2 的图一致，只是从口数量按 srcset 变）：
+#
+#     PS7 M_AXI_GP0 ─► axi_protocol_converter(AXI3→AXI4-Lite)
+#                    ─► axi_interconnect (1 SI / N MI)
+#                    ─┬─ M00 ─► 从口 S_AXI        （axil_slave 空壳 或 board_top 的 DRAM 口）
+#                    └─ M01 ─► 从口 S_AXIL_MMIO   （core 模式：记录仪 MMIO）
+#
+#   三个必须显式写出来的连接（漏了就是"能综合、上板不工作"）：
+#     1) FCLK_CLK0 → **M_AXI_GP0_ACLK**：PS 的 AXI 主口自己的时钟，最容易漏；
+#     2) FCLK_CLK0 → 互连/从口的 ACLK（同一个时钟，别拿别的时钟凑）；
+#     3) FCLK_RESET0_N → proc_sys_reset.ext_reset_in，peripheral_aresetn
+#        → 互连 ARESETN + 从口 aresetn（**复位同源**：全部来自 PS 的同一个复位）。
+#        ⚠ 归档 §31.5 的硬约束：**先有 PL 侧复位和时钟，ARM 才能访问**，
+#          顺序错了从端不出响应 —— 所以这里用 proc_sys_reset 统一释放。
+#
+#   ★ 本节所有 create_bd_* / connect_bd_* / assign/create_bd_addr_seg 命令都带
+#     TODO(未验证)：build_project_ila.tcl 里没有任何 BD 代码可抄（那份是纯 PL）。
+# =============================================================================
+puts "==> \[5\] 建 BD：$BD_NAME"
+create_bd_design $BD_NAME
+current_bd_design $BD_NAME
+
+# ---- 5.1 PS7 ----
+#   ★ 本机**没装 ZedBoard board file**（`get_board_parts *zed*` 为空），所以 PS7
+#     不能套 preset，只能配最小集：M_AXI_GP0 + FCLK0 36.363636 MHz + UART1(MIO48/49)，
+#     **不用 DDR**（PS 程序跑 OCM，256 KB 够 B1' 用）。
+#   TODO(未验证)：PCW_* 属性名以 2025.2 的 PS7 v5.5 为准；下面每一行都在设置后
+#     读回并打印，日志里 `readback` 与 `want` 不一致时就是属性名写错了。
+create_bd_cell -type ip -vlnv xilinx.com:ip:processing_system7:5.5 processing_system7_0
+set _ps7 [get_bd_cells processing_system7_0]
+
+set _ps7_cfg [list \
+    CONFIG.PCW_USE_M_AXI_GP0            {1} \
+    CONFIG.PCW_USE_M_AXI_GP1            {0} \
+    CONFIG.PCW_USE_S_AXI_HP0            {0} \
+    CONFIG.PCW_USE_S_AXI_ACP            {0} \
+    CONFIG.PCW_EN_CLK0_PORT             {1} \
+    CONFIG.PCW_EN_RST0_PORT             {1} \
+    CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ $FCLK_MHZ \
+    CONFIG.PCW_USE_FABRIC_INTERRUPT     {0} \
+    CONFIG.PCW_UIPARAM_DDR_ENABLE       {0} \
+    CONFIG.PCW_UART1_PERIPHERAL_ENABLE  {1} \
+    CONFIG.PCW_UART1_UART1_IO           {MIO 48 .. 49} \
+    CONFIG.PCW_UART0_PERIPHERAL_ENABLE  {0} \
+    CONFIG.PCW_TTC0_PERIPHERAL_ENABLE   {0} \
+]
+set_property -dict $_ps7_cfg $_ps7
+foreach {_k _v} $_ps7_cfg {
+    set _got ""
+    catch { set _got [get_property $_k $_ps7] }
+    puts "  PS7 $_k = $_got   (want $_v)"
+}
+
+# ---- 5.2 复位：PS 的 FCLK_RESET0_N → proc_sys_reset → 全 PL ----
+#   为什么不用 FCLK_RESET0_N 直连：它是**异步**低有效，而 AXI 从端要的是"同步释放"
+#   的 aresetn；proc_sys_reset 干的就是这件事（异步置位、同步释放）。
+#   ★ 复位同源 = 互连/从口全部来自**同一个** proc_sys_reset，不许出现第二个复位源。
+#   ★ C_AUX_RESET_HIGH {1} 不能省：aux_reset_in 在这张图里**不连**（BD 会把它钉 0），
+#     若极性设成 0（低有效），"钉 0"就等于**永久按住复位** —— 典型症状是
+#     "综合实现全过、上板 PS 一访问 AXI 就没响应"。设成 1（高有效）⇒ 钉 0 = 不复位。
+create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_ps7
+set_property -dict [list \
+    CONFIG.C_EXT_RST_WIDTH {1} \
+    CONFIG.C_AUX_RESET_HIGH {1} \
+    CONFIG.C_NUM_BUS_RST {1} \
+    CONFIG.C_NUM_PERP_RST {1} \
+] [get_bd_cells rst_ps7]
+
+# ---- 5.3 协议转换：PS 的 M_AXI_GP0 是 AXI3，从口是 AXI4-Lite ----
+#   ★ 归档 §32.3 踩过的坑：`axi_interconnect` 的 SI/MI_PROTOCOL 是**只读**属性，
+#     想靠它做协议转换会失败 ⇒ 必须显式插 axi_protocol_converter。
+#   TODO(未验证)：CONFIG.MI_PROTOCOL/SI_PROTOCOL 的取值字符串。
+create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter:2.1 axi_pc
+set_property -dict [list \
+    CONFIG.SI_PROTOCOL {AXI3} \
+    CONFIG.MI_PROTOCOL {AXI4LITE} \
+    CONFIG.TRANSLATION_MODE {2} \
+] [get_bd_cells axi_pc]
+
+# ---- 5.4 互连 ----
+#   TODO(未验证)：NUM_MI 与 MI 协议由互连自动推导；MI 侧接的是 AXI4-Lite，
+#     互连会自动插转换器，不需要再手动配 MI_PROTOCOL（只读）。
+create_bd_cell -type ip -vlnv xilinx.com:ip:axi_interconnect:2.1 axi_ic
+set_property -dict [list CONFIG.NUM_SI {1} CONFIG.NUM_MI $NUM_MI] [get_bd_cells axi_ic]
+
+# ---- 5.5 从口：把打包好的 IP 放进来 ----
+#   TODO(未验证)：VLNV 的 vendor/library/name/version 必须与 §3 打包时一致；
+#     这里用 glob 在 IP 目录里找（找不到就让 update_ip_catalog 之后再报错）。
+set _vlnv "user.org:user:$IP_NAME:1.0"
+if {[llength [get_ipdefs -quiet $_vlnv]] == 0} {
+    # 兜底：有些版本写成 "user.org:user:<name>:1.0" 之外的规范
+    set _found [get_ipdefs -quiet -filter "NAME == $IP_NAME"]
+    if {[llength $_found]} {
+        set _vlnv [lindex $_found 0]
+        puts "==> IP VLNV 由 filter 得到：$_vlnv"
+    } else {
+        error "IP 仓库里找不到 $IP_NAME（看 $IP_REPO 与 update_ip_catalog 的日志）"
+    }
+}
+create_bd_cell -type ip -vlnv $_vlnv slave_0
+set _slv [get_bd_cells slave_0]
+puts "==> 从口 cell = slave_0   IP = [get_property VLNV $_slv]"
+
+# ---- 5.6 时钟 / 复位连线（**每一条都必须显式**）----
+#   1) FCLK_CLK0 → **M_AXI_GP0_ACLK**：PS 的 AXI 主口自己的时钟。**最容易漏**，
+#      漏了的现象是"综合实现都过、上板一访问就挂死"，而且不报错。
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
+               [get_bd_pins processing_system7_0/M_AXI_GP0_ACLK]
+#   2) 同一个 FCLK_CLK0 → 复位同步器 / 协议转换 / 互连各口 / **从口**
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
+               [get_bd_pins rst_ps7/slowest_sync_clk] \
+               [get_bd_pins axi_pc/aclk] \
+               [get_bd_pins axi_ic/ACLK] \
+               [get_bd_pins axi_ic/S00_ACLK]
+for {set _m 0} {$_m < $NUM_MI} {incr _m} {
+    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
+                   [get_bd_pins axi_ic/M0${_m}_ACLK]
+}
+#   3) 从口的时钟：打包时把 $CLK_PORT 认成了 clock 接口 ⇒ 在 BD 里是**pin**，
+#      用 get_bd_pins 连（不是 intf）。名字对不上时打印人话，别闷着报 "no objects matched"。
+if {[catch {
+    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
+                   [get_bd_pins slave_0/$CLK_PORT]
+} _msg]} {
+    puts "WARN: 从口时钟口 slave_0/$CLK_PORT 连不上：$_msg"
+    puts "      ↑ 说明 IP 打包时 \$CLK_PORT 没被认成 clock 接口，回 §3 的 IP 接口自检看日志"
+}
+#   4) 复位：PS 的 FCLK_RESET0_N → 同步器；同步器两个输出都来自**同一个**源
+connect_bd_net [get_bd_pins processing_system7_0/FCLK_RESET0_N] \
+               [get_bd_pins rst_ps7/ext_reset_in]
+connect_bd_net [get_bd_pins rst_ps7/interconnect_aresetn] \
+               [get_bd_pins axi_pc/aresetn] \
+               [get_bd_pins axi_ic/ARESETN] \
+               [get_bd_pins axi_ic/S00_ARESETN]
+for {set _m 0} {$_m < $NUM_MI} {incr _m} {
+    connect_bd_net [get_bd_pins rst_ps7/interconnect_aresetn] \
+                   [get_bd_pins axi_ic/M0${_m}_ARESETN]
+}
+if {[catch {
+    connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn] \
+                   [get_bd_pins slave_0/$RST_PORT]
+} _msg]} {
+    puts "WARN: 从口复位口 slave_0/$RST_PORT 连不上：$_msg"
+}
+
+# ---- 5.7 AXI 连线：PS → 协议转换 → 互连 → 从口 ----
+connect_bd_intf_net [get_bd_intf_pins processing_system7_0/M_AXI_GP0] \
+                    [get_bd_intf_pins axi_pc/S_AXI]
+connect_bd_intf_net [get_bd_intf_pins axi_pc/M_AXI] \
+                    [get_bd_intf_pins axi_ic/S00_AXI]
+
+# 找从口的 AXI4-Lite 接口（打包后名字可能是 S_AXIL / S_AXI，不硬编码）
+#   ★ 这也是"从口端口是否匹配"的判据：axil_slave 的 s_axil_* 端口组
+#     与 AXI4-Lite 逐线同名（awaddr/awprot/awvalid/... 全有），所以 infer 一定认得出；
+#     rec_mmio 的 we/idx/wdata/rdata **不是** AXI（那是本仓的简单总线），
+#     所以 v1 的 BD **只能**放 axil_slave / board_top_ps_rec 的封装，不能直接放 rec_mmio。
+set _axi_slave_intfs [list]
+foreach _ip [get_bd_intf_pins -of_objects $_slv] {
+    set _mode ""
+    catch { set _mode [get_property MODE $_ip] }
+    set _vlnv_i ""
+    catch { set _vlnv_i [get_property VLNV $_ip] }
+    puts "  intf pin [get_property NAME $_ip]  mode=$_mode  vlnv=$_vlnv_i"
+    if {[string match -nocase "*aximm*" $_vlnv_i] || [string match -nocase "S_AXI*" [get_property NAME $_ip]]} {
+        lappend _axi_slave_intfs $_ip
+    }
+}
+if {[llength $_axi_slave_intfs] < $N_AXI_SLV} {
+    error "从口只认出 [llength $_axi_slave_intfs] 个 AXI 接口，需要 $N_AXI_SLV 个（回 §3 的 IP 接口自检看日志）"
+}
+
+# M00 → 主从口；core 模式下 M01 → MMIO 从口（名字含 MMIO 的那个）
+#   ★ 每个 MI 只能连**一次**（重复 connect_bd_intf_net 会报 "already connected"）
+set _m00_intf [lindex $_axi_slave_intfs 0]
+if {$N_AXI_SLV == 1} {
+    connect_bd_intf_net [get_bd_intf_pins axi_ic/M00_AXI] $_m00_intf
+    puts "==> M00 → [get_property NAME $_m00_intf]"
+} else {
+    set _mmio_intf ""
+    foreach _ip $_axi_slave_intfs {
+        set _nm ""
+        catch { set _nm [get_property NAME $_ip] }
+        if {[string match -nocase "*MMIO*" $_nm]} { set _mmio_intf $_ip }
+    }
+    if {$_mmio_intf eq ""} {
+        # 认出来的顺序不保证；退化为"第二个"
+        set _mmio_intf [lindex $_axi_slave_intfs 1]
+        puts "WARN: 从口接口名里没有 MMIO，退化用第二个 [_nm]"
+    }
+    connect_bd_intf_net [get_bd_intf_pins axi_ic/M00_AXI] $_m00_intf
+    connect_bd_intf_net [get_bd_intf_pins axi_ic/M01_AXI] $_mmio_intf
+    puts "==> M00 → [get_property NAME $_m00_intf]，M01 → [get_property NAME $_mmio_intf]"
+}
+
+# ---- 5.8 空壳的"简单总线"侧：用常量把 m_* 钉成"当拍授权 + 读回 0xDEADBEEF" ----
+#   只有 axil 模式需要（core 模式下 m_* 在 IP 内部已经连好）。
+#   这样空壳的行为是：写 → 当拍 m_gnt=1 → bresp OKAY；读 → 当拍授权、下一拍
+#   m_rvalid=1 且 m_rdata=0xDEADBEEF。PS 侧读到 0xDEADBEEF 就证明整条 AXI 通了。
+if {$SRCSET eq "axil"} {
+    # TODO(未验证)：xlconstant 的 CONFIG 名（CONST_WIDTH / CONST_VAL）与 BD 连线。
+    create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_gnt
+    set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {1}] [get_bd_cells const_gnt]
+    create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_rvalid
+    set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {1}] [get_bd_cells const_rvalid]
+    create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_rdata
+    # 0xDEADBEEF = 3735928559
+    set_property -dict [list CONFIG.CONST_WIDTH {32} CONFIG.CONST_VAL {3735928559}] \
+        [get_bd_cells const_rdata]
+    # m_* 是 IP 的**离散**引脚，直接按名字连（拼错会在这里报错，正好当检查）
+    connect_bd_net [get_bd_pins const_gnt/dout]    [get_bd_pins slave_0/m_gnt]
+    connect_bd_net [get_bd_pins const_rvalid/dout] [get_bd_pins slave_0/m_rvalid]
+    connect_bd_net [get_bd_pins const_rdata/dout]  [get_bd_pins slave_0/m_rdata]
+    puts "==> 空壳：m_gnt=1, m_rvalid=1, m_rdata=0xDEADBEEF（读回值就是通路的判据）"
+} else {
+    # core 模式：板级侧端口（uart_rx）在 BD 里不引出，显式拉 0 免得被当浮空输入
+    # TODO(未验证)：uart_rx 这种端口在 BD 里未连接时是否已被自动钉 0。
+    catch {
+        create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_zero
+        set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {0}] \
+            [get_bd_cells const_zero]
+        connect_bd_net [get_bd_pins const_zero/dout] [get_bd_pins slave_0/uart_rx]
+    }
+}
+
+# ---- 5.9 地址 ----
+#   ★ 归档 §32.3 踩过的坑：`assign_bd_address` 会给从口要一个 512 MB 段，
+#     第二个从口进来时直接和第一段重叠 ⇒ **手工 create_bd_addr_seg**，范围自己定。
+#     v1 的地址划分（与归档 §32.3 一致，也是 SPEC §2 说的"新 BD 0x4001_0000"）：
+#       DRAM 窗  0x4000_0000  64 KB
+#       MMIO 窗  0x4001_0000   4 KB（寄存器索引 = addr[7:2]，正好 64 个 idx）
+#     axil 模式只有一个从口，给 4 KB 就够（寄存器窗口的语义）。
+#   TODO(未验证)：addr_seg 的名字（Reg/reg0）随工具版本变，所以不硬编码名字，
+#     而是**按接口**取它的 memory map 段（`-of_objects <intf_pin>`）；
+#     取不到才退回按 cell 取（多从口时那会拿到第一个，容易配错窗，所以只当兜底）。
+set _map [list]
+if {$SRCSET eq "axil"} {
+    lappend _map [list 0x40010000 4K $_m00_intf "SEG_M00"]
+} else {
+    lappend _map [list 0x40000000 64K $_m00_intf "SEG_DRAM"]
+    lappend _map [list 0x40010000 4K  $_mmio_intf "SEG_MMIO"]
+}
+foreach _e $_map {
+    lassign $_e _off _rng _intf _segname
+    set _cell [get_bd_cells -of_objects $_intf]
+    set _segs [get_bd_addr_segs -quiet -of_objects $_intf]
+    if {[llength $_segs] == 0} {
+        puts "WARN: 接口 [get_property NAME $_intf] 上取不到地址段，退回按 cell 取（多从口时要人工核对）"
+        set _segs [get_bd_addr_segs -quiet -of_objects $_cell]
+    }
+    if {[llength $_segs] == 0} { error "从口 $_cell 没有地址段（IP 的 memory map 没生成）" }
+    set _seg [lindex $_segs 0]
+    create_bd_addr_seg -range $_rng -offset $_off \
+        [get_bd_addr_spaces processing_system7_0/Data] $_seg $_segname
+    puts "  地址: $_segname  $_off  $_rng  → $_seg"
+}
+
+# ---- 5.10 校验 + 生成 ----
+#   顺序不能反：先 validate（便宜、错误定位准），再 save，再（可选）generate_target。
+#   ★ generate_target 对工程模式下的 BD 通常是自动的（综合时自己会生成）；
+#     这里加一次只是保险，失败**不算错**，所以包在 catch 里。
+validate_bd_design
+save_bd_design
+catch { generate_target all [get_files "$BD_NAME.bd"] }
+puts "==> BD \"$BD_NAME\" validate 通过"
+
+# =============================================================================
+# 6) BD wrapper + 顶层
+# -----------------------------------------------------------------------------
+#   为什么一定要 wrapper：Vivado 的"BD 当顶层"要靠一个自动生成的 HDL wrapper
+#   把 BD 包成 module；直接 set_property top <bd_name> 在 batch 模式下不可靠。
+#   ★ make_wrapper 的返回值在 2023+ 版本里可能是 dict（key=wrapper）也可能是
+#     单元素 list —— 两种都兜住，别在这里因为返回值形状挂掉。
+# =============================================================================
+set _bd_file [get_files "$BD_NAME.bd"]
+set _mw [make_wrapper -files $_bd_file -top]
+set _wrap ""
+if {[catch {dict get $_mw wrapper} _w1]} {
+    set _wrap [lindex $_mw 0]
+} else {
+    set _wrap $_w1
+}
+if {$_wrap eq "" || ![file exists $_wrap]} { error "make_wrapper 没给出 wrapper 文件：$_mw" }
+add_files -norecurse $_wrap
+set_property top [file rootname [file tail $_wrap]] [current_fileset]
+puts "==> 顶层 = [get_property top [current_fileset]]  （wrapper: $_wrap）"
+update_compile_order -fileset sources_1
+
+# 打一份清单（GUI 里核对用，抄 build_project_ila.tcl §4 的做法）
+puts "---- 工程源文件清单 ----"
+foreach _f [get_files -of [get_filesets sources_1]] { puts "  SRC  [file tail $_f]" }
+foreach _f [get_files -of [get_filesets constrs_1]] { puts "  XDC  [file tail $_f]" }
+puts "  TOP  = [get_property top [current_fileset]]"
+puts "  PART = [get_property part [current_project]]"
+catch { set_property target_simulator XSim [current_project] }
+
+# =============================================================================
+# 7) 跑流程：synth_1 → impl_1（按 -stage）
+# =============================================================================
+if {$STAGE eq "bd"} {
+    puts "================================================================"
+    puts "RESULT stage = bd（只建到 BD validate，不综合）"
+    puts "RESULT xpr   = $PROJ/$PROJ_NAME.xpr"
+    puts "RESULT bd    = $PROJ/$PROJ_NAME.srcs/sources_1/bd/$BD_NAME/$BD_NAME.bd"
+    puts "RESULT build OK (bd only)"
+    puts "================================================================"
+    close_project
+    return
+}
+
+puts "==> \[7\] 综合（jobs=$JOBS）"
+reset_run synth_1
+launch_runs synth_1 -jobs $JOBS
+wait_on_run synth_1
+if {[get_property PROGRESS [get_runs synth_1]] != "100%"} {
+    error "综合失败：PROGRESS=[get_property PROGRESS [get_runs synth_1]]\
+ STATUS=[get_property STATUS [get_runs synth_1]]  ← 看 $PROJ/$PROJ_NAME.runs/synth_1/runme.log"
+}
+puts "==> 综合完成"
+open_run synth_1 -name synth_1
+report_utilization -file "$OUT/util_post_synth.rpt"
+# BD 里的 IP 有没有真的进设计，综合这一步就能确认
+puts "RESULT synth cells = [llength [get_cells -hier]]"
+close_design
+
+if {$STAGE eq "synth"} {
+    puts "================================================================"
+    puts "RESULT stage = synth（只到综合）"
+    puts "RESULT dcp   = $PROJ/$PROJ_NAME.runs/synth_1/[get_property top [current_fileset]].dcp"
+    puts "RESULT build OK (synth only)"
+    puts "================================================================"
+    close_project
+    return
+}
+
+puts "==> \[8\] 实现（jobs=$JOBS）"
+if {$STAGE eq "impl"} {
+    launch_runs impl_1 -to_step route_design -jobs $JOBS
+} else {
+    launch_runs impl_1 -to_step write_bitstream -jobs $JOBS
+}
+wait_on_run impl_1
+# ★ 判"实现成没成"用 **STATUS 里有没有 Complete**，不要只看 PROGRESS：
+#   `-stage impl` 停在 route_design 时，impl_1 的默认最后一步 write_bitstream 没跑，
+#   PROGRESS 可能停在 83% 之类 —— 用 PROGRESS==100% 判会**误报失败**。
+set _ist_ok 0
+set _ist [get_property STATUS [get_runs impl_1]]
+if {[string match -nocase "*complete*" $_ist]} {
+    set _ist_ok 1
+} elseif {$STAGE eq "bit" && [get_property PROGRESS [get_runs impl_1]] eq "100%"} {
+    set _ist_ok 1
+}
+if {!$_ist_ok} {
+    error "实现失败：STATUS=$_ist  PROGRESS=[get_property PROGRESS [get_runs impl_1]]\
+  ← 看 $PROJ/$PROJ_NAME.runs/impl_1/runme.log"
+}
+puts "==> 实现完成（STATUS=$_ist）"
+
+open_run impl_1
+report_utilization    -file "$OUT/util_post_route.rpt"
+report_timing_summary -file "$OUT/timing_post_route.rpt"
+report_drc            -file "$OUT/drc.rpt"
+set _wns ""
+catch { set _wns [get_property SLACK [get_timing_paths -delay_type max]] }
+set _whs ""
+catch { set _whs [get_property SLACK [get_timing_paths -delay_type min]] }
+puts "RESULT WNS = $_wns ns    RESULT WHS = $_whs ns"
+close_design
+
+# =============================================================================
+# 9) 结果汇总
+# =============================================================================
+set _top [get_property top [current_fileset]]
+set _bit "$PROJ/$PROJ_NAME.runs/impl_1/$_top.bit"
+puts "================================================================"
+puts "RESULT stage = $STAGE"
+puts "RESULT xpr   = $PROJ/$PROJ_NAME.xpr"
+puts "RESULT bd    = $BD_NAME"
+puts "RESULT top   = $_top"
+if {[file exists $_bit]} {
+    puts "RESULT bit   = $_bit  ([expr {[file size $_bit]/1024}] KB)"
+    puts ""
+    puts "下一步（B1' 验收）："
+    puts "  xsdb -eval \"connect; targets; rst -system; fpga -file {[file normalize $_bit]}; con\""
+    puts "  然后开 COM13（115200 8N1）看 PS UART1 的 banner。"
+    puts "  ★ 本脚本**没有**下载位流，也没有验过 PS 侧软件 —— 那属于 B1' 的后半段。"
+} else {
+    puts "RESULT bit   = 未生成（stage=$STAGE）"
+}
+puts "RESULT files = [llength [get_files]]"
+puts "RESULT runs  = [get_runs]"
+puts "RESULT build OK"
+puts "================================================================"
+puts "NOTE: BD / IP 打包段已在 Vivado 2025.2 实跑通过（-srcset axil/core 的 -stage bd）；"
+puts "      综合/实现/位流见 fpga/README.md §7 的验证矩阵。"
+
+close_project

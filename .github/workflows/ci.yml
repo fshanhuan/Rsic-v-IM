@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: MIT
+# CI for the EES331 scope/recorder repository.
+#
+# Design notes:
+#   * Windows runner only -- the project is a Windows-hosted Zynq workflow
+#     (Vivado, COM ports, PowerShell), so testing on Linux would test the
+#     wrong thing.
+#   * Scripts under tools/ and diag/ are written by other workstreams and may
+#     not exist yet, so every step that needs them is guarded with
+#     `hashFiles(...) != ''`. A guard that is false SKIPS the step, it never
+#     turns the job red.
+#   * Every step is explicitly `continue-on-error: false`: a failure must fail
+#     the build, no silent green.
+
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: windows-checks
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        continue-on-error: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        continue-on-error: false
+        with:
+          python-version: "3.11"
+
+      - name: Install pyserial
+        continue-on-error: false
+        run: python -m pip install --disable-pip-version-check --no-input pyserial
+
+      - name: License texts are real (not stubs)
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $need = [ordered]@{
+            'LICENSE'                = 11000
+            'LICENSES/MIT.txt'       = 800
+            'LICENSES/CC-BY-4.0.txt' = 18000
+            'NOTICE'                 = 500
+            'THIRD_PARTY.md'         = 1000
+          }
+          foreach ($k in $need.Keys) {
+            if (-not (Test-Path -LiteralPath $k)) { throw "missing file: $k" }
+            $n = (Get-Item -LiteralPath $k).Length
+            if ($n -lt $need[$k]) { throw "$k is $n bytes, expected at least $($need[$k])" }
+            Write-Host "$k OK ($n bytes)"
+          }
+
+      - name: selftest tools/scope_serial.py
+        if: hashFiles('tools/scope_serial.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: python tools/scope_serial.py --selftest
+
+      - name: selftest diag/accept.py
+        if: hashFiles('diag/accept.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: python diag/accept.py --selftest
+
+      - name: selftest diag/chk_timing.py
+        if: hashFiles('diag/chk_timing.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: python diag/chk_timing.py --selftest
+
+      - name: dry-run tools/board_flash.py
+        if: hashFiles('tools/board_flash.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: python tools/board_flash.py --dry
+
+      - name: Install Icarus Verilog
+        if: hashFiles('board/rec_mmio.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: choco install iverilog -y --no-progress
+
+      - name: Compile board/rec_mmio.sv
+        if: hashFiles('board/rec_mmio.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: iverilog -g2012 -o nul board/rec_mmio.sv
+
+      - name: Summary
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          Write-Host "CI finished for $env:GITHUB_SHA on $env:RUNNER_OS"
+          Write-Host "Guarded steps that were skipped mean the file does not exist yet."

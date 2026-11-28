@@ -1,0 +1,97 @@
+# .gitignore -- WRITTEN BACKWARDS ON PURPOSE: the 11-22 snapshot lost whole source trees (diag/, tools/, docs/, project_src/, sw/ps/*.c,*.h,*.ld,*.S) to a whitelist-style ignore file, so here EVERYTHING IS TRACKED BY DEFAULT and only artifacts are excluded, by explicit name; the source trees that used to get lost are re-stated at the bottom as a tripwire.
+# ===========================================================================
+# Why reversed
+# -------------
+# The usual Vivado/Zynq .gitignore is an "ignore-everything" wall: it drops
+# whole directories and then re-admits a handful. That is exactly how the
+# 11-22 snapshot lost diag/, tools/, docs/, project_src/ and sw/ps/*.c,*.h,
+# *.ld,*.S: they were silently outside version control, so the "source of
+# truth" degraded into a stale copy and the tree had to be rebuilt.
+#
+# So this file inverts the model:
+#   * a path is TRACKED unless a pattern below names it;
+#   * only build outputs, binaries and tool caches are excluded, one
+#     explicit pattern per artifact family;
+#   * the source trees that were lost are listed again at the bottom
+#     ("MUST STAY TRACKED") -- they are redundant today, and that is the
+#     point: they act as a tripwire if a pattern above is ever broadened.
+#
+# Rule for future edits: add a pattern for an ARTIFACT, never for a SOURCE
+# DIRECTORY. If something must be hidden, name the file or the extension.
+# ===========================================================================
+
+# --- Vivado / ISE build output ---------------------------------------------
+artifacts/
+*.bit
+*.dcp
+*.runs/
+*.gen/
+*.cache/
+*.hw/
+*.jou
+*.log
+*.str
+*.wdb
+*.ltx
+.Xil/
+vivado_*.backup.*
+vivado_pid*.str
+
+# --- simulation output -----------------------------------------------------
+*.vcd
+*.wlf
+*.wdb
+vsim.wlf
+transcript
+msim/work/
+modelsim.ini
+xsim.dir/
+*.sim/
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# --- OS / editor junk ------------------------------------------------------
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+*~
+
+# --- local archives --------------------------------------------------------
+*.7z
+*.zip
+
+# ===========================================================================
+# MUST STAY TRACKED -- do not delete these lines.
+# If a pattern above ever grows wide enough to swallow one of these, the
+# negation below wins (last matching pattern decides), and `git status`
+# will show the tree again instead of quietly dropping it.
+# ===========================================================================
+!diag/
+!docs/
+!tools/
+!project_src/
+!scripts/
+!board/
+!rtl/
+!fpga/
+!sw/
+!sw/ps/
+!sw/ps/*.c
+!sw/ps/*.h
+!sw/ps/*.ld
+!sw/ps/*.S
+
+# Diagnostics evidence is source-controlled on purpose: the measured .log
+# files next to the scripts are the proof behind the acceptance report, so
+# they outrank the generic *.log rule.
+!diag/evidence/*.log
+
+# Simulation traces kept as golden references (and the log that produced them).
+!wave/*.vcd
+!msim/logs/*.log

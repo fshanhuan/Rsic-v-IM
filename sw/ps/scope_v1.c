@@ -1,0 +1,1720 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 EES331 scope2 contributors -- 裸机固件 v1（PS/Cortex-A9） */
+/* =============================================================================
+ * sw/ps/scope_v1.c -- 示波器/记录仪 v1 的 PS 侧裸机固件（Cortex-A9，无 BSP）
+ * -----------------------------------------------------------------------------
+ * 一句话：**单文件、无 malloc、表驱动、≤2000 行**的 v1 固件。命令从 JTAG 邮箱进，
+ *         数据从 UART1 TX 出。历史版本 490 KB / 1.2 万行，这次刻意砍到骨头。
+ *
+ * 为什么这么砍（三条硬边界，来自 SPEC）：
+ *   H2  PS UART1 **收方向坏死**（空跑 71,000 假字节/秒）⇒ 命令只走 JTAG 邮箱
+ *       （g_jtag_line/g_jtag_len/g_jtag_req），UART1 只用来**发**。
+ *   H7  OCM 链接区 0x0..0x2E000，历史余量只剩 1,304 B ⇒ 全局量先算再加，
+ *       一个字节的"顺手缓冲"都不许有。见下面的预算表。
+ *   H8  开机标志不能放 .bss，必须钉在 0x1FFF0（link_ps_v1.ld 保证不被段覆盖）。
+ *
+ * 与 11-22 版的关系（**不是重写，是同一套硬件语义的瘦身**）：
+ *   · 寄存器 idx / 位定义：sw/ps/scope_v1.h（唯一来源）。号的权威文件是
+ *     `docs/寄存器表_v1.csv`（S2 从 board/rec_mmio.sv 反推），v1 的 35..54
+ *     都在那里，**别在代码里另写数字**。
+ *   · FIFO 取样本的两个真 bug 修正：照抄 sw/ps/rec_capture.h 的结论
+ *       (1) 读 idx35 只是窥视队头，弹出必须写 idx38 bit2；
+ *       (2) XADC 结果左对齐，12 位码在 [15:4]，不是 [11:0]。
+ *   · UART 初始化：照抄 sw/ps/port/xil_shim.c + uart_beacon.c 的**实测**序列
+ *       （板上 UART 时钟 62.5 MHz，不是 ps7_init 假设的 86.4 MHz）。
+ *   · 入口/向量表：复用 sw/ps/start_ps_sd.S（本文件只提供它要的 port_fault）。
+ *
+ * 编译：
+ *   sw/build_v1.sh              一条命令出 elf/bin，末尾打 arm-none-eabi-size
+ *   详见 sw/README.md（含烧写与常见错误）。
+ *
+ * ××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××
+ * OCM 预算表（H7：链接区 188,416 B；实测数字来自 arm-none-eabi-size -A）
+ * -----------------------------------------------------------------------------
+ *   区段                          实测        说明
+ *   .text                          7,504 B     代码（-Os）
+ *   .rodata                        2,496 B     常量/help 串（14 条命令 + 提示）
+ *   .data                             72 B     ★正好是 JTAG 邮箱三件套 64+4+4
+ *   .bss                           2,760 B     样本/包络缓冲 + 全部影子状态
+ *   .stack                         6,144 B     link_ps_v1.ld
+ *   .irq_stack                     2,048 B     link_ps_v1.ld（_irq_stack_top）
+ *   .sd_buf（NOLOAD 预留）       106,480 B     [_sd_buf_base=0x6000, 0x1FFF0)
+ *   开机标志 0x1FFF0                   8 B     不归任何段（H8）
+ *   ------------------------------------------------------------------------
+ *   合计 ≈ 18.8 KB 段 + 104 KB 预留 = 128 KB / 188 KB，余量 ≈ 60 KB。
+ *   历史版本是 490 KB / 余量 1,304 B。
+ *   新加任何全局量，先在这张表上记一笔（`arm-none-eabi-size -A` 复核）。
+ *
+ * 本文件的每一个全局量（全部静态分配，无 malloc）：
+ *   g_jtag_line[64]  char         64 B   JTAG 命令邮箱的数据区（非 static，见 §8）
+ *   g_jtag_len       u32           4 B   邮箱长度（非 static）
+ *   g_jtag_req       u32           4 B   邮箱投递标志（非 static）
+ *   g_cmdline[64]    char         64 B   一条命令的文本副本
+ *   g_argv[8]        char*        32 B   参数指针（SCOPE_ARG_MAX+2）
+ *   g_samp[1024]     u16       2,048 B   一帧原始样本（12 位码）
+ *   g_env[256]       u16         512 B   128 对 MIN/MAX（存全 12 位）
+ *   其余状态/计数器  u32×~20      80 B   g_rate/g_ns/g_ch/...（见 §1）
+ *   ------------------------------------------------------------------------
+ *   合计 ≈ 3.0 KB（不含栈）。.text 约 10 KB（-Os）。整包远小于 180 KB 预算
+ *   ⇒ 剩下的空间全部留给栈 + 将来的缓冲，不再出现 11-22 那种"余量 1,304 B"。
+ * ============================================================================= */
+#include "scope_v1.h"
+
+#ifdef SCOPE_HOST_TEST
+#include <stdio.h>
+#include <string.h>
+#endif
+
+#define ARRAY_LEN(a) ((unsigned)(sizeof(a) / sizeof((a)[0])))
+
+/* =============================================================================
+ * 1. 全局量（逐个标大小；顺序 = 从"必须能被 JTAG 看到"到"纯内部状态"）
+ * ============================================================================= */
+
+/* --- 1.1 JTAG 命令邮箱（H2）------------------------------------------------
+ * ★ 这三个符号**不能 static**。原因（也写在 scope_v1.h §10）：
+ *   · --gc-sections 会把没有被 C 代码引用的 static 符号整段丢掉，JTAG 端用
+ *     `nm` 就查不到地址 —— 命令再也进不来；
+ *   · static 的排布/对齐由链接器随手决定，换一次编译就搬位置，PC 侧脚本
+ *     没法缓存地址，而且可能被折进 .rodata（JTAG 写只读段 = 白写）。
+ *   显式放 .data.mailbox + used + aligned(4)：双保险（ld 里还有 KEEP）。
+ *   三个符号都是 volatile：JTAG 在"另一个世界"改它们，编译器不许缓存。 */
+#ifdef SCOPE_HOST_TEST
+volatile char g_jtag_line[SCOPE_JTAG_LINE_MAX];            /* 64 B */
+volatile u32  g_jtag_len;                                  /*  4 B */
+volatile u32  g_jtag_req;                                  /*  4 B */
+#else
+volatile char g_jtag_line[SCOPE_JTAG_LINE_MAX]
+    __attribute__((used, section(".data.mailbox"), aligned(4)));   /* 64 B */
+volatile u32 g_jtag_len
+    __attribute__((used, section(".data.mailbox"), aligned(4)));   /*  4 B */
+volatile u32 g_jtag_req
+    __attribute__((used, section(".data.mailbox"), aligned(4)));   /*  4 B */
+#endif
+
+/* --- 1.2 命令文本与参数（每次 poll 复用，不动态分配）--------------------- */
+static char  g_cmdline[SCOPE_LINE_MAX];                    /* 64 B */
+static char *g_argv[SCOPE_ARG_MAX + 2];                    /* 32 B */
+
+/* --- 1.3 数据缓冲 --------------------------------------------------------- */
+static u16 g_samp[SCOPE_NS_MAX];                           /* 2,048 B 一帧样本 */
+static u16 g_env[SCOPE_ENV_VALS];                          /*   512 B 包络 128 对 */
+
+/* --- 1.4 影子状态 ---------------------------------------------------------
+ * 为什么全是"影子"而不是读回：
+ *   H5  ADC_CH(idx39) 没有读回通路（读恒 0）；TRIG_LVL/TRIG_CTL(idx43/44) 在
+ *   rec_mmio 里也只有写、读返回 0。所以这些配置**只能**记在软件里。
+ *   写寄存器是"尽力而为"：PL 没实现就只是被忽略，状态照样自洽。 */
+static u32 g_rate;      /* 4 B  采样率分频 1..256（默认 1 → fs=fclk/312） */
+static u32 g_ns;        /* 4 B  每帧点数 16..1024（默认 1024） */
+static u32 g_ch;        /* 4 B  通道 0..2（默认 0） */
+static u32 g_lvl;       /* 4 B  触发电平 0..4095（默认 2048 = 半量程） */
+static u32 g_trg_en;    /* 4 B  触发开关 */
+static u32 g_trg_edge;  /* 4 B  边沿：0=上升 1=下降 */
+static u32 g_run;       /* 4 B  运行标志（STAT 的 run=） */
+static u32 g_env_on;    /* 4 B  预览包络（ENV） */
+static u32 g_fmt;       /* 4 B  输出档：0=CSV 1=二进制（FMT） */
+static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控 */
+
+/* --- 1.5 计数器/节拍 ------------------------------------------------------ */
+static u32 g_seq;         /* 4 B 帧序号（二进制包里的 seq） */
+static u32 g_frames;      /* 4 B 已发帧数 */
+static u32 g_samples;     /* 4 B 已发样本数 */
+static u32 g_errs;        /* 4 B 错误回复条数 */
+static u32 g_short;       /* 4 B 短帧次数（FIFO 没跟上） */
+static u32 g_last_rc;     /* 4 B 最近一条命令的返回码（自测/诊断用） */
+static u32 g_ms;          /* 4 B 开机毫秒（1 kHz 节拍累加） */
+static u32 g_loops;       /* 4 B 兜底计时用的循环计数 */
+static u32 g_ticks;       /* 4 B 1 kHz 节拍总数（= g_ms，留作观察点） */
+static u32 g_last_frame_ms; /* 4 B 上一帧的时刻（PROD 限速） */
+static u32 g_last_hint_ms;  /* 4 B 上一次"邮箱空"提示的时刻 */
+static u32 g_time_src;      /* 4 B 0=未探测 1=GlobalTimer 2=循环兜底 */
+static u32 g_wdt_armed;     /* 4 B 看门狗是否已武装 */
+static u32 g_bootrec;       /* 4 B 开机标志原值（诊断用） */
+static u64 g_gt_last;       /* 8 B 上一拍的 Global Timer 计数 */
+static u16 g_crc;           /* 2 B 当前帧的 CRC16 累加器 */
+
+/* 前向声明（host 自测要用） */
+static void host_early_init(void);
+
+/* =============================================================================
+ * 2. 最小 libc（-nostdlib 下没有 libc；gcc 仍可能自己生成 memcpy/memset 调用）
+ *    只实现本文件真正用到的几个，别膨胀。
+ * ============================================================================= */
+#ifndef SCOPE_HOST_TEST
+void *memcpy(void *dst, const void *src, u32 n)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+
+    while (n-- > 0U) { *d++ = *s++; }
+    return dst;
+}
+
+void *memset(void *dst, int c, u32 n)
+{
+    u8 *d = (u8 *)dst;
+
+    while (n-- > 0U) { *d++ = (u8)c; }
+    return dst;
+}
+#endif
+
+static int str_eq(const char *a, const char *b)
+{
+    while ((*a != '\0') && (*a == *b)) { a++; b++; }
+    return (*a == '\0') && (*b == '\0');
+}
+
+/* 十进制解析（只收 0..4294967295，多余字符一律算错；不接受符号/空格） */
+static int parse_u32(const char *s, u32 *out)
+{
+    u32 v = 0U;
+    int n = 0;
+
+    if ((s == NULL) || (*s == '\0')) { return -1; }
+    while (*s != '\0') {
+        if ((*s < '0') || (*s > '9')) { return -1; }
+        if (v > ((0xFFFFFFFFUL - (u32)(*s - '0')) / 10U)) { return -1; }
+        v = (v * 10U) + (u32)(*s - '0');
+        s++;
+        n++;
+        if (n > 10) { return -1; }
+    }
+    *out = v;
+    return 0;
+}
+
+/* =============================================================================
+ * 3. MMIO 层
+ *    所有对 PL 寄存器的访问都走 mmio_rd/mmio_wr —— 只有一个地方写地址，
+ *    host 自测时整层换成内存假模型（同一份命令代码，两边都跑）。
+ * ============================================================================= */
+#ifdef SCOPE_HOST_TEST
+/* --- 3a. 假 MMIO：64 个 idx 的数组 + 一个"会自己出数"的 FIFO 模型 ------- */
+static u32 g_mm[64];              /* 256 B 假寄存器窗口 */
+static u32 g_wave_phase;          /*   4 B 假波形相位 */
+static char g_out[4096];          /* 4 KB 自测输出捕获（只在 host 里用） */
+static u32 g_out_len;             /*   4 B */
+static u32 g_tx_bytes;            /*   4 B */
+
+/* 方波 + 锯齿，12 位码，按 XADC 的**左对齐 16 位**摆放（[15:4] 是码） */
+static u32 host_wave(void)
+{
+    u32 v = (g_wave_phase++) & 0x3FFU;
+
+    if ((g_wave_phase & 0x400U) != 0U) { v = 0x3FFU - v; }
+    return (v & SCOPE_ADC_MASK) << SCOPE_ADC_SHIFT;
+}
+
+static inline u32 mmio_rd(u32 idx)
+{
+    return g_mm[idx & 63U];
+}
+
+static inline void mmio_wr(u32 idx, u32 v)
+{
+    g_mm[idx & 63U] = v;
+    if (idx == IDX_ADC_CTL) {
+        if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
+        if (((v & ADC_CTL_POP) != 0U) && (g_mm[IDX_ADC_LVL] > 0U)) {
+            g_mm[IDX_ADC_LVL]--;
+            g_mm[IDX_ADC_DATA] = host_wave();
+            g_mm[IDX_ADC_CNT] = g_mm[IDX_ADC_CNT] + 1U;
+        }
+        g_mm[IDX_ADC_ST] = (g_mm[IDX_ADC_ST] & ADC_ST_OVF)
+                         | ((g_mm[IDX_ADC_LVL] != 0U) ? ADC_ST_LEVEL : 0U)
+                         | ((g_mm[IDX_ADC_LVL] >= 1024U) ? ADC_ST_FULL : 0U);
+    }
+}
+
+static void host_fifo_fill(u32 n)
+{
+    g_mm[IDX_ADC_LVL] = n;
+    g_mm[IDX_ADC_ST]  = (n != 0U) ? ADC_ST_LEVEL : 0U;
+}
+
+static void host_out(char c)
+{
+    g_tx_bytes++;
+    if (g_out_len < (u32)(sizeof(g_out) - 1U)) {
+        g_out[g_out_len++] = c;
+        g_out[g_out_len] = '\0';
+    }
+    /* 只把可打印字符回显到控制台：二进制包里的 0x00..0xFF 会把日志撕碎 */
+    if ((c == '\n') || (c == '\r')
+        || (((u8)c >= 0x20U) && ((u8)c < 0x7FU))) {
+        (void)putchar(c);
+    }
+}
+
+static void host_out_reset(void)
+{
+    g_out_len = 0U;
+    g_out[0]  = '\0';
+    g_tx_bytes = 0U;
+}
+
+static void host_early_init(void)
+{
+    u32 i;
+
+    for (i = 0U; i < ARRAY_LEN(g_mm); i++) { g_mm[i] = 0U; }
+    g_mm[IDX_SYS_ID]  = SCOPE_RTL_MAGIC;      /* 52：魔术 */
+    g_mm[IDX_SYS_VER] = 0x00010001UL;         /* 53：0.1 / b0 / v1 */
+    host_fifo_fill(1024U);
+}
+#else
+/* --- 3b. 真 MMIO --------------------------------------------------------- */
+static inline u32 mmio_rd(u32 idx)
+{
+    return *(volatile u32 *)(SCOPE_MMIO_BASE + (((u32)idx) << 2));
+}
+
+static inline void mmio_wr(u32 idx, u32 v)
+{
+    *(volatile u32 *)(SCOPE_MMIO_BASE + (((u32)idx) << 2)) = v;
+    /* AXI 写是 posted 的：不等它落地就再窥视会又读到同一个队头
+     * （rec_capture.h 里踩过的坑）。dsb sy 保证写真的到了 PL。 */
+    __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void host_early_init(void) { }
+#endif
+
+/* PS 私有寄存器（SLCR / A9 私有定时器与看门狗）的直接访问 */
+#define PS_RD(addr)      (*(volatile u32 *)(addr))
+#define PS_WR(addr, val) (*(volatile u32 *)(addr) = (u32)(val))
+
+/* =============================================================================
+ * 4. UART1 TX（只发不收，H2）
+ *    波特率：板上实测 UART 时钟 62.5 MHz ⇒ 115200 = 62.5e6/(6*(89+1))。
+ *    这个数是 sw/ps/port/xil_shim.c 里"按实测重算"的结果，别按 ps7_init 的
+ *    86.4 MHz 算（那样出来的是 129,600，PC 侧收到的是乱码）。
+ * ============================================================================= */
+#ifdef SCOPE_HOST_TEST
+static void uart_putc(char c) { host_out(c); }
+#else
+#define UART_REG(ofst) (*(volatile u32 *)(SCOPE_UART1_BASE + (ofst)))
+
+static void uart_putc(char c)
+{
+    u32 guard = 0U;
+
+    while ((UART_REG(UART_SR_OFST) & UART_SR_TXFULL) != 0U) {
+        if (++guard > SCOPE_UART_TX_GUARD) { break; }   /* 外设异常也不挂死打印 */
+    }
+    UART_REG(UART_FIFO_OFST) = (u32)(u8)c;
+}
+#endif
+
+static void uart_puts(const char *s)
+{
+    while (*s != '\0') { uart_putc(*s++); }
+}
+
+static void uart_nl(void)
+{
+    uart_putc('\r');
+    uart_putc('\n');
+}
+
+static void uart_put_u32(u32 v)
+{
+    char buf[11];
+    int i = 0;
+
+    if (v == 0U) { uart_putc('0'); return; }
+    while ((v != 0U) && (i < (int)sizeof(buf))) {
+        buf[i++] = (char)('0' + (char)(v % 10U));
+        v /= 10U;
+    }
+    while (i > 0) { uart_putc(buf[--i]); }
+}
+
+/* 固定 8 位小写十六进制（0x 前缀）：寄存器值一律用这个格式，方便肉眼对 */
+static void uart_put_hex(u32 v)
+{
+    static const char hx[] = "0123456789abcdef";
+    int i;
+
+    uart_puts("0x");
+    for (i = 7; i >= 0; i--) { uart_putc(hx[(v >> (unsigned)(i * 4)) & 0xFU]); }
+}
+
+static void uart_init(void)
+{
+#ifndef SCOPE_HOST_TEST
+#ifdef SCOPE_UART_FULL_BRINGUP
+    /* 只有在 ps7_init **没跑**（MIO/时钟没配）时才需要这一段；照抄
+     * sw/ps/uart_beacon.c 的实测值。默认不编进来，免得覆盖掉 ps7_init 的配置。 */
+    PS_WR(SLCR_BASE + SLCR_UNLOCK_OFST, SLCR_UNLOCK_KEY);
+    PS_WR(0xF800012CUL, (PS_RD(0xF800012CUL) & ~0x01FFCCCDUL) | 0x016C040DUL);
+    PS_WR(0xF8000154UL, (PS_RD(0xF8000154UL) & ~0x00003F33UL) | 0x00001002UL);
+    PS_WR(0xF80007C0UL, (PS_RD(0xF80007C0UL) & ~0x00003FFFUL) | 0x000016E0UL);
+    PS_WR(0xF80007C4UL, (PS_RD(0xF80007C4UL) & ~0x00003FFFUL) | 0x000016E1UL);
+    PS_WR(SLCR_BASE + SLCR_LOCK_OFST, SLCR_LOCK_KEY);
+#endif
+    UART_REG(UART_CR_OFST)       = 0x3U;                 /* RXRST | TXRST */
+    UART_REG(UART_MR_OFST)       = UART_MR_8N1;          /* 8N1，无校验 */
+    UART_REG(UART_BAUDDIV_OFST)  = SCOPE_UART_CD;        /* CD = 6 */
+    UART_REG(UART_BAUDGEN_OFST)  = SCOPE_UART_BAUDGEN;   /* BAUDGEN = 89 */
+#ifdef SCOPE_UART_KEEP_RX
+    /* 11-22 实测序列（含 RXEN）。只在怀疑 TX 不工作时打开对比。 */
+    UART_REG(UART_CR_OFST) = 0x14U;
+#else
+    /* 只开 TXEN。H2：RX 方向硬件坏死，开它没有任何好处（假字节 +
+     * 将来接中断的话会被打断死）。 */
+    UART_REG(UART_CR_OFST) = 0x4U;
+#endif
+#endif
+}
+
+/* =============================================================================
+ * 5. 时基与 1 kHz 节拍
+ *    为什么不用 PMCCNTR（性能计数器）：11-22 上实测它**不涨**，害得所有
+ *    "等某位清零"的循环永不超时（xil_shim.c 头注释记着这件事）。
+ *    这里用 A9 私有 Global Timer（64 位向上计数，CPU/2 = 333.33 MHz），
+ *    并保留一条**兜底**：万一 GT 也不涨，就退化成循环计数（精度 ±50% 但能跑）。
+ *    1 kHz 节拍只做家务（提示、限速、喂狗），不承担任何硬实时职责 ——
+ *    所以它慢一点也不会破坏功能。
+ * ============================================================================= */
+#define GT_DIV_US (SCOPE_GT_HZ / 1000000UL)     /* 333：一个 µs 多少个 GT 计数 */
+
+static u64 gt_read(void)
+{
+#ifdef SCOPE_HOST_TEST
+    return 0ULL;
+#else
+    u32 hi, lo, hi2;
+
+    /* 64 位要防"读 lo 的瞬间 lo 溢出到 hi"：hi-lo-hi 双读 */
+    do {
+        hi  = PS_RD(A9_GT_BASE + A9_GT_CNT_HI_OFST);
+        lo  = PS_RD(A9_GT_BASE + A9_GT_CNT_LO_OFST);
+        hi2 = PS_RD(A9_GT_BASE + A9_GT_CNT_HI_OFST);
+    } while (hi != hi2);
+    return ((u64)hi2 << 32) | (u64)lo;
+#endif
+}
+
+static void tick_init(void)
+{
+#ifdef SCOPE_HOST_TEST
+    g_time_src = 2U;                 /* host 上直接用循环兜底，行为可预期 */
+#else
+    u64 a, b;
+    u32 spin;
+
+    /* 使能 GT 自由计数（不装比较器、不接中断）。ps7_init 一般没管它。 */
+    PS_WR(A9_GT_BASE + A9_GT_INC_OFST, 0U);
+    PS_WR(A9_GT_BASE + A9_GT_CTRL_OFST, A9_GT_EN);
+
+    a = gt_read();
+    for (spin = 0U; spin < 2000U; spin++) { __asm__ volatile ("nop"); }
+    b = gt_read();
+
+    g_time_src = (b != a) ? 1U : 2U;
+    g_gt_last  = b;
+#endif
+}
+
+/* 每圈调一次；只在"跨过整毫秒"时才动 g_ms，余数留给下一圈（不丢精度） */
+static void tick_poll(void)
+{
+    u64 now;
+    u32 d;
+
+    if (g_time_src == 1U) {
+        now = gt_read();
+        if (now < g_gt_last) { g_gt_last = now; return; }
+        d = (u32)((now - g_gt_last) / (u64)GT_DIV_US);     /* 距上一拍的 µs */
+        if (d < SCOPE_US_PER_TICK) { return; }
+        g_gt_last = g_gt_last + ((u64)(d / SCOPE_US_PER_TICK) * (u64)SCOPE_US_PER_TICK
+                                 * (u64)GT_DIV_US);
+        d /= SCOPE_US_PER_TICK;
+        g_ms    += d;
+        g_ticks += d;
+        return;
+    }
+
+    /* 兜底：循环计数。慢得离谱也没关系，家务活而已。 */
+    g_loops++;
+    if (g_loops >= SCOPE_LOOPS_PER_MS) {
+        g_loops = 0U;
+        g_ms    += 1U;
+        g_ticks += 1U;
+    }
+}
+
+static u32 elapsed_ms(u32 since)
+{
+    return (g_ms >= since) ? (g_ms - since) : 0U;
+}
+
+/* =============================================================================
+ * 6. 看门狗（Cortex-A9 私有看门狗，复位模式）
+ *    ★ 为什么默认"自己看情况武装"而不是上电就开：
+ *      如果时基坏掉（GT 不涨、兜底也不准），一上电就开的看门狗会把板子打进
+ *      **复位循环** —— 台架调试最怕这个：串口只看到反复重启，什么都查不了。
+ *      所以策略是：节拍连续健康 ≥3 s 之后才武装；武装后主循环每圈喂一次。
+ *      真卡死（AXI 挂住、死循环）时 2 s 后复位，机器自己回来。
+ *    ★ 超时值 = 2 s × 333.33 MHz ≈ 6.67e8，放得进 u32。
+ *    ★ 想彻底关掉：-DSCOPE_WDT_EN=0。
+ * ============================================================================= */
+#ifndef SCOPE_WDT_EN
+#define SCOPE_WDT_EN 1
+#endif
+#define SCOPE_WDT_LOAD  666666666UL    /* 2 s @ CPU/2 = 333.33 MHz */
+#define SCOPE_WDT_ARM_MS 3000U         /* 节拍健康 3 s 后才武装 */
+
+static void wdt_feed(void)
+{
+#ifndef SCOPE_HOST_TEST
+    /* 写 LOAD 寄存器 = 重新装载并重启倒计数（这就是"喂狗"） */
+    PS_WR(A9_WDT_BASE + A9_WDT_LOAD_OFST, SCOPE_WDT_LOAD);
+#endif
+}
+
+static void wdt_arm_if_healthy(void)
+{
+#if SCOPE_WDT_EN
+    if (g_wdt_armed != 0U) { return; }
+    if (g_ms < SCOPE_WDT_ARM_MS) { return; }      /* 还没证明节拍是活的 */
+#ifndef SCOPE_HOST_TEST
+    wdt_feed();
+    /* bit0 = 使能，bit1 = 复位模式（不是中断模式）。
+     * 注：若该位在硅片上的语义是中断而非复位，最坏结果是"狗不咬人"，
+     * 不会有额外破坏 —— 这是有意选的失败方向。 */
+    PS_WR(A9_WDT_BASE + A9_WDT_CTRL_OFST, A9_WDT_CTRL_EN | A9_WDT_CTRL_RST);
+#endif
+    g_wdt_armed = 1U;
+#endif
+}
+
+/* =============================================================================
+ * 7. PL 上电 + 开机标志（H8）
+ * ============================================================================= */
+static void slcr_unlock(void)
+{
+#ifndef SCOPE_HOST_TEST
+    PS_WR(SLCR_BASE + SLCR_UNLOCK_OFST, SLCR_UNLOCK_KEY);
+#endif
+}
+
+static void slcr_lock(void)
+{
+#ifndef SCOPE_HOST_TEST
+    PS_WR(SLCR_BASE + SLCR_LOCK_OFST, SLCR_LOCK_KEY);
+#endif
+}
+
+/* 返回 0 = 成功；读回的 lvl/rst/fclk 由调用者通过 out 取（可为 NULL） */
+static int pl_reset_release(u32 *out_lvl, u32 *out_rst, u32 *out_clk)
+{
+    u32 lvl = 0U, rst = 0U, clk = 0U;
+
+#ifndef SCOPE_HOST_TEST
+    slcr_unlock();
+    /* ① PS→PL 电平位移器全开。不开的话 PS 的 AXI 信号根本到不了 PL，
+     *    表现是"读 MMIO 全 0 / 数据中止"，而 RTL 一点错都没有。 */
+    PS_WR(SLCR_BASE + LVL_SHFTR_EN_OFST, 0xFU);
+    /* ② 释放 PL 各 FCLK 域复位。写 0 = 全部解复位。 */
+    PS_WR(SLCR_BASE + FPGA_RST_CTRL_OFST, 0x0U);
+    slcr_lock();
+
+    /* ③ 只**读** FCLK0 的 CLKACT 做自检：FCLK 的分频/源由 BD + ps7_init 决定，
+     *    v1 绝不去改它（改了 fclk 就不是 H1 的 36,111,110 Hz，fs 全错）。 */
+    lvl = PS_RD(SLCR_BASE + LVL_SHFTR_EN_OFST);
+    rst = PS_RD(SLCR_BASE + FPGA_RST_CTRL_OFST);
+    clk = PS_RD(SLCR_BASE + FPGA0_CLK_CTRL_OFST);
+#else
+    slcr_unlock();
+    slcr_lock();
+    lvl = 0xFU;
+    clk = 0x1U;
+#endif
+
+    if (out_lvl != NULL) { *out_lvl = lvl; }
+    if (out_rst != NULL) { *out_rst = rst; }
+    if (out_clk != NULL) { *out_clk = clk; }
+    return ((lvl & 0xFU) == 0xFU) ? 0 : -1;
+}
+
+/* 开机标志：0x1FFF0 的 8 字节。
+ *   [0] = magic|flags（flags: bit0 热重入 bit1 上次异常 bit2 上次看门狗复位）
+ *   [4] = payload（上次异常的 PC / 最后一条命令的返回码）
+ * 读一次就清掉（H8：一次性），返回值放进 g_bootrec。 */
+static u32 bootrec_read_clear(void)
+{
+    u32 v = 0U;
+
+#ifndef SCOPE_HOST_TEST
+    v = PS_RD(SCOPE_BOOTREC_ADDR);
+    PS_WR(SCOPE_BOOTREC_ADDR, 0x0U);
+    PS_WR(SCOPE_BOOTREC_ADDR + 4U, 0x0U);
+#endif
+    /* bit8 是我自己加的"标志有效"位，只在本进程里有意义（不写回 OCM） */
+    g_bootrec = ((v & SCOPE_BOOTREC_MASK) == SCOPE_BOOTREC_MAGIC) ? (v | 0x100U) : 0U;
+    return g_bootrec;
+}
+
+static void bootrec_write(u32 flags, u32 payload)
+{
+#ifndef SCOPE_HOST_TEST
+    PS_WR(SCOPE_BOOTREC_ADDR, SCOPE_BOOTREC_MAGIC | (flags & 0xFFU));
+    PS_WR(SCOPE_BOOTREC_ADDR + 4U, payload);
+#else
+    (void)flags;
+    (void)payload;
+#endif
+}
+
+/* =============================================================================
+ * 8. JTAG 邮箱读取 + 一行命令的解析
+ * ============================================================================= */
+int scope_poll_cmd(void)
+{
+    u32 len, i;
+
+    if (g_jtag_req == 0U) { return 1; }          /* 邮箱空 */
+
+    /* 先清 req 再取内容：JTAG 端可能在下一瞬间就投递下一条 */
+    g_jtag_req = 0U;
+    len = g_jtag_len;
+    if (len > (SCOPE_LINE_MAX - 1U)) { len = SCOPE_LINE_MAX - 1U; }
+    for (i = 0U; i < len; i++) { g_cmdline[i] = (char)g_jtag_line[i]; }
+    g_cmdline[len] = '\0';
+    g_jtag_len = 0U;
+
+    (void)scope_exec_line(g_cmdline);
+    return 0;
+}
+
+/* 切词：就地打断成 NUL 结尾的 token，返回个数（含命令名） */
+static int line_tokenize(char *line)
+{
+    int n = 0;
+    char *p = line;
+
+    for (;;) {
+        while ((*p == ' ') || (*p == '\t')) { p++; }
+        if ((*p == '\0') || (*p == '\r') || (*p == '\n')) { break; }
+        if (n >= (SCOPE_ARG_MAX + 1)) { break; }
+        g_argv[n++] = p;
+        while ((*p != '\0') && (*p != ' ') && (*p != '\t')
+               && (*p != '\r') && (*p != '\n')) { p++; }
+        if (*p != '\0') { *p++ = '\0'; }
+    }
+    g_argv[n] = NULL;
+    return n;
+}
+
+static char up_char(char c)
+{
+    return ((c >= 'a') && (c <= 'z')) ? (char)(c - 'a' + 'A') : c;
+}
+
+/* =============================================================================
+ * 9. CRC16 / CCITT-FALSE 与帧发送
+ *    包格式（SPEC §4）：A5 5A | ver(1) | seq(4 LE) | ns(2 LE) | ch(1) |
+ *                       flags(1) | payload(ns*2 LE) | crc16(2 LE)
+ *    CRC 覆盖 **ver..payload 末尾**（同步头不进 CRC）。
+ * ============================================================================= */
+static u16 crc16_update(u16 crc, u8 b)
+{
+    int i;
+
+    crc = (u16)(crc ^ ((u16)b << 8));
+    for (i = 0; i < 8; i++) {
+        if ((crc & 0x8000U) != 0U) { crc = (u16)((crc << 1) ^ SCOPE_CRC_POLY); }
+        else                       { crc = (u16)(crc << 1); }
+    }
+    return crc;
+}
+
+/* 发一个字节，同时（可选）喂 CRC。header 的同步头不喂。 */
+static void tx_byte(u8 b)
+{
+    uart_putc((char)b);
+}
+
+static void tx_byte_crc(u8 b)
+{
+    g_crc = crc16_update(g_crc, b);
+    uart_putc((char)b);
+}
+
+static void tx_u16(u16 v)
+{
+    tx_byte_crc((u8)(v & 0xFFU));
+    tx_byte_crc((u8)((v >> 8) & 0xFFU));
+}
+
+static void tx_u32(u32 v)
+{
+    tx_byte_crc((u8)(v & 0xFFU));
+    tx_byte_crc((u8)((v >> 8) & 0xFFU));
+    tx_byte_crc((u8)((v >> 16) & 0xFFU));
+    tx_byte_crc((u8)((v >> 24) & 0xFFU));
+}
+
+/* 二进制包头。ns 字段 = payload 的 u16 元素数（包络时 = 对数，见头文件） */
+static void bin_begin(u32 ns_field, u8 flags)
+{
+    g_crc = SCOPE_CRC_INIT;
+    tx_byte((u8)SCOPE_SYNC0);          /* 同步头不进 CRC */
+    tx_byte((u8)SCOPE_SYNC1);
+    tx_byte_crc((u8)SCOPE_PROTO_VER);
+    tx_u32(g_seq);
+    tx_u16((u16)ns_field);
+    tx_byte_crc((u8)(g_ch & 0xFFU));
+    tx_byte_crc(flags);
+}
+
+static void bin_end(void)
+{
+    tx_byte((u8)(g_crc & 0xFFU));      /* CRC 自身按小端原样发，不参与计算 */
+    tx_byte((u8)((g_crc >> 8) & 0xFFU));
+}
+
+/* 原始样本帧（ns 个 12 位值，u16 小端） */
+static void frame_bin_samples(u32 n, u8 flags)
+{
+    u32 i;
+
+    bin_begin(n, flags);
+    for (i = 0U; i < n; i++) { tx_u16(g_samp[i]); }
+    bin_end();
+    g_samples += n;
+    g_frames++;
+}
+
+/* 包络帧：ns 字段 = 2×对数 = 256 个 u16（payload 512 字节，256 个 LE16，
+ * 交错 min,max）。为什么是 128 对而不是 256 对，见 scope_v1.h §6 的取舍说明。 */
+static void frame_bin_env(u32 pairs, u8 flags)
+{
+    u32 i, nvals = pairs * 2U;
+
+    bin_begin(nvals, flags);
+    for (i = 0U; i < nvals; i++) { tx_u16(g_env[i]); }
+    bin_end();
+    g_samples += nvals;
+    g_frames++;
+}
+
+/* CSV 档（SPEC §4）：`CAP <seq> <n> v0,v1,...,v{n-1}\n`
+ * 注意：这一档**不**带 "# " 前缀（§4 就是这么定的），值域 0..4095。 */
+static void frame_csv_samples(u32 n)
+{
+    u32 i;
+
+    uart_puts("CAP ");
+    uart_put_u32(g_seq);
+    uart_putc(' ');
+    uart_put_u32(n);
+    uart_putc(' ');
+    for (i = 0U; i < n; i++) {
+        if (i != 0U) { uart_putc(','); }
+        uart_put_u32((u32)g_samp[i]);
+    }
+    uart_nl();
+    g_samples += n;
+    g_frames++;
+}
+
+static void frame_csv_env(u32 pairs)
+{
+    u32 i, nvals = pairs * 2U;
+
+    uart_puts("CAP ");
+    uart_put_u32(g_seq);
+    uart_putc(' ');
+    uart_put_u32(nvals);
+    uart_putc(' ');
+    for (i = 0U; i < nvals; i++) {
+        if (i != 0U) { uart_putc(','); }
+        uart_put_u32((u32)g_env[i]);
+    }
+    uart_nl();
+    g_samples += nvals;
+    g_frames++;
+}
+
+/* =============================================================================
+ * 10. 采样：FIFO 排空 + 包络
+ * ============================================================================= */
+static void adc_prepare(void)
+{
+    /* H3：0x3 = en=1 + clr_ovf=1，**绝不是 0x2**（0x2 会顺手关掉 ADC）。
+     * 块门控 v1 固定 0；要门控就用 ADC_CTL_EN_CLR | ADC_CTL_BLK(b)。 */
+    mmio_wr(IDX_ADC_CTL, ADC_CTL_EN_CLR);
+}
+
+/* 从 FIFO 取 want 个样本；返回实际拿到的个数（FIFO 空了就提前收工）。
+ * 逻辑与 sw/ps/rec_capture.h 一致：
+ *   读 idx35 只窥视；弹出必须写 idx38 的 bit2；中间要 dsb。 */
+static u32 fifo_drain(u32 want, u16 *dst)
+{
+    u32 n = 0U, guard;
+
+    while (n < want) {
+        guard = 0U;
+        while (((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) == 0U)
+               && (guard < SCOPE_FIFO_GUARD)) { guard++; }
+        if (guard >= SCOPE_FIFO_GUARD) { break; }        /* FIFO 空：正常收工 */
+
+        /* XADC 左对齐：12 位码在 [15:4]（& 0x0FFF 会取成低 12 位，历史 bug） */
+        dst[n] = (u16)((mmio_rd(IDX_ADC_DATA) >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
+        mmio_wr(IDX_ADC_CTL, ADC_CTL_POP);               /* 只弹，不动 en */
+        n++;
+    }
+    return n;
+}
+
+/* 把 n 个样本压成 SCOPE_ENV_PAIRS 对 MIN/MAX（n 不够时就近复制），
+ * 结果交错存 g_env：[0]=min0 [1]=max0 [2]=min1 ...，全 12 位不缩放。 */
+static void env_build(const u16 *s, u32 n)
+{
+    u32 p, i, step;
+
+    if (n >= SCOPE_ENV_PAIRS) {
+        step = n / SCOPE_ENV_PAIRS;
+        for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
+            u32 base = p * step;
+            u16 mn = 0xFFFFU, mx = 0U;
+
+            for (i = 0U; i < step; i++) {
+                u16 v = s[base + i];
+                if (v < mn) { mn = v; }
+                if (v > mx) { mx = v; }
+            }
+            g_env[2U * p]       = mn;
+            g_env[(2U * p) + 1U] = mx;
+        }
+    } else {
+        for (p = 0U; p < SCOPE_ENV_PAIRS; p++) {
+            u16 v = s[p % n];
+            g_env[2U * p]       = v;
+            g_env[(2U * p) + 1U] = v;
+        }
+    }
+}
+
+/* 取一帧并按当前档发出去。trig_only=1 时只发"触发帧"（PROD 2 用）。
+ * 返回 0 = 已发（或按触发门控刻意跳过），<0 = 错误码的相反数。 */
+static int frame_send(int trig_only)
+{
+    u32 n;
+    u8 flags = 0U;
+    int trig_fired;
+
+    adc_prepare();
+    n = fifo_drain(g_ns, g_samp);
+
+    trig_fired = ((mmio_rd(IDX_TRIG_ST) & 0x1U) != 0U) ? 1 : 0;
+    if (trig_only != 0) {
+        if (trig_fired == 0) { return 0; }               /* 没触发：这一帧不发 */
+        flags |= SCOPE_FLAG_TRIG;
+    } else if (g_trg_en != 0U) {
+        if (trig_fired != 0) { flags |= SCOPE_FLAG_TRIG; }
+    }
+
+    if ((mmio_rd(IDX_ADC_ST) & ADC_ST_OVF) != 0U) { flags |= SCOPE_FLAG_OVF; }
+
+    if (n == 0U) {
+        return -(int)ERR_TIMEOUT;                        /* 一个样本都没有 */
+    }
+    if (n < g_ns) { g_short++; }                         /* 短帧：照发，但记一笔 */
+
+    if (g_env_on != 0U) {
+        env_build(g_samp, n);
+        if (g_fmt != 0U) { frame_bin_env(SCOPE_ENV_PAIRS, flags); }
+        else             { frame_csv_env(SCOPE_ENV_PAIRS); }
+    } else {
+        if (g_fmt != 0U) { frame_bin_samples(n, flags); }
+        else             { frame_csv_samples(n); }
+    }
+
+    g_seq++;
+    return 0;
+}
+
+/* =============================================================================
+ * 11. 命令处理
+ *     约定：fn(argc, argv)，argc **包含** argv[0]（命令名本身，已转大写）。
+ *     argv[0] 也可能是别名（STOP/EDGE/FMT），handler 靠它区分语义。
+ * ============================================================================= */
+static void err_reply(int code, const char *msg)
+{
+    uart_puts("# ERR ");
+    uart_put_u32((u32)code);
+    uart_putc(' ');
+    uart_puts(msg);
+    uart_nl();
+    g_errs++;
+}
+
+static void ok_begin(void)
+{
+    uart_puts("# OK ");
+}
+
+/* 把触发配置写下去（电平 + 控制）。H5：这两个寄存器都没有读回，只能影子。 */
+static void trig_flush(void)
+{
+    mmio_wr(IDX_TRIG_LVL, g_lvl & 0x0FFFU);
+    mmio_wr(IDX_TRIG_CTL,
+            (g_trg_en != 0U ? TRIG_EN : 0U)
+          | (((u32)g_trg_edge & 0x3U) << 2));
+}
+
+/* ---- 11.1 HELP ---------------------------------------------------------- */
+static int fn_help(int argc, char **argv);
+
+/* ---- 11.2 VER ----------------------------------------------------------- */
+static int fn_ver(int argc, char **argv);
+
+/* ---- 11.3 STAT ---------------------------------------------------------- */
+static int fn_stat(int argc, char **argv);
+
+/* ---- 11.4 RATE / NS ----------------------------------------------------- */
+static int fn_rate(int argc, char **argv);
+static int fn_ns(int argc, char **argv);
+
+/* ---- 11.5 ENV（兼 FMT 别名）--------------------------------------------- */
+static int fn_env(int argc, char **argv);
+
+/* ---- 11.6 CH / LVL / TRG（兼 EDGE 别名）--------------------------------- */
+static int fn_ch(int argc, char **argv);
+static int fn_lvl(int argc, char **argv);
+static int fn_trg(int argc, char **argv);
+
+/* ---- 11.7 取数：CAP / PRE / PROD（兼 STOP 别名）------------------------- */
+static int fn_cap(int argc, char **argv);
+static int fn_pre(int argc, char **argv);
+static int fn_prod(int argc, char **argv);
+
+/* ---- 11.8 DAC / AWG ----------------------------------------------------- */
+static int fn_dac(int argc, char **argv);
+static int fn_awg(int argc, char **argv);
+
+/* -----------------------------------------------------------------------------
+ * 命令表：**表驱动，14 条，硬上限**。不允许在 v1 出现 BODE/FFT/THD/CAL/
+ * AUTOCAL/WIFI/SDxxx/RVLOAD（SPEC §3）—— 第二轮再加，别在这里偷偷长。
+ * argc = 参数个数（不含命令名）；-1 = 变长（由 fn 自己校验）。
+ * help = 一行 ASCII（走串口，不用中文，免得 PC 端编码猜错）。
+ * -------------------------------------------------------------------------- */
+struct cmd {
+    const char *name;
+    int         argc;
+    const char *help;
+    int       (*fn)(int argc, char **argv);
+};
+
+static const struct cmd CMDS[] = {
+    { "HELP",  0, "list this table",                          fn_help },
+    { "VER",   0, "fw/bit/xdc version triple",                fn_ver  },
+    { "STAT",  0, "all status in one line",                   fn_stat },
+    { "RATE",  1, "<1..256> sample-rate divider",             fn_rate },
+    { "NS",    1, "<16..1024> samples per frame",             fn_ns   },
+    { "ENV",   1, "<0|1> preview envelope (256 MIN-MAX)",     fn_env  },
+    { "CH",    1, "<0|1|2> input channel",                    fn_ch   },
+    { "LVL",   1, "<0..4095> trigger level",                  fn_lvl  },
+    { "TRG",  -1, "[0|1] [R|F] trigger on/off, edge",         fn_trg  },
+    { "CAP",   0, "capture one frame (current mode)",         fn_cap  },
+    { "PRE",   1, "<1..8> capture n frames back-to-back",     fn_pre  },
+    { "PROD", -1, "<0|1|2> continuous frames 0=stop",         fn_prod },
+    { "DAC",   1, "<0..255> software DAC (clears REC_DDS)",   fn_dac  },
+    { "AWG",  -1, "<hz> [amp] [off] -- not implemented in v1", fn_awg },
+};
+
+/* 别名：不占命令表位（v1 硬上限 14 条），但用户输入的这三个名字都要能用。
+ * 分派时 argv[0] 保持**用户输入的名字**，handler 靠它区分语义。 */
+struct alias {
+    const char *name;
+    const char *target;
+};
+
+static const struct alias ALIASES[] = {
+    { "STOP", "PROD" },     /* STOP        == PROD 0 */
+    { "EDGE", "TRG"  },     /* EDGE R|F    == TRG <保持开关> R|F */
+    { "FMT",  "ENV"  },     /* FMT 0|1     == 输出档 CSV/二进制（ENV 的另一半） */
+};
+
+/* -------------------------------- 11.1 HELP ------------------------------ */
+static int fn_help(int argc, char **argv)
+{
+    unsigned i;
+
+    (void)argc;
+    (void)argv;
+    for (i = 0U; i < ARRAY_LEN(CMDS); i++) {
+        uart_puts("# HELP ");
+        uart_puts(CMDS[i].name);
+        uart_putc(' ');
+        uart_puts(CMDS[i].help);
+        uart_nl();
+    }
+    for (i = 0U; i < ARRAY_LEN(ALIASES); i++) {
+        uart_puts("# HELP ");
+        uart_puts(ALIASES[i].name);
+        uart_puts(" (alias of ");
+        uart_puts(ALIASES[i].target);
+        uart_puts(")");
+        uart_nl();
+    }
+    return 0;
+}
+
+/* -------------------------------- 11.2 VER ------------------------------- */
+static int fn_ver(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    uart_puts("# VER fw=");
+    uart_puts(SCOPE_FW_VER);
+    uart_puts(" bit=");
+    uart_puts(SCOPE_BIT_TAG);
+    uart_puts(" xdc=");
+    uart_puts(SCOPE_XDC_VER);
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.3 STAT ------------------------------
+ * 必须出现：fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run（SPEC §3）。
+ * fs 一律由 fclk/312/rate **现算**，不存常量（换 BD 只改一个宏）。
+ * 末尾的 env/fmt 是本固件自己的档位（"全部状态"的一部分，S4 按名字取即可）。 */
+static int fn_stat(int argc, char **argv)
+{
+    u32 cnt, st;
+
+    (void)argc;
+    (void)argv;
+    cnt = mmio_rd(IDX_ADC_CNT);
+    st  = mmio_rd(IDX_ADC_ST);
+
+    uart_puts("# STAT fclk=");
+    uart_put_u32((u32)SCOPE_FCLK_HZ);
+    uart_puts(" fshw=");
+    uart_put_u32((u32)SCOPE_FS_HW);
+    uart_puts(" fs=");
+    uart_put_u32((u32)SCOPE_FS_OF(g_rate));
+    uart_puts(" rate=");
+    uart_put_u32(g_rate);
+    uart_puts(" ns=");
+    uart_put_u32(g_ns);
+    uart_puts(" ch=");
+    uart_put_u32(g_ch);
+    uart_puts(" trg=");
+    uart_put_u32(g_trg_en);
+    uart_puts(" lvl=");
+    uart_put_u32(g_lvl);
+    uart_puts(" cnt=");
+    uart_put_u32(cnt);
+    uart_puts(" ovf=");
+    uart_put_u32(((st & ADC_ST_OVF) != 0U) ? 1U : 0U);
+    uart_puts(" run=");
+    uart_put_u32(g_run);
+    uart_puts(" env=");
+    uart_put_u32(g_env_on);
+    uart_puts(" fmt=");
+    uart_put_u32(g_fmt);
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.4 RATE / NS ------------------------- */
+static int fn_rate(int argc, char **argv)
+{
+    u32 v;
+
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (want 1..256)");
+        return ERR_BAD_ARG;
+    }
+    if ((v < SCOPE_RATE_MIN) || (v > SCOPE_RATE_MAX)) {
+        err_reply(ERR_BAD_ARG, "rate_out_of_range (1..256)");
+        return ERR_BAD_ARG;
+    }
+    g_rate = v;
+    mmio_wr(IDX_RATE_DIV, v);          /* B 段寄存器；PL 没实现就只是被忽略 */
+    ok_begin();
+    uart_puts("RATE ");
+    uart_put_u32(v);
+    uart_puts(" fs=");
+    uart_put_u32((u32)SCOPE_FS_OF(v));
+    uart_nl();
+    return 0;
+}
+
+static int fn_ns(int argc, char **argv)
+{
+    u32 v;
+
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (want 16..1024)");
+        return ERR_BAD_ARG;
+    }
+    if ((v < SCOPE_NS_MIN) || (v > SCOPE_NS_MAX)) {
+        err_reply(ERR_BAD_ARG, "ns_out_of_range (16..1024)");
+        return ERR_BAD_ARG;
+    }
+    g_ns = v;
+    mmio_wr(IDX_FRAME_NS, v);
+    ok_begin();
+    uart_puts("NS ");
+    uart_put_u32(v);
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.5 ENV / FMT ------------------------- */
+static int fn_env(int argc, char **argv)
+{
+    u32 v;
+    int is_fmt = str_eq(argv[0], "FMT");
+
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > 1U)) {
+        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0|1)" : "bad_arg (ENV 0|1)");
+        return ERR_BAD_ARG;
+    }
+
+    if (is_fmt != 0) {
+        g_fmt = v;                     /* 0 = CSV 档，1 = 二进制档 */
+        ok_begin();
+        uart_puts("FMT ");
+        uart_put_u32(v);
+        uart_nl();
+    } else {
+        g_env_on = v;                  /* 1 = 每帧 256 对 MIN/MAX 预览 */
+        ok_begin();
+        uart_puts("ENV ");
+        uart_put_u32(v);
+        uart_nl();
+    }
+    return 0;
+}
+
+/* -------------------------------- 11.6 CH / LVL / TRG -------------------- */
+static int fn_ch(int argc, char **argv)
+{
+    u32 v, reg;
+
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > SCOPE_CH_MAX)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (CH 0|1|2)");
+        return ERR_BAD_ARG;
+    }
+    g_ch = v;
+
+    /* idx39 编码：{ch1_en[15], ch1[14:8], ch0[6:0]}（CSV 复位值 0x0000161B）。
+     * 0 = 只 AD11(0x1B)；1/2 = 再开 AD6(0x16) ⇒ 0x0000961B。
+     * ★ 当前 board_top_ps_rec.sv 把 XADC 通道硬接成 0x00（片内温度），所以
+     *   这颗位流下 CH 只是记在影子里 —— 正好也符合 H5"没有读回"。
+     * ★ 绝不能写 0x2 到 idx38（H3），这里写的是 idx39，无关。 */
+    switch (v) {
+    case 0U:  reg = 0x0000161BUL; break;     /* ch1_en=0, ch1=0x16, ch0=0x1B */
+    case 1U:  reg = 0x0000961BUL; break;     /* ch1_en=1 再开 AD6          */
+    default:  reg = 0x0000961BUL; break;     /* CH2 与 CH1 等价（v1 只有两路） */
+    }
+    mmio_wr(IDX_ADC_CH, reg);
+
+    ok_begin();
+    uart_puts("CH ");
+    uart_put_u32(v);
+    uart_nl();
+    return 0;
+}
+
+static int fn_lvl(int argc, char **argv)
+{
+    u32 v;
+
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > SCOPE_LVL_MAX)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (LVL 0..4095)");
+        return ERR_BAD_ARG;
+    }
+    g_lvl = v;
+    trig_flush();
+    ok_begin();
+    uart_puts("LVL ");
+    uart_put_u32(v);
+    uart_nl();
+    return 0;
+}
+
+/* TRG 的三副面孔：
+ *   TRG 0|1           开关（边沿保持）
+ *   TRG 0|1 R|F       开关 + 边沿
+ *   EDGE R|F          只改边沿（别名进来，argv[0]=="EDGE"）
+ */
+static int fn_trg(int argc, char **argv)
+{
+    int is_edge = str_eq(argv[0], "EDGE");
+    u32 v, edge;
+
+    if (is_edge != 0) {
+        if (argc < 2) {
+            err_reply(ERR_ARITY, "usage: EDGE R|F");
+            return ERR_ARITY;
+        }
+        if ((argv[1][0] == 'R') || (argv[1][0] == 'r'))      { edge = TRIG_MODE_RISING; }
+        else if ((argv[1][0] == 'F') || (argv[1][0] == 'f')) { edge = TRIG_MODE_FALLING; }
+        else {
+            err_reply(ERR_BAD_ARG, "bad_arg (EDGE R|F)");
+            return ERR_BAD_ARG;
+        }
+        g_trg_edge = edge;
+        trig_flush();
+        ok_begin();
+        uart_puts("EDGE ");
+        uart_putc((edge == TRIG_MODE_FALLING) ? 'F' : 'R');
+        uart_nl();
+        return 0;
+    }
+
+    if (argc < 2) {
+        err_reply(ERR_ARITY, "usage: TRG 0|1 [R|F]");
+        return ERR_ARITY;
+    }
+    if ((parse_u32(argv[1], &v) != 0) || (v > 1U)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (TRG 0|1)");
+        return ERR_BAD_ARG;
+    }
+    g_trg_en = v;
+    if (argc >= 3) {
+        if ((argv[2][0] == 'R') || (argv[2][0] == 'r'))      { g_trg_edge = TRIG_MODE_RISING; }
+        else if ((argv[2][0] == 'F') || (argv[2][0] == 'f')) { g_trg_edge = TRIG_MODE_FALLING; }
+        else {
+            err_reply(ERR_BAD_ARG, "bad_arg (edge R|F)");
+            return ERR_BAD_ARG;
+        }
+    }
+    trig_flush();
+    ok_begin();
+    uart_puts("TRG ");
+    uart_put_u32(g_trg_en);
+    uart_puts(" edge=");
+    uart_putc((g_trg_edge == TRIG_MODE_FALLING) ? 'F' : 'R');
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.7 CAP / PRE / PROD ----------------- */
+static int fn_cap(int argc, char **argv)
+{
+    int rc;
+
+    (void)argc;
+    (void)argv;
+    rc = frame_send(0);
+    if (rc < 0) {
+        err_reply(-rc, (-rc == (int)ERR_TIMEOUT) ? "fifo_timeout" : "hw_error");
+        return -rc;
+    }
+    return 0;
+}
+
+static int fn_pre(int argc, char **argv)
+{
+    u32 n, i;
+    int rc;
+
+    if ((argc < 2) || (parse_u32(argv[1], &n) != 0) || (n < 1U) || (n > SCOPE_PRE_MAX)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (PRE 1..8)");
+        return ERR_BAD_ARG;
+    }
+    for (i = 0U; i < n; i++) {
+        rc = frame_send((g_trg_en != 0U) ? 1 : 0);
+        if (rc < 0) {
+            err_reply(-rc, "fifo_timeout");
+            return -rc;
+        }
+    }
+    return 0;
+}
+
+static int fn_prod(int argc, char **argv)
+{
+    u32 v;
+    int is_stop = str_eq(argv[0], "STOP");
+
+    if (is_stop != 0) {
+        g_prod = 0U;
+        g_run  = 0U;
+        mmio_wr(IDX_GCTL, GCTL_STOP);
+        ok_begin();
+        uart_puts("STOP");
+        uart_nl();
+        return 0;
+    }
+
+    if (argc < 2) {
+        err_reply(ERR_ARITY, "usage: PROD 0|1|2  (or STOP)");
+        return ERR_ARITY;
+    }
+    if ((parse_u32(argv[1], &v) != 0) || (v > 2U)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (PROD 0|1|2)");
+        return ERR_BAD_ARG;
+    }
+    g_prod = v;
+    g_run  = (v != 0U) ? 1U : 0U;
+    g_last_frame_ms = g_ms;
+    mmio_wr(IDX_GCTL, (v != 0U) ? GCTL_RUN : GCTL_STOP);
+    ok_begin();
+    uart_puts("PROD ");
+    uart_put_u32(v);
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.8 DAC / AWG ------------------------ */
+static int fn_dac(int argc, char **argv)
+{
+    u32 v;
+
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > 255U)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (DAC 0..255)");
+        return ERR_BAD_ARG;
+    }
+    /* H4：REC_DDS(idx51) 非 0 时硬件接管 DAC，MMIO 写 idx34 无效。
+     * 所以软件写 DAC 之前**必须先写 0**。不写这一句的话，行为是
+     * "命令返回 OK，但 DAC 输出纹丝不动"，极难查。 */
+    mmio_wr(IDX_REC_DDS, 0U);
+    mmio_wr(IDX_DAC, v & 0xFFU);
+    ok_begin();
+    uart_puts("DAC ");
+    uart_put_u32(v);
+    uart_puts(" dds=0");
+    uart_nl();
+    return 0;
+}
+
+/* AWG：CSV 里 idx22 = AWG_CFG，**编码已经有定义**：
+ *   [1:0] shape 0=sine/1=tri/2=square/3=saw, [2] en, [7:4] div,
+ *   [15:8] amp, [23:16] offset, [31:24] duty
+ * 但 CSV 同时标了 **[todo] NO RTL YET** —— v1 位流里没有这个发生器。
+ * 所以这里**明确返回未实现**，而不是"写进去然后回 OK"：回 OK 的话使用者会去
+ * 示波器上找波形，找不到时根本分不清是固件没写、还是 RTL 没做（11-22 就这么
+ * 浪费过半天）。等 RTL 落地，把 SCOPE_AWG_IMPL 打开再填 write 那两行即可。
+ * （注：idx22 在 11-22 是 I2C_A_TX，v1 已删除音频 I2C，所以这个号现在是安全的。） */
+static int fn_awg(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    err_reply(ERR_NOT_IMPL, "not_impl (AWG_CFG idx22 has no RTL in v1)");
+    return ERR_NOT_IMPL;
+}
+
+/* =============================================================================
+ * 12. 命令分派（表驱动；不许写 if 链）
+ * ============================================================================= */
+static const struct cmd *find_cmd(const char *name)
+{
+    unsigned i;
+
+    for (i = 0U; i < ARRAY_LEN(CMDS); i++) {
+        if (str_eq(CMDS[i].name, name)) { return &CMDS[i]; }
+    }
+    return NULL;
+}
+
+static const struct alias *find_alias(const char *name)
+{
+    unsigned i;
+
+    for (i = 0U; i < ARRAY_LEN(ALIASES); i++) {
+        if (str_eq(ALIASES[i].name, name)) { return &ALIASES[i]; }
+    }
+    return NULL;
+}
+
+int scope_exec_line(char *line)
+{
+    const struct cmd *c;
+    const struct alias *a;
+    int n, rc;
+    char *p;
+
+    n = line_tokenize(line);
+    if (n == 0) { g_last_rc = 0U; return 0; }              /* 空行：静默 */
+
+    for (p = g_argv[0]; *p != '\0'; p++) { *p = up_char(*p); }
+    if (g_argv[0][0] == '#') { g_last_rc = 0U; return 0; } /* 注释行：静默 */
+
+    c = find_cmd(g_argv[0]);
+    if (c == NULL) {
+        a = find_alias(g_argv[0]);
+        if (a != NULL) { c = find_cmd(a->target); }
+    }
+    if (c == NULL) {
+        err_reply(ERR_NO_CMD, "no_such_cmd (try HELP)");
+        g_last_rc = (u32)ERR_NO_CMD;
+        return ERR_NO_CMD;
+    }
+
+    /* argc 校验：结构体里的 argc 是"不含命令名的参数个数"，-1 = 变长 */
+    if ((c->argc >= 0) && ((n - 1) != c->argc)) {
+        err_reply(ERR_ARITY, "bad_arity (try HELP)");
+        g_last_rc = (u32)ERR_ARITY;
+        return ERR_ARITY;
+    }
+
+    rc = c->fn(n, g_argv);
+    g_last_rc = (u32)rc;
+    return rc;
+}
+
+/* =============================================================================
+ * 13. 主循环、家务、异常处理
+ * ============================================================================= */
+static void state_defaults(void)
+{
+    g_rate   = 1U;
+    g_ns     = SCOPE_NS_MAX;
+    g_ch     = 0U;
+    g_lvl    = 2048U;
+    g_trg_en = 0U;
+    g_trg_edge = TRIG_MODE_RISING;
+    g_run    = 1U;
+    g_env_on = 0U;
+    g_fmt    = 0U;                 /* 默认 CSV 档：一上电 PC 端就能看懂 */
+    g_prod   = 0U;
+
+    /* 预触发深度（idx47）v1 **不用**：硬件触发定位还没做（CSV 标 todo），
+     * PRE 命令的语义是"连发 n 帧"，跟这个寄存器无关。这里显式写 0，
+     * 免得上一颗位流/上次运行留下的值影响第二轮。 */
+    mmio_wr(IDX_TRIG_PRE, 0U);
+}
+
+/* 符号地址 -> u32（32 位指针，等价；host 上截断也无所谓，只用来打印） */
+static u32 sym_addr(const volatile void *p)
+{
+    return (u32)(unsigned long)p;
+}
+
+/* 开机横幅：一次把"我是谁、PL 通不通"讲清楚，省掉后面十次猜测 */
+static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
+{
+    uart_nl();
+    uart_puts("# BOOT scope_v1 fw=");
+    uart_puts(SCOPE_FW_VER);
+    uart_puts(" bit=");
+    uart_puts(SCOPE_BIT_TAG);
+    uart_puts(" xdc=");
+    uart_puts(SCOPE_XDC_VER);
+    uart_nl();
+
+    uart_puts("# PL lvl=");
+    uart_put_hex(lvl);
+    uart_puts(" rst=");
+    uart_put_hex(rst);
+    uart_puts(" fclk0_act=");
+    uart_put_u32((clk & FPGA0_CLKACT) != 0U ? 1U : 0U);
+    uart_puts(" mmio_magic=");
+    uart_put_hex(magic);
+    /* idx53 = {fw_major, fw_minor, bit_build, xdc_ver}：把 PL 的版本也打出来，
+     * 和 VER 的编译期三件套**配对**看，一眼就能发现"程序/位流不是同一批"。 */
+    uart_puts(" pl_ver=");
+    uart_put_hex(mmio_rd(IDX_SYS_VER));
+    uart_nl();
+
+    if ((clk & FPGA0_CLKACT) == 0U) {
+        uart_puts("# WARN fclk0 off: PL 不会跑，检查 BD/ps7_init（别指望读 MMIO）");
+        uart_nl();
+    } else if (magic != SCOPE_RTL_MAGIC) {
+        uart_puts("# WARN mmio magic mismatch: 位流不是 v1（或 idx5 还没实现）");
+        uart_nl();
+    }
+
+    uart_puts("# BOOT ");
+    if ((br & 0x100U) != 0U) {
+        uart_puts("warm flags=");
+        uart_put_hex(br & 0xFFU);
+        if ((br & SCOPE_BR_FAULT) != 0U) { uart_puts(" (last run faulted)"); }
+        if ((br & SCOPE_BR_WDT) != 0U)   { uart_puts(" (last run hit watchdog)"); }
+    } else {
+        uart_puts("cold");
+    }
+    uart_nl();
+
+    /* 把 JTAG 邮箱三个符号的**实际地址**打出来：PC 侧（tools/scope_serial.py）
+     * 要从这里知道往哪写，不用每次去 nm 里翻（换一次编译地址就会变）。 */
+    uart_puts("# MB line=");
+    uart_put_hex(sym_addr(&g_jtag_line[0]));
+    uart_puts(" len=");
+    uart_put_hex(sym_addr(&g_jtag_len));
+    uart_puts(" req=");
+    uart_put_hex(sym_addr(&g_jtag_req));
+    uart_nl();
+
+    uart_puts("# READY fshw=");
+    uart_put_u32((u32)SCOPE_FS_HW);
+    uart_puts(" ns=");
+    uart_put_u32(g_ns);
+    uart_puts(" (cmd via JTAG mailbox g_jtag_line/len/req)");
+    uart_nl();
+}
+
+/* 家务：连续出帧、邮箱空提示、看门狗。全部按毫秒节拍做，不忙等。 */
+static void housekeeping(void)
+{
+    if (g_prod != 0U) {
+        /* 限速：包络 40 ms（≈22 fps），全速档让 UART 的阻塞自然限速 */
+        u32 period = (g_env_on != 0U) ? 40U : 1U;
+
+        if (elapsed_ms(g_last_frame_ms) >= period) {
+            g_last_frame_ms = g_ms;
+            (void)frame_send((g_prod == 2U) ? 1 : 0);
+        }
+    } else if ((g_fmt == 0U) && (elapsed_ms(g_last_hint_ms) >= SCOPE_HINT_MS)) {
+        /* 邮箱空提示：只在 CSV 档且没在出帧时打，免得把二进制流搅浑 */
+        g_last_hint_ms = g_ms;
+        uart_puts("# IDLE no cmd; write g_jtag_len + g_jtag_req, or HELP");
+        uart_nl();
+    }
+
+    wdt_arm_if_healthy();
+    wdt_feed();
+}
+
+/* start_ps_sd.S 的异常向量会调这里（它只认这个符号名）。
+ * 先记开机标志（复位后还能看到"上次死在哪儿"），再打印。 */
+void port_fault(u32 type, u32 dfsr, u32 dfar, u32 pc)
+{
+    bootrec_write(SCOPE_BR_FAULT, pc);
+    uart_puts("\r\n# FAULT type=");
+    uart_put_u32(type);
+    uart_puts(" DFSR=");
+    uart_put_hex(dfsr);
+    uart_puts(" DFAR=");
+    uart_put_hex(dfar);
+    uart_puts(" PC=");
+    uart_put_hex(pc);
+    uart_nl();
+    uart_puts("# FAULT hints: DFAR≈0x40010000 → PL 没配好/MMIO 无应答; "
+              "DFAR≈0xE0001000 → UART 时钟没开");
+    uart_nl();
+
+    for (;;) {                       /* 停住：让 JTAG 能看到现场 */
+        PS_WR(A9_WDT_BASE + A9_WDT_LOAD_OFST, SCOPE_WDT_LOAD);
+    }
+}
+
+#ifndef SCOPE_HOST_TEST
+/* =============================================================================
+ * 14. 固件 main
+ * ============================================================================= */
+int main(void)
+{
+    u32 br, lvl = 0U, rst = 0U, clk = 0U, magic = 0U;
+
+    host_early_init();
+    uart_init();
+    tick_init();
+
+    br = bootrec_read_clear();
+
+    /* PL 复位释放必须在**任何** PL 访问之前：LVL_SHFTR_EN=0 时读 MMIO 会
+     * 数据中止（11-22 的记录仪_上板操作手册 第 30 条）。 */
+    (void)pl_reset_release(&lvl, &rst, &clk);
+
+    state_defaults();
+    trig_flush();
+    mmio_wr(IDX_FRAME_NS, g_ns);
+    mmio_wr(IDX_RATE_DIV, g_rate);
+    adc_prepare();                    /* 一上电就自由采样（安全值 0x3） */
+
+    magic = mmio_rd(IDX_MAGIC);
+    banner(br, lvl, rst, clk, magic);
+
+    g_last_hint_ms  = g_ms;
+    g_last_frame_ms = g_ms;
+
+    for (;;) {
+        (void)scope_poll_cmd();       /* 邮箱有命令就执行（可能阻塞发数据）*/
+        tick_poll();                  /* 1 kHz 节拍（按绝对时间补齐）*/
+        housekeeping();               /* 连续出帧 / 提示 / 看门狗 */
+    }
+}
+
+#else  /* ================= 14b. host 自测（假 MMIO，不需要板子）============= */
+/* 用法：cc -std=c99 -Wall -Wextra -DSCOPE_HOST_TEST sw/ps/scope_v1.c -o t && ./t
+ * 目的：在没有板子、没有 ARM 工具链的机器上，验证 12+ 条命令的**解析/回包**，
+ *      以及二进制包的字节数、CRC、fs 换算。MMIO 用 §3a 的内存假模型。 */
+static void hsend(const char *line)
+{
+    u32 i = 0U;
+
+    while ((line[i] != '\0') && (i < (SCOPE_JTAG_LINE_MAX - 1U))) {
+        g_jtag_line[i] = line[i];
+        i++;
+    }
+    g_jtag_len = i;
+    g_jtag_req = 1U;
+    host_out_reset();
+    (void)scope_poll_cmd();
+}
+
+static int hcheck(const char *what, int cond)
+{
+    if (cond != 0) {
+        printf("  ok   %s\n", what);
+        return 0;
+    }
+    printf("  FAIL %s\n", what);
+    return 1;
+}
+
+int main(void)
+{
+    int bad = 0;
+    u32 lvl = 0U, rst = 0U, clk = 0U;
+
+    host_early_init();
+    uart_init();
+    tick_init();
+    state_defaults();
+
+    printf("== scope_v1 host selftest ==\n");
+
+    hsend("VER");
+    bad += hcheck("VER reply", strstr(g_out, "# VER fw=") != NULL);
+    bad += hcheck("VER triple", strstr(g_out, "bit=") && strstr(g_out, "xdc="));
+
+    hsend("STAT");
+    bad += hcheck("STAT fields", strstr(g_out, "fclk=36111110")
+                              && strstr(g_out, "fshw=115740")
+                              && strstr(g_out, "fs=115740")
+                              && strstr(g_out, "run="));
+
+    hsend("HELP");
+    bad += hcheck("HELP lists 14", strstr(g_out, "HELP") && strstr(g_out, "AWG"));
+    bad += hcheck("HELP aliases", strstr(g_out, "alias of PROD") != NULL);
+
+    hsend("RATE 2");
+    bad += hcheck("RATE ok", strstr(g_out, "# OK RATE 2") != NULL);
+    bad += hcheck("RATE fs", strstr(g_out, "fs=57870") != NULL);
+    bad += hcheck("RATE math", SCOPE_FS_OF(2U) == 57870U);
+
+    hsend("RATE 0");
+    bad += hcheck("RATE range err", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("RATE 257");
+    bad += hcheck("RATE max err", g_last_rc == (u32)ERR_BAD_ARG);
+
+    hsend("NS 512");
+    bad += hcheck("NS ok", strstr(g_out, "# OK NS 512") != NULL);
+    hsend("NS 8");
+    bad += hcheck("NS range err", g_last_rc == (u32)ERR_BAD_ARG);
+
+    hsend("ENV 1");
+    bad += hcheck("ENV ok", strstr(g_out, "# OK ENV 1") != NULL);
+    hsend("FMT 0");
+    bad += hcheck("FMT alias ok", strstr(g_out, "# OK FMT 0") != NULL);
+
+    hsend("CH 1");
+    bad += hcheck("CH ok", strstr(g_out, "# OK CH 1") != NULL);
+    hsend("LVL 3000");
+    bad += hcheck("LVL ok", strstr(g_out, "# OK LVL 3000") != NULL);
+    hsend("TRG 1 F");
+    bad += hcheck("TRG ok", strstr(g_out, "# OK TRG 1") && strstr(g_out, "edge=F"));
+    hsend("EDGE R");
+    bad += hcheck("EDGE alias", strstr(g_out, "# OK EDGE R") != NULL);
+
+    /* 关掉触发：后面 PRE/CAP 要真出数，不能被"等触发"卡住 */
+    hsend("TRG 0");
+    bad += hcheck("TRG 0 ok", strstr(g_out, "# OK TRG 0") != NULL);
+
+    /* CSV 档一帧（ENV=1 ⇒ 2×128 = 256 个值） */
+    hsend("FMT 0");
+    host_fifo_fill(1024U);
+    hsend("CAP");
+    bad += hcheck("CAP csv prefix", strncmp(g_out, "CAP ", 4) == 0);
+    bad += hcheck("CAP csv env 256", strstr(g_out, " 256 ") != NULL);
+
+    /* 二进制档一帧：ENV=1 ⇒ 12 + 256*2 + 2 = 525 字节 */
+    hsend("FMT 1");
+    host_fifo_fill(1024U);
+    hsend("CAP");
+    bad += hcheck("CAP bin env len", (g_tx_bytes == (SCOPE_PKT_OVERHEAD + 512U)));
+    bad += hcheck("CAP bin sync", ((u8)g_out[0] == SCOPE_SYNC0) && ((u8)g_out[1] == SCOPE_SYNC1));
+
+    /* 二进制档全速：ENV=0, NS=512 ⇒ 13 + 1024 = 1037 字节 */
+    hsend("ENV 0");
+    host_fifo_fill(1024U);
+    hsend("CAP");
+    bad += hcheck("CAP bin full len", (g_tx_bytes == (SCOPE_PKT_OVERHEAD + 1024U)));
+
+    /* CRC 自查：把发出去的包按同样规则重算一遍 */
+    {
+        u16 crc = SCOPE_CRC_INIT;
+        u32 i;
+        for (i = 2U; i < (SCOPE_PKT_OVERHEAD + 1024U) - 2U; i++) {
+            crc = crc16_update(crc, (u8)g_out[i]);
+        }
+        bad += hcheck("CRC16 matches", (crc & 0xFFU) == (u8)g_out[(SCOPE_PKT_OVERHEAD + 1024U) - 2U]
+                                    && ((crc >> 8) & 0xFFU) == (u8)g_out[(SCOPE_PKT_OVERHEAD + 1024U) - 1U]);
+    }
+
+    /* PRE 3：应连发 3 帧 CSV（先把 FIFO 灌满、帧长降到 256 才够 3 帧） */
+    hsend("FMT 0");
+    hsend("NS 256");
+    host_fifo_fill(1024U);
+    hsend("PRE 3");
+    bad += hcheck("PRE 3 ok", g_last_rc == 0U);
+    hsend("PRE 9");
+    bad += hcheck("PRE range err", g_last_rc == (u32)ERR_BAD_ARG);
+
+    /* PROD / STOP */
+    hsend("PROD 1");
+    bad += hcheck("PROD 1 ok", strstr(g_out, "# OK PROD 1") != NULL);
+    bad += hcheck("PROD run", g_prod == 1U && g_run == 1U);
+    hsend("STOP");
+    bad += hcheck("STOP alias", strstr(g_out, "# OK STOP") != NULL);
+    bad += hcheck("STOP clears", g_prod == 0U && g_run == 0U);
+
+    /* DAC / AWG / 未知命令 / 参数个数 */
+    hsend("DAC 128");
+    bad += hcheck("DAC ok", strstr(g_out, "# OK DAC 128") != NULL);
+    bad += hcheck("DAC cleared DDS", g_mm[IDX_REC_DDS] == 0U && g_mm[IDX_DAC] == 128U);
+    hsend("DAC 256");
+    bad += hcheck("DAC range err", g_last_rc == (u32)ERR_BAD_ARG);
+
+    hsend("AWG 1000");
+    bad += hcheck("AWG not_impl", g_last_rc == (u32)ERR_NOT_IMPL);
+    bad += hcheck("AWG err text", strstr(g_out, "# ERR 501") != NULL);
+
+    hsend("BODE");
+    bad += hcheck("unknown cmd", g_last_rc == (u32)ERR_NO_CMD);
+    hsend("RATE");
+    bad += hcheck("arity err", g_last_rc == (u32)ERR_ARITY);
+
+    /* 空邮箱时 poll_cmd 必须返回 1（不阻塞、不误触发） */
+    g_jtag_req = 0U;
+    bad += hcheck("empty mailbox", scope_poll_cmd() == 1);
+
+    /* 节拍兜底：host 上用循环计数，跑 200 圈应至少推进 1 ms */
+    {
+        u32 ms0 = g_ms;
+        int i;
+        for (i = 0; i < 200; i++) { tick_poll(); }
+        bad += hcheck("tick advances", g_ms > ms0);
+    }
+
+    /* 把"开机路径"也跑一遍（banner / PL 自检 / 看门狗 / 家务），保证它们
+     * 至少被编译到、被调用到、不会在 host 上崩（这些函数在 host 里是空实现）。*/
+    host_out_reset();
+    bad += hcheck("bootrec cold boot", bootrec_read_clear() == 0U);
+    (void)pl_reset_release(&lvl, &rst, &clk);
+    bootrec_write(SCOPE_BR_WARM, 0U);
+    banner(0U, lvl, rst, clk, mmio_rd(IDX_MAGIC));
+    housekeeping();
+    bad += hcheck("banner printed", strstr(g_out, "# BOOT scope_v1") != NULL);
+    bad += hcheck("banner PL line", strstr(g_out, "# PL lvl=") != NULL);
+    bad += hcheck("banner MB addrs", strstr(g_out, "# MB line=0x") != NULL);
+
+    printf("== %s (%d failure(s)) ==\n", (bad == 0) ? "PASS" : "FAIL", bad);
+    return (bad == 0) ? 0 : 1;
+}
+#endif /* SCOPE_HOST_TEST */

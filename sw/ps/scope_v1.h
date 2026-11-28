@@ -1,0 +1,397 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (c) 2026 EES331 scope2 contributors -- 裸机固件 v1 接口常量 */
+/* =============================================================================
+ * sw/ps/scope_v1.h -- 固件 v1 的**唯一常量表**：寄存器 idx、OCM 地址、帧格式、
+ *                    采样率换算、错误码。
+ * -----------------------------------------------------------------------------
+ * 为什么把常量全塞进一个头：
+ *   11-22 那版把 idx 散落在 monitor.c 的 1.2 万行里，改一个号要全文件搜；而且
+ *   PC 侧（tools/scope_serial.py）、RTL（board/rec_mmio.sv）、文档三处各有一份，
+ *   一旦不一致就是"读错寄存器、还不报错"。v1 只允许**一处**定义：这里。
+ *   谁要改号，先改 `docs/寄存器表_v1.csv`，再改这里，最后改 board/rec_mmio.sv。
+ *
+ * ★★ idx 的权威来源：`docs/寄存器表_v1.csv`（2026-11-28，S2 反推）★★
+ *   下面每一个号都抄自那个文件，不是猜的。两条**必须记住**的坑：
+ *
+ *   ① board_top.sv 只把 **idx>=16** 转发给 rec_mmio；idx0..15 是 SoC 核心寄存器
+ *      （rtl/soc_map.sv：idx0=TXDATA、idx2=RXDATA、idx5=BOOTREQ……）。
+ *      所以**任何新功能都不许用 0..15** —— 写 idx0 会把字节发到串口 TX，写
+ *      idx5 会触发重新引导。v1 的新寄存器因此落在 47..54。
+ *      （代价：11-22 里 idx47..50 是 MEAS_MIN/MAX/MEAN/CNT，v1 整体删掉了窗内
+ *        测量，把那四个号**重新分配**给 预触发深度/采样率/帧长/全局控制。）
+ *
+ *   ② idx22(AWG_CFG) 和 idx51(REC_DDS) 在 11-22 版里原本是 I2C_A_TX / TEXT_PUT
+ *      （I2C 与文本层在 v1 已整体删除），v1 **重新分配**给波形发生器 / DDS。
+ *      写这两个号不会打到别的功能上 —— 但 v1 位流里它们**还没实现**（CSV 标
+ *      todo），所以 AWG/DDS 类命令一律回 `# ERR 501`，不许假装成功。
+ *
+ *   ③ 5 个常用寄存器**没有读回通路**（34 DAC / 38 ADC_CTL / 39 ADC_CH /
+ *      43 TRIG_TH / 44 TRIG_CTL，CSV 的 readback 列 = N）。所以 STAT 里所有
+ *      "配置"字段（rate/ns/ch/trg/lvl/run/env/fmt）**只能来自软件影子**；
+ *      只有 cnt(idx40) / ovf(idx36) 是真读回来的。
+ *
+ * 编译期可覆盖项：SCOPE_MMIO_BASE / SCOPE_FW_VER / SCOPE_BIT_TAG / SCOPE_XDC_VER
+ *                 （build_v1.sh 支持 `-D`）。
+ * ============================================================================= */
+#ifndef SCOPE_V1_H
+#define SCOPE_V1_H
+
+/* -----------------------------------------------------------------------------
+ * 0. 基本类型
+ *   本固件**不依赖 BSP**（-nostdlib、无 xil_types.h），自己定义最小类型集合。
+ *   如果哪天要和 Xilinx 头混编（XIL_TYPES_H 已定义同名 typedef 会冲突），
+ *   定义 SCOPE_HAVE_XIL_TYPES 即可跳过。
+ * -------------------------------------------------------------------------- */
+#ifndef SCOPE_HAVE_XIL_TYPES
+typedef unsigned char      u8;
+typedef unsigned short     u16;
+typedef unsigned int       u32;
+typedef unsigned long long u64;
+typedef signed int         s32;
+#endif
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
+/* -----------------------------------------------------------------------------
+ * 1. MMIO 基址与寄存器索引
+ *   编址：addr = base + idx*4。base 由 BD 决定，**任何地方不得硬编码**。
+ *     旧 BD 0x4004_0000 / 新 BD 0x4001_0000（PS 变体，见 board_top_ps_rec.sv
+ *     与 tools/ps/arm_drain.tcl 头注释）。缺省按新 BD。
+ * -------------------------------------------------------------------------- */
+#ifndef SCOPE_MMIO_BASE
+#define SCOPE_MMIO_BASE 0x40010000UL
+#endif
+
+#define SCOPE_REG_ADDR(idx) (SCOPE_MMIO_BASE + (((u32)(idx)) << 2))
+#define SCOPE_REG_OFF(idx)  (((u32)(idx)) << 2)
+
+/* =============================================================================
+ * A. 寄存器表（逐行抄 docs/寄存器表_v1.csv；列 = idx/偏移/名/读写/复位/读回）
+ *    ★ 读回 N 的那些**读出来是 0**，别拿它当判据（11-22 踩过：等一个永远不
+ *      变的位，表现成"卡死"）。
+ *
+ *  ADC / FIFO（PS 变体：xadc_sampler 供数，FIFO 深 1024）
+ *   35 / 0x8C  ADC_DATA   R    -           Y  {16'h0, adc[15:0]} **只窥视队头**
+ *   36 / 0x90  ADC_ST     R    -           Y  bit0 full bit1 overflow bit2 有数据
+ *   37 / 0x94  ADC_LVL    R    -           Y  [10:0] FIFO 现有样本数
+ *   38 / 0x98  ADC_CTL    W    0x00000001  N  bit0 en bit1 clr_ovf bit2 pop；★H3
+ *   39 / 0x9C  ADC_CH     W    0x0000161B  N  {ch1_en[15] ch1[14:8] ch0[6:0]}；★H5
+ *   40 / 0xA0  ADC_CNT    R    -           Y  32 位累计样本数（10.3 h 回绕）
+ *   41 / 0xA4  ADC_LAST   R    -           Y  {16'h0, adc_last}（FIFO 满也更新）
+ *
+ *  DAC / DDS
+ *   34 / 0x88  DAC        W    0x000000FF  N  dac[7:0] → DAC0832；立即生效
+ *   51 / 0xCC  REC_DDS    W    0x00000000  N  非 0 = HW 接管 DAC（H4）；写 0 交还
+ *   58 / 0xE8  ADC_PAIR   R    -           Y  {8'h0, dac_byte_eff, adc_last[7:0]}
+ *                                             PS 变体 dac_byte_eff 硬接 8'hFF（H6）
+ *
+ *  触发
+ *   43 / 0xAC  TRIG_TH    W    0x00000800  N  [15:0] 阈值；无读回
+ *   44 / 0xB0  TRIG_CTL   W    0x00000000  N  bit0 en bit1 clear(单拍) bit3:2 mode；无读回
+ *   45 / 0xB4  TRIG_ST    R    -           Y  bit0 fired bit1 above
+ *   46 / 0xB8  TRIG_CNT   R    -           Y  32 位累计触发次数
+ *
+ *  v1 新增（11-22 的 MEAS_* 已删除，这四个号重新分配；CSV 标 todo = RTL 未实现）
+ *   47 / 0xBC  TRIG_PRE   RW   0x00000000  N  [9:0] 预触发深度 0..1023
+ *   48 / 0xC0  RATE       RW   0x00000001  N  [7:0] 分频 1..256（0 视作 1）
+ *   49 / 0xC4  NS         RW   0x00000400  N  [10:0] 每帧点数 16..1024
+ *   50 / 0xC8  GCTL       RW   0x00000000  N  写 1 动作：bit0 RUN bit1 STOP
+ *                                              bit2 RESET(单拍) bit3 ARM
+ *                                              读视图：bit0 run bit1 armed bit2 trig_wait
+ *   52 / 0xD0  SYS_ID     R    0x53434F50  Y  "SCOP"：读到它就说明 AXI 活着
+ *   53 / 0xD4  SYS_VER    R    0x00010001  Y  {fw_major, fw_minor, bit_build, xdc_ver}
+ *                                              缺省 = 0.1 / b0 / v1（patch 由软件补 .0）
+ *
+ *  波形发生器（CSV 标 todo：RTL 未实现，v1 只留号）
+ *   22 / 0x58  AWG_CFG    RW   0x00000000  N  [1:0]shape [2]en [7:4]div [15:8]amp
+ *                                              [23:16]offset [31:24]duty
+ *
+ *  IROM 热加载窗口（v1 不做 RVLOAD，只留号防撞）
+ *   60 / 0xF0  IROM_WDATA W    ...        N
+ *   61 / 0xF4  IROM_ADDR  RW   ...        N
+ *   62 / 0xF8  IROM_CMD   W    ...        N   唯一能改 CPU 取指内容的寄存器
+ *   63 / 0xFC  IROM_ST    R    ...        N
+ * ========================================================================== */
+#define IDX_AWG_CFG      22   /* csv: AWG_CFG  [todo] 无 RTL ⇒ AWG 命令 501 */
+#define IDX_DAC          34   /* csv: DAC      W, 复位 0xFF */
+#define IDX_ADC_DATA     35   /* csv: ADC_DATA R, 只窥视不弹 */
+#define IDX_ADC_ST       36   /* csv: ADC_ST   R */
+#define IDX_ADC_LVL      37   /* csv: ADC_LVL  R */
+#define IDX_ADC_CTL      38   /* csv: ADC_CTL  W, ★H3：绝不能写 0x2 */
+#define IDX_ADC_CH       39   /* csv: ADC_CH   W, ★H5：无读回 */
+#define IDX_ADC_CNT      40   /* csv: ADC_CNT  R */
+#define IDX_ADC_LAST     41   /* csv: ADC_LAST R */
+#define IDX_TRIG_TH      43   /* csv: TRIG_TH  W, 无读回 */
+#define IDX_TRIG_LVL     IDX_TRIG_TH   /* 旧名兼容（SPEC 叫"触发电平"） */
+#define IDX_TRIG_CTL     44   /* csv: TRIG_CTL W, 无读回 */
+#define IDX_TRIG_ST      45   /* csv: TRIG_ST  R */
+#define IDX_TRIG_CNT     46   /* csv: TRIG_CNT R */
+#define IDX_TRIG_PRE     47   /* csv: TRIG_PRE RW, [todo] 无 RTL */
+#define IDX_RATE_DIV     48   /* csv: RATE     RW, [todo] 无 RTL */
+#define IDX_FRAME_NS     49   /* csv: NS       RW, [todo] 无 RTL */
+#define IDX_GCTL         50   /* csv: GCTL     RW, [todo] 无 RTL */
+#define IDX_REC_DDS      51   /* csv: REC_DDS  W,  ★H4：非 0 硬件接管 DAC */
+#define IDX_SYS_ID       52   /* csv: SYS_ID   R, 魔术 0x53434F50 */
+#define IDX_MAGIC        IDX_SYS_ID    /* 旧名兼容 */
+#define IDX_SYS_VER      53   /* csv: SYS_VER  R */
+#define IDX_VER          IDX_SYS_VER   /* 旧名兼容 */
+/* idx54：CSV 里**没有这一行**（表从 53 直接跳到 58）。分配口令上留了一个
+ * "帧状态"，但 v1 不读它 —— 保持空号，免得将来有人以为读得到东西。 */
+#define IDX_FRAME_ST_UNUSED 54
+#define IDX_ADC_PAIR     58   /* csv: ADC_PAIR R */
+#define IDX_DAC_BYTE     IDX_ADC_PAIR  /* 旧名兼容（H6 判据不可用） */
+#define IDX_IROM_W0      60
+#define IDX_IROM_W1      61
+#define IDX_IROM_W2      62
+#define IDX_IROM_W3      63
+
+/* RTL 侧魔术：读 idx52 得到它就说明 AXI 通路活着（banner 用它做自检） */
+#define SCOPE_RTL_MAGIC   0x53434F50UL
+
+/* -----------------------------------------------------------------------------
+ * 2. ADC 控制位的语义（H3 是**硬约束**，写错了会把 ADC 关掉还不报错）
+ *      bit0 = en       启动采样轮询
+ *      bit1 = clr_ovf  写 1 清溢出（单拍）
+ *      bit2 = pop      写 1 弹出 1 个样本（单拍；与 en 同拍写时 en 被忽略）
+ *      bit3+ = blk     块门控（| (blk<<3)），v1 固定 0
+ *   ★ 绝不能写 0x2：它 = clr_ovf 且 en=0 ⇒ 顺手把 ADC 关了（2026-11-17 上板踩过，
+ *     症状是 adc_cnt 停在 1024、level 恒 0、CPU 却在正常跑）。
+ *   ★ 任何带 bit2 的写都不会改 en，所以"弹一个"可以放心写 0x4。
+ * -------------------------------------------------------------------------- */
+#define ADC_CTL_EN        0x1U
+#define ADC_CTL_CLR_OVF   0x2U
+#define ADC_CTL_POP       0x4U
+#define ADC_CTL_BLK_SHIFT 3
+#define ADC_CTL_EN_CLR    0x3U   /* 安全的一次性写：en=1 且清溢出（不是 0x2！） */
+#define ADC_CTL_BLK(b)    (((u32)(b)) << ADC_CTL_BLK_SHIFT)
+
+#define ADC_ST_FULL       0x1U
+#define ADC_ST_OVF        0x2U
+#define ADC_ST_LEVEL      0x4U
+
+/* 触发控制位（idx44） */
+#define TRIG_EN           0x1U
+#define TRIG_CLR          0x2U
+#define TRIG_MODE_RISING  0U
+#define TRIG_MODE_FALLING 1U
+#define TRIG_MODE_ANY     2U
+#define TRIG_MODE_LEVEL   3U
+
+/* 全局控制位（idx0，B 段） */
+#define GCTL_RUN          0x1U
+#define GCTL_STOP         0x2U
+#define GCTL_RESET        0x4U
+#define GCTL_ARM          0x8U
+
+/* XADC 结果是**左对齐 16 位**，12 位码在 [15:4]（rec_capture.h 踩过的坑） */
+#define SCOPE_ADC_SHIFT   4
+#define SCOPE_ADC_MASK    0x0FFFU
+
+/* -----------------------------------------------------------------------------
+ * 3. 采样率：fs = fclk / 312 / rate，312 = 4 分频 × 3 通道 × 26 周期（H1）
+ *    JTAG 启动时 fclk = 36,111,110 Hz ⇒ fs_hw = 115,740 Sa/s。
+ *    这里**不写死 fs**，一律由 fclk 现算 —— 换 BD 改 fclk 就只改一个宏。
+ * -------------------------------------------------------------------------- */
+#define SCOPE_FCLK_HZ     36111110UL
+#define SCOPE_FS_DEN      312UL                  /* 4 × 3 × 26，见 H1 */
+#define SCOPE_FS_HW       (SCOPE_FCLK_HZ / SCOPE_FS_DEN)
+#define SCOPE_FS_OF(rate) (SCOPE_FCLK_HZ / (SCOPE_FS_DEN * (u32)(rate)))
+
+/* -----------------------------------------------------------------------------
+ * 4. OCM 布局（链接区 0x0..0x2E000，见 sw/ps/link_ps_v1.ld；H7）
+ *      0x0000_0000  .text/.rodata/.data/.bss
+ *      ↓            .stack 6 KB → _stack_top
+ *      ↓            .irq_stack 2 KB → _irq_stack_top
+ *      ↓            [_irq_stack_top, 0x1FFF0)  SD 缓冲/预留（NOLOAD，不算段）
+ *      0x0001_FFF0  开机标志 8 B（**不被任何段覆盖**，H8）
+ *      0x0002_0000  历史 SD DMA 缓冲起点（v1 不再用 DMA，只留号）
+ *      0x0002_E000  链接区结束（再往上不是我们的）
+ * -------------------------------------------------------------------------- */
+#define SCOPE_OCM_LINK_BASE  0x00000000UL
+#define SCOPE_OCM_LINK_LEN   0x0002E000UL
+#define SCOPE_BOOTREC_ADDR   0x0001FFF0UL   /* 8 B：[0]=magic|flags [4]=payload */
+#define SCOPE_BOOTREC_MAGIC  0x53434F00UL   /* "SCO" + flags 在低 8 位 */
+#define SCOPE_BOOTREC_MASK   0xFFFFFF00UL
+#define SCOPE_BR_WARM        0x01U          /* bit0：上次运行留下的（热重入） */
+#define SCOPE_BR_FAULT       0x02U          /* bit1：上次死在异常里 */
+#define SCOPE_BR_WDT         0x04U          /* bit2：上次是看门狗复位 */
+#define SCOPE_SD_BUF_LEGACY  0x00020000UL   /* 11-22 版 SD 缓冲起点，v1 仅记录 */
+#define SCOPE_SD_BUF_MAX     0x00004000UL   /* 16 KB：link_ps_v1.ld 会 ASSERT 够大 */
+#define SCOPE_SD_BUF_CEIL    0x0001FFF0UL   /* SD 缓冲上界 = 开机标志之前 */
+
+/* -----------------------------------------------------------------------------
+ * 5. 规模上限 / 命令语法（放在协议常量之前：SCOPE_PKT_MAX 要用 SCOPE_NS_MAX）
+ * -------------------------------------------------------------------------- */
+#define SCOPE_NS_MIN      16U
+#define SCOPE_NS_MAX      1024U
+#define SCOPE_ENV_PAIRS   128U      /* 预览包络的**对数**（= ns/2；见 §6 的取舍） */
+#define SCOPE_ENV_VALS    (SCOPE_ENV_PAIRS * 2U)  /* 帧头 ns 字段 = 256 个 u16 */
+#define SCOPE_RATE_MIN    1U
+#define SCOPE_RATE_MAX    256U
+#define SCOPE_LVL_MAX     4095U
+#define SCOPE_CH_MAX      2U
+#define SCOPE_PRE_MAX     8U
+#define SCOPE_LINE_MAX    64U       /* 一条命令 ≤64 字节，含 '\n'（SPEC §3） */
+#define SCOPE_ARG_MAX     6         /* 一条命令最多几个参数 */
+#define SCOPE_FIFO_GUARD  200000UL  /* 等"FIFO 有数据"的上限，超时=取完了 */
+#define SCOPE_HINT_MS     5000U     /* 邮箱空时的提示间隔 */
+#define SCOPE_HINT_FIRST  2000U     /* 开机后第一次提示 */
+#define SCOPE_LOOPS_PER_MS 60UL     /* 时基兜底：667 MHz 下约 1 ms 的循环数 */
+
+/* -----------------------------------------------------------------------------
+ * 6. 串口协议 v1 常量（SPEC §4）
+ *   三档同一物理链路。CSV 档是给人看/给 Serial Studio 的；二进制档是全速。
+ *
+ *   二进制包：
+ *     A5 5A | ver(1)=0x01 | seq(4 LE) | ns(2 LE) | ch(1) | flags(1) |
+ *     payload(ns*2, LE) | crc16(2, LE)
+ *     crc16 = CCITT-FALSE，init 0xFFFF，poly 0x1021，覆盖 ver..payload 末尾
+ *
+ *   ★★ ENV（包络）帧到底发多少：SPEC §4 有**两个数字互相矛盾** ★★
+ *     "256 对 MIN/MAX（512 字节）"：12 位采样下 256 对 = 512 个 u16 = 1024 字节。
+ *     而 §4 又规定 payload = ns*2 字节、PC 侧 tools/protocol.py 按"payload 恒为
+ *     ns 个 LE16、包络时对数 = ns/2"解析（它对两种都收）。
+ *     本固件选 **ns=256 → 128 对 → payload 512 字节**，理由：
+ *       · 512+13 字节 @115200 ≈ 45 ms ⇒ 22 fps，正好是 SPEC 的预览档目标
+ *         （若发 1024 字节就只有 11 fps，预览会明显卡）；
+ *       · 一屏约 800 列，128 对已经比列还少，再翻倍也看不出差别。
+ *     要改成 256 对（1024 B）只需把 SCOPE_ENV_PAIRS 改 256 —— 一个常量。
+ *     包络取的是**每桶的 MIN/MAX，交错排列**，值域仍 0..4095（全 12 位）。
+ * -------------------------------------------------------------------------- */
+#define SCOPE_SYNC0       0xA5U
+#define SCOPE_SYNC1       0x5AU
+#define SCOPE_PROTO_VER   0x01U
+#define SCOPE_PKT_OVERHEAD 13U      /* 2+1+4+2+1+1 头 + 2 CRC */
+#define SCOPE_PKT_MAX     (SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U))
+
+#define SCOPE_FLAG_ENV    0x01U     /* bit0 包络（MIN-MAX 交错） */
+#define SCOPE_FLAG_TRIG   0x02U     /* bit1 触发帧 */
+#define SCOPE_FLAG_OVF    0x04U     /* bit2 溢出过 */
+
+/* CRC16/CCITT-FALSE 参数（不要改成反射版，PC 侧按这个校） */
+#define SCOPE_CRC_INIT    0xFFFFU
+#define SCOPE_CRC_POLY    0x1021U
+
+/* -----------------------------------------------------------------------------
+ * 7. 版本三件套（编译期宏；build_v1.sh 可用 -D 覆盖）
+ *    VER 必须把这三个**配对**打出来，别只打 fw —— 11-22 出过"程序/位流/xdc
+ *    不是同一批"的糊涂账（症状是寄存器行为对不上文档）。
+ * -------------------------------------------------------------------------- */
+#ifndef SCOPE_FW_VER
+#define SCOPE_FW_VER "0.1.0"
+#endif
+#ifndef SCOPE_BIT_TAG
+#define SCOPE_BIT_TAG "b0"
+#endif
+#ifndef SCOPE_XDC_VER
+#define SCOPE_XDC_VER "v1"
+#endif
+
+/* -----------------------------------------------------------------------------
+ * 8. 错误码（# ERR <code> <msg>）
+ *    4xx = 命令本身有问题，5xx = 硬件/状态不配合。PC 侧按码分流即可。
+ * -------------------------------------------------------------------------- */
+#define ERR_BAD_ARG     400     /* 参数越界/不是数字 */
+#define ERR_ARITY       405     /* 参数个数不对 */
+#define ERR_NO_CMD      404     /* 没有这条命令 */
+#define ERR_STATE       409     /* 当前状态不允许（例如未实现/忙） */
+#define ERR_HW          500     /* 寄存器/总线异常 */
+#define ERR_NOT_IMPL    501     /* v1 明确不做 */
+#define ERR_TIMEOUT     503     /* 等 FIFO/等触发超时 */
+
+/* -----------------------------------------------------------------------------
+ * 9. PS 侧寄存器（UART1 / SLCR / 私有定时器 / 私有看门狗）
+ *    都是 UG585 里的固定地址，与 board/rec_mmio.sv 无关。
+ * -------------------------------------------------------------------------- */
+/* UART1（Cadence UART），MIO48=TX / MIO49=RX */
+#define SCOPE_UART1_BASE   0xE0001000UL
+#define UART_CR_OFST       0x00U
+#define UART_MR_OFST       0x04U
+#define UART_SR_OFST       0x2CU    /* bit4 = TX FIFO full */
+#define UART_FIFO_OFST     0x30U
+#define UART_BAUDGEN_OFST  0x18U
+#define UART_BAUDDIV_OFST  0x34U
+#define UART_SR_TXFULL     0x10U
+#define UART_MR_8N1        0x20U
+/* 波特率：板上实测 UART 时钟 = 62.5 MHz（不是 ps7_init 假设的 86.4 MHz，
+ * 见 sw/ps/port/xil_shim.c 与 uart_beacon.c）。115200 = 62.5e6/(6*(89+1))，
+ * 误差 +0.47%，115200 的接收端能容忍（<2%）。
+ * 改 -DSCOPE_UART_CLK_HZ / -DSCOPE_UART_BAUD 时用同一公式重算。 */
+#define SCOPE_UART_CD      6U
+#define SCOPE_UART_BAUDGEN 89U
+#define SCOPE_UART_TX_GUARD 50000U  /* 等 TX FIFO 的上限，防外设异常挂死打印 */
+
+/* SLCR（系统级控制寄存器，PS 私有） */
+#define SLCR_BASE          0xF8000000UL
+#define SLCR_UNLOCK_OFST   0x08U
+#define SLCR_LOCK_OFST     0x04U
+#define SLCR_UNLOCK_KEY    0xDF0DU
+#define SLCR_LOCK_KEY      0x767BU
+#define LVL_SHFTR_EN_OFST  0x900U   /* PS→PL 电平位移器；=0xF 全开，否则 PS-PL 不通 */
+#define FPGA_RST_CTRL_OFST 0x240U   /* PL 各 FCLK 域复位；=0 释放 */
+#define FPGA0_CLK_CTRL_OFST 0x128U  /* bit0 = CLKACT，只读检查，别乱写 */
+#define FPGA0_CLKACT       0x1U
+
+/* Cortex-A9 私有：Global Timer（64 位向上计数，CPU/2 = 333.33 MHz） */
+#define A9_GT_BASE         0xF8F00200UL
+#define A9_GT_CNT_LO_OFST  0x00U
+#define A9_GT_CNT_HI_OFST  0x04U
+#define A9_GT_CTRL_OFST    0x08U
+#define A9_GT_INC_OFST     0x18U
+#define A9_GT_EN           0x1U
+#define SCOPE_GT_HZ        333333333UL   /* = 667 MHz / 2；只用来换算，不许它精确 */
+#define SCOPE_US_PER_TICK  1000U
+
+/* Cortex-A9 私有：看门狗（计数时钟也是 CPU/2） */
+#define A9_WDT_BASE        0xF8F00600UL
+#define A9_WDT_LOAD_OFST   0x20U
+#define A9_WDT_CNT_OFST    0x24U
+#define A9_WDT_CTRL_OFST   0x28U
+#define A9_WDT_ISR_OFST    0x2CU
+#define A9_WDT_RST_OFST    0x30U
+#define A9_WDT_DIS_OFST    0x34U
+#define A9_WDT_CTRL_EN     0x1U
+#define A9_WDT_CTRL_RST    0x2U        /* 复位模式（不是中断模式） */
+#define A9_WDT_DIS_KEY1    0x12345678UL
+#define A9_WDT_DIS_KEY2    0x87654321UL
+
+/* -----------------------------------------------------------------------------
+ * 10. JTAG 命令邮箱（H2：PS UART1 **收方向坏死**，命令只从 JTAG 进）
+ *     协议：PC/JTAG 端
+ *       1) 把命令文本（不含 '\0'）逐字节写进 g_jtag_line[]
+ *       2) 写 g_jtag_len = 字节数（1..63）
+ *       3) 写 g_jtag_req = 1  ← 这一步才是"投递"
+ *     固件在 poll_cmd() 里看到 req != 0 就取走（先清 req 再处理，避免重入），
+ *     处理完把 len 清 0。
+ *
+ *     ★ 三个符号**绝不能 static**（这是硬要求，不是风格问题）：
+ *       · 链接器会丢：-ffunction-sections + --gc-sections 下，没有被 C 代码
+ *         引用到的 static 符号会被 gc 掉，JTAG 端用 nm 就找不到地址；
+ *       · 链接器会重排：即便没丢，static 的排布/对齐顺序也不保证，JTAG 脚本
+ *         按 ELF 符号表查到的地址虽然自洽，但换一次编译就变，脚本没法缓存；
+ *         更糟的是 static + 常量折叠会让它落进 .rodata，JTAG 写进去等于写只读段。
+ *       所以它们必须是**外部链接、非 static、volatile、显式放进 .data.mailbox**
+ *       （link_ps_v1.ld 里 KEEP 这个段，双保险）。
+ * -------------------------------------------------------------------------- */
+#define SCOPE_JTAG_LINE_MAX 64U
+extern volatile char g_jtag_line[SCOPE_JTAG_LINE_MAX];
+extern volatile u32  g_jtag_len;
+extern volatile u32  g_jtag_req;
+
+/* 命令入口（供 host 自测与将来别的输入源复用） */
+int  scope_poll_cmd(void);        /* 处理一条邮箱命令：0=处理了，1=邮箱空 */
+int  scope_exec_line(char *line); /* 直接执行一行（调试/自测用），返回错误码或 0 */
+
+/* -----------------------------------------------------------------------------
+ * 11. 可移植开关
+ *    SCOPE_HOST_TEST    定义后：MMIO 换成内存假模型，uart 输出走 stdout，
+ *                       并在文件末尾提供一个 main() 跑 12+ 条命令的解析自测。
+ *    SCOPE_UART_KEEP_RX 定义后：UART 初始化**照抄 11-22 已验证的序列**
+ *                       （含 RXEN 位），只在怀疑 TX 不工作时用。
+ * -------------------------------------------------------------------------- */
+/* #define SCOPE_HOST_TEST */
+/* #define SCOPE_UART_KEEP_RX */
+
+#endif /* SCOPE_V1_H */

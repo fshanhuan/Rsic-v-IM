@@ -1,0 +1,157 @@
+# SPEC v1 —— 所有交付物必须遵守的接口约定
+
+> 这是本次「5 天并行计划」的唯一接口契约。**任何交付物与本文冲突，以本文为准**；
+> 本文未覆盖的细节，按 11-22 仓既有风格处理（`docs/_legacy_11-22/` 是那版的原文）。
+
+---
+
+## 0. 现状与硬边界
+
+- **工程根**：`D:\work\ees331_scope2`（已 `git init`，基线是 11-22 快照：`rtl/ board/ sim/ sw/ tools/ syn/ teach/` + `docs/_legacy_11-22/`）。
+- **启动方式（已决策）**：串口/JTAG 下载 —— `rst -system` → `fpga -file` → `dow` → `con`。**不做** SD / QSPI / PCAP 自启动，不写 FSBL/bootgen。
+- **产品形态**：PC 伴随式台架仪器。板上只负责采、触发、算；PC 负责显示、导出、历史。
+- **目标性能**：单通道，`fclk/312` 采样，一帧 ≤1024 点，115200 下预览 20–30 fps。
+- **硬件事实（代码不得违背）**：
+
+| # | 事实 | 后果 |
+|---|---|---|
+| H1 | JTAG 启动 `fclk = 36,111,110 Hz`，`fs = fclk/312 = 115,740` Sa/s（4 分频 × 3 通道 × 26 周期） | 一切频率换算按此式；写死常量要带注释 |
+| H2 | PS UART1 **收方向坏死**（空跑 71,000 假字节/秒） | 命令走 **JTAG 邮箱**（`g_jtag_line[64]/len/req`）或 PL UART；**回复**照旧走 UART1 TX（COM13） |
+| H3 | `ADC_CTL`(idx38 / 字节地址 `0x98`) **绝不能写 `0x2`** | 会顺手关掉 ADC；清溢出用 `0x3`，块门控 `| (blk<<3)` |
+| H4 | `REC_DDS`(idx51) 非 0 时硬件接管 DAC，MMIO 写无效 | 软件控制 DAC 前必须先写 `0` |
+| H5 | `REC_CH`(idx39) **没有读回通路**（读恒 0） | 通道状态用软件影子，不读寄存器 |
+| H6 | `dac_byte_eff`(idx58) 在 PS 变体里硬接 `8'hFF` | 不可作为 DAC 回读判据 |
+| H7 | OCM 链接区 `0x0..0x2E000`（188,416 B），历史余量 1,304 B | 固件预算 ≤180 KB，全局量先算再加 |
+| H8 | 开机标志不能放 `.bss`，用 OCM 固定地址 `0x1FFF0` | 一次性、读完清零 |
+
+---
+
+## 1. 目录归属（谁写哪里，不要越界）
+
+| 路径 | 内容 | 归属 |
+|---|---|---|
+| `LICENSE` `NOTICE` `THIRD_PARTY.md` `LICENSES/` `.github/workflows/ci.yml` `CONTRIBUTING.md` `scripts/` | 仓库治理 | S1 |
+| `docs/寄存器表_v1.md` `board/rec_mmio.sv`（裁剪版） `board/rec_mmio_11-22.sv`（原文件留档） | C1 | S2 |
+| `sw/ps/scope_v1.c` `sw/ps/scope_v1.h` `sw/ps/link_ps_v1.ld` `sw/build_v1.sh` | C4/C5 | S3 |
+| `tools/scope_serial.py` `tools/board_flash.py` | D2/D3 | S4 |
+| `diag/accept.py` `diag/reset_state.py` `diag/chk_timing.py` | F1/F2 | S5 |
+| `docs/协议_v1.md` `docs/决策_启动路径.md` `fpga/build_min.tcl` | D1/B1' | S6 |
+| `README.md` | 入口 | S1 |
+
+---
+
+## 2. MMIO 寄存器约定
+
+- 编址：`addr = base + idx*4`。`base` 由 BD 决定（旧 `0x4004_0000`，新 BD `0x4001_0000`）——**代码里不得硬编码 base**，一律用宏。
+- **v1 保留原 idx 编号，不重新编号**（旧的 30+ 条命令、文档、肌肉记忆都按这套号）。
+- ⚠ **`idx 0–15` 是 `rtl/soc_map.sv` 的私有区**（`0=TXDATA / 2=RXDATA / 5=BOOTREQ` …），
+  `board_top.sv:307` 只把 `idx>=16` 转发给 `rec_mmio`。**新寄存器一律 ≥16**，否则写 GCTL 会把字节发到串口 TX、写 MAGIC 会触发重新引导。
+- ⚠ **`idx22` / `idx51` 在 11-22 版里分别是 `I2C_A_TX` / `TEXT_PUT`**（I2C 与文本层在 v1 已整体删除），
+  v1 把它们**重新分配**为 `AWG_CFG` / `REC_DDS`；这两个功能在 v1 位流里没有硬件，命令必须回 `# ERR 501 not_impl`。
+- v1 新增寄存器（原版空闲号）：`47=PRE_DEPTH / 48=RATE_DIV / 49=FRAME_NS / 50=GCTL / 52=MAGIC(0x53434F50 "SCOP") / 53=VER / 54=FRAME_ST`。
+- 权威编号以 `docs/寄存器表_v1.csv` 为准（由 RTL 反推、逐行可指到 SV 行号）。
+- v1 必须保留的 16 个功能（具体 idx 以 `board/rec_mmio_11-22.sv` 反推为准，**但不得改号**）：
+
+| 功能 | 已知编号 | 读/写 | 备注 |
+|---|---|---|---|
+| ADC 控制 | idx38 (`0x98`) | W/部分R | `en/clr/blk`，见 H3 |
+| ADC 计数 | idx40 | R | 32 位，10.3 h 回绕 |
+| ADC 数据 | idx35 | R | **只是 peek**，弹出需写 idx38 bit2（历史上踩过） |
+| 通道选择 | idx39 | W | 无读回（H5） |
+| DAC 硬件 DDS 增量 | idx51 | W | 非 0 硬件接管（H4） |
+| 波形发生器 | idx22 | W/R | 幅度/偏置/分频/占空比/形状 |
+| DAC 字节回读 | idx58 | R | PS 变体恒 `0xFF`（H6） |
+| IROM 写窗口 | idx60–63 | W | RV32 程序热加载 |
+| 触发 | 待定 | W/R | `trg_en/edge/lvl/width` |
+| 预触发深度 | 待定 | W | 0..1023 |
+| 采样率分频 | 待定 | W/R | 默认 1 → `fs=fclk/312` |
+| 帧长 | 待定 | W/R | ≤1024 |
+| 全局控制 | 待定 | W/R | `run/stop/reset/arm` |
+| 版本/魔术 | 待定 | R | 必须能读出 `fw_ver/bit_build/xdc_ver` 三件套 |
+
+寄存器表的每一行必须有：`idx / 偏移 / 读语义 / 写语义 / 复位值 / 是否有读回 / 副作用`。
+
+---
+
+## 3. 命令集 v1（12–14 条，硬上限）
+
+格式：`<CMD> [args]`，ASCII，`\n` 结尾，**≤64 字节**。回复以 `# ` 开头；出错 `# ERR <code> <msg>`。
+
+| 命令 | 语义 | 回复示例 |
+|---|---|---|
+| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条 |
+| `VER` | 三件套配对 | `# VER fw=0.1.0 bit=b0 xdc=v1` |
+| `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1` |
+| `RATE <1..256>` | 采样率分频 | `# OK RATE 2 fs=57870` |
+| `NS <16..1024>` | 每帧点数 | `# OK NS 1024` |
+| `ENV <0\|1>` | 预览包络（256 点 MIN-MAX） | `# OK ENV 1` |
+| `CH <0\|1\|2>` | 通道 | `# OK CH 1` |
+| `LVL <0..4095>` | 触发电平 | `# OK LVL 2048` |
+| `TRG <0\|1>` / `EDGE <R\|F>` | 触发开关/边沿 | `# OK TRG 1` |
+| `CAP` | 取一帧（当前档） | 数据帧（见 §4） |
+| `PRE <n>` | 预触发 n 帧（n≤8） | 连续数据帧 |
+| `PROD <0\|1\|2>` / `STOP` | 连续出帧 / 停 | `# OK PROD 1` |
+| `DAC <0..255>` | 软件写 DAC（先清 idx51） | `# OK DAC 128` |
+| `AWG <hz> [amp] [off]` | 硬件波形发生器 | `# OK AWG 1000` |
+
+**不允许**在 v1 出现：`BODE` `FFT` `THD` `CAL` `AUTOCAL` `WIFI` `SD*` `RVLOAD`（第二轮再加）。
+
+---
+
+## 4. 串口协议 v1（三档，同一物理链路）
+
+1. **文本档**：命令与回复（§3）。115200 8N1。
+2. **CSV 档**（给 Serial Studio / 演示）：
+   `CAP <seq> <n> v0,v1,...,v{n-1}\n`，值域 `0..4095` 十进制。
+3. **二进制档**（全速）：
+
+```
+A5 5A | ver(1)=0x01 | seq(4, LE) | ns(2, LE) | ch(1) | flags(1) | payload(ns*2, LE) | crc16(2, LE)
+flags: bit0 = 包络(MIN-MAX 交错)  bit1 = 触发帧  bit2 = 溢出
+crc16: CCITT-FALSE, init 0xFFFF, poly 0x1021，从 ver 到 payload 末尾
+```
+
+- **包络档（预览）**：`ENV 1` 后**每帧固定 256 个值 = 128 对 (min,max) = 512 B payload**，
+  即帧头 `ns=256`、`flags.bit0=1`；抽取比 = `FRAME_NS / 256`（`FRAME_NS=1024` 时每 4 点取 1 对）。
+  512 B ≈ 44 ms @115200 → 约 22 fps，瓶颈在线路而不在采集。**包络点数与 `NS` 解耦**，`NS` 只决定抽取比。
+  （12 bit 值按 2 字节 LE 装：128 对 × 2 值 × 2 B = 512 B。上位机按 `ns//2` 解析，两条口径等价。）
+- **全速档**：`ENV 0` + `NS 1024`（2048 B ≈ 200 ms/帧），只在导出/分析时用。
+
+---
+
+## 5. 代码约定
+
+- **Python**：3.9+ 语法；UTF-8；**模块加载时不得 import Qt / 打开串口**（全部延迟到 `main()`）；每个脚本必须支持 `--selftest`（无硬件、无界面、返回码 0/1）。
+- **C**：C99；**不用 malloc**；静态分配；单文件 ≤2000 行；命令用 `struct {name, argc, help, fn}` 表驱动；不得出现 `#include <string.h>` 之外的动态分配。
+- **SystemVerilog**：SV-2012，`default_nettype none`，与 11-22 风格一致（`always_ff`/`logic`/同步复位）。
+  ⚠ **端口必须写 `input wire logic`**：`default_nettype none` + `input logic` 会被 Vivado 判 `VRFC 10-1103`（本机实测 20 条）。
+- **PowerShell**：**必须纯 ASCII**（PS 5.1 按 ANSI 读脚本，中文会炸）。
+- **文件头 SPDX**（三行内）：
+  - `rtl/ board/ fpga/ sw/` → `SPDX-License-Identifier: Apache-2.0`
+  - `tools/ diag/ scripts/` → `SPDX-License-Identifier: MIT`
+  - `docs/` → 文末一句 `License: CC BY 4.0`
+
+---
+
+## 6. 验收（每个交付物自带，不依赖板子）
+
+| 交付物 | 自检命令 | 通过标准 |
+|---|---|---|
+| `board/rec_mmio.sv` | `iverilog -g2012 -o nul board/rec_mmio.sv`（或 `xvlog`） | 0 error |
+| `sw/ps/scope_v1.c` | `arm-none-eabi-gcc -fsyntax-only -I sw/ps ...` | 0 error、0 warning |
+| `tools/scope_serial.py` | `python tools/scope_serial.py --selftest` | 退出码 0 |
+| `tools/board_flash.py` | `python tools/board_flash.py --dry` | 打印完整命令序列、退出码 0 |
+| `diag/accept.py` | `python diag/accept.py --selftest` | 22 项判据全部可执行、退出码 0 |
+| `diag/chk_timing.py` | `python diag/chk_timing.py --selftest` | 用假报表跑通、退出码 0 |
+| `fpga/build_min.tcl` | 语法走查（无 Vivado 时）+ `vivado -mode batch -source` 可跑 | 生成位流 |
+
+> 本机 Python 用 `C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`
+> （`python` 命令是 Store 别名，不要用）。iverilog 在 `D:\eda_tools\iverilog\bin\iverilog.exe`。
+
+---
+
+## 7. 沟通纪律
+
+- 只写 §1 里属于你的文件；不要改别人的文件、不要改 `docs/_legacy_11-22/`。
+- 交付时报告：写了哪些文件、自检命令与结果、已知未完成项。
+- 不确定的技术细节，**照 11-22 仓的实现**（`docs/_legacy_11-22/` + `board/` + `sw/`），不要臆造寄存器语义。
