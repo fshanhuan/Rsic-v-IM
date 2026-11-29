@@ -96,7 +96,7 @@
 
 ## real_20261129_222209.{bin,txt}
 
-- 位流：rtifacts/core_e3/soc_min_wrapper.bit（XADC Wizard + AWG + DAC，**AD11 第一次采到真波形**）
+- 位流：artifacts/core_e3/soc_min_wrapper.bit（XADC Wizard + AWG + DAC，**AD11 第一次采到真波形**）
 - 命令：VER,PLCHK,CH 0,PLCLK, + DAC 0/255/128 三点定标 + AWG 29106/1000/2000 tri 各跟
   MEAS,PRE 4 + BODE 12 + PROD 2/STAT/PROD 0/STAT
 - 结论：**16 PASS / 103 SKIP / 0 FAIL**。新增 #2 #11 #12 #13 #14。
