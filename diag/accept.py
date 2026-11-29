@@ -1144,18 +1144,64 @@ def c16_alarm_triggered(t, ctx):
 
 
 def c17_alarm_clearable(t, ctx):
-    """#17 报警可关闭：一次 `LVL` 重装之后 `alm` 回到 0。"""
-    series = _stat_v2(t)
-    alms = [_as_int(kv, "alm", 0) for kv in series]
+    """#17 报警可关闭：一次 `LVL` 重装之后 `alm` 回到 0。
+
+    固件的报警是**窗口检测**（sw/ps/scope_v1.c 的 alm_frame_scan）：
+    `code > lvl + margin` 或 `code < lvl - margin` 都算越界，margin 缺省 64 码。
+    所以「把阈值抬到波形之上」并不能关掉报警 —— 那只是把越界方向从上翻到下，
+    全部样本仍旧落在窗外，`alm` 照样是 1（夹具 222851 里 lvl=2048 与 lvl=1600
+    就是同一条波形在窗口两侧各报一次）。真正清报警的唯一动作是 `LVL` 重装
+    （`LVL n` / `LVL n m [en]`，固件顺手写一次 ALM_CTL.clr，`alm` 与 `almn` 一起归零，
+    且不依赖 en）。判据因此找的形状是：
+
+        alm=1 的 STAT  ->  中间一次 `LVL` 重装  ->  之后某行 STAT 的 alm=0
+
+    早先的实现要求「**最后一次** alm=1 之后的每一行都必须 alm=0」，等于把序列钉死
+    在抓包尾部：只要清掉之后报警又回来了（222851 的 lvl=1600 就是），最后一行是
+    alm=1、后面没有行，判据就 SKIP 了。那是匹配条件太死，不是板子没关掉报警。
+
+    判 FAIL 的情形：alm 确实从 1 回到 0，但两次 STAT 之间没有任何 `LVL` 段 ——
+    报警自己掉了，与「粘滞位只由 ALM_CTL.clr 清」的固件语义相反。
+
+    判 SKIP 的情形：两条 STAT 被并在同一个段里（`--transport replay` 的文本日志按
+    命令名合并同名段），它们之间到底有没有下发 `LVL` 已不可证 —— 不冒充 PASS，
+    也不拿合并后的顺序去误判 FAIL。
+    """
+    _stat_v2(t)          # 沿用 v1 固件 / STAT 不足两行 的 SKIP 口径
+    secs = _iter_sections(t)
+    if secs is None:
+        raise SkipCheck("这份传输没有抓包顺序，判不了 `LVL` 是否夹在两次 `STAT` 之间")
+    trace = _alarm_trace(secs)
+    if len(trace) < 2:
+        raise SkipCheck("抓包里带 alm= 的 STAT 少于 2 行（判据需要前后对比）")
+    alms = [x[1] for x in trace]
+    lvls = [x[2] for x in trace]
     if 1 not in alms:
         raise SkipCheck("抓包里没有 alm=1 的行，无从判「能不能关掉」（先给 #16 造一次报警）")
-    last_one = max(i for i, a in enumerate(alms) if a == 1)
-    after = [a for a in alms[last_one + 1:]]
-    if not after:
-        raise SkipCheck("alm=1 之后没有 STAT 行，判不了「关掉之后回没回 0」")
-    if any(a != 0 for a in after):
-        return False, "重装之后 alm 仍是 1（alm 序列=%s）" % alms
-    return True, "alm 序列=%s：报过一次，重装后回到 0" % alms
+    first = alms.index(1)
+    clears = [i for i in range(first + 1, len(alms)) if alms[i] == 0]
+    if not clears:
+        raise SkipCheck("alm=1 之后没有 alm=0 的 STAT 行，判不了「关掉之后回没回 0」")
+    dead = []
+    ambiguous = []
+    for j in clears:
+        i = max(k for k in range(j) if alms[k] == 1)
+        if trace[i][0] == trace[j][0]:
+            # 两条 STAT 落在同一个段里 = 传输把同名段合并了（replay 文本日志就是这样），
+            # 它们之间到底有没有下发 `LVL` 已不可证 ⇒ 不许判 FAIL，也不能冒充 PASS。
+            ambiguous.append((i, j))
+            continue
+        cmd = _lvl_reload_between(secs, trace[i][0], trace[j][0])
+        if cmd:
+            return True, ("alm 序列=%s（lvl=%s）：第 %d 次 STAT 报 1 之后有 `%s` 重装，"
+                          "第 %d 次 STAT 回到 alm=0" % (alms, lvls, i + 1, cmd, j + 1))
+        dead.append((i, j))
+    if dead:
+        i, j = dead[0]
+        return False, ("alm 从 1 回到 0（第 %d->%d 次 STAT），但中间没有任何 `LVL` 重装："
+                       "报警自己掉了（alm=%s lvl=%s）" % (i + 1, j + 1, alms, lvls))
+    raise SkipCheck("两条 STAT 被并在同一个段里，判不了 `LVL` 是否夹在中间"
+                    "（只有 raw 抓包才带真实的命令顺序）")
 
 
 def c18_pst_sticky(t, ctx):
@@ -1255,6 +1301,39 @@ def _iter_sections(t):
         return [(_sec_name(name),
                  [ln.strip() for ln in lines if ln.strip().startswith("#")], -1, -1)
                 for name, lines in secs.items()]
+    return None
+
+
+def _alarm_trace(secs):
+    """按抓包段顺序给出每次 `STAT` 的报警观测：[(段序号, alm, lvl, almn)]。
+
+    ★ 给 #17 用。为什么不直接复用 `_stat_v2` 的顺序：`send("STAT")` 读的是**合并后**
+    的段（同名段只留一组文本行），它给得出 alm 序列，却回答不了「这次 alm=0 之前
+    到底下发过 `LVL` 没有」。`_iter_sections()` 对 raw 是按字节里的 `[名字]` 标记切的，
+    同名段出现几次就是几次，顺序与板上真实命令序列一致 —— 只有它能把
+    「`LVL` 夹在两次 `STAT` 之间」证出来。
+
+    没有 alm= 的 STAT 行（v1 固件）不进序列：那是 `_stat_v2` 的 SKIP 口径。
+    """
+    trace = []
+    for idx, (name, lines, _lo, _hi) in enumerate(secs):
+        if name != "STAT":
+            continue
+        for line in lines:
+            if not line.upper().startswith("# STAT"):
+                continue
+            kv = parse_kv(line)
+            alm = _as_int(kv, "alm", None)
+            if alm is not None:
+                trace.append((idx, alm, kv.get("lvl"), _as_int(kv, "almn", None)))
+    return trace
+
+
+def _lvl_reload_between(secs, lo, hi):
+    """secs[lo+1:hi] 里第一条 `LVL` 段的名字；没有就给 None。"""
+    for name, _lines, _lo, _hi in secs[lo + 1:hi]:
+        if name == "LVL" or name.startswith("LVL "):
+            return name
     return None
 
 
@@ -1785,7 +1864,9 @@ INLINE = (
               reason="v2.0 固件在 STAT 尾部给 alm=/almn=（越界判定在固件侧，SPEC_v2_增量 §1）"),
     Criterion(17, "报警可关闭", "alm=0",
               "impl", fn=c17_alarm_clearable, transports=("raw", "replay"),
-              reason="报警由 `LVL` 重装（写 ALM_CTL.clr）清掉，再看 alm 回 0"),
+              reason="报警是**窗口**检测（code 高于 lvl+margin 或低于 lvl-margin 都算越界，"
+                     "抬高阈值只会把越界方向翻个面），唯一清法是 `LVL` 重装写 ALM_CTL.clr；"
+                     "判据找 `alm=1 -> LVL 重装 -> alm=0` 这一形状，不要求清掉之后就永远不报"),
     Criterion(18, "安全态计数存在（粘滞）", "pst=0",
               "impl", fn=c18_pst_sticky, transports=("raw", "replay"),
               reason="pst = 「抓帧时 FIFO 已溢出」的累计帧数，粘滞不清（SPEC_v2_增量 §1）"),

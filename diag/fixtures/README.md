@@ -108,3 +108,35 @@
 - 同样的位流，命令以 LVL 1600,TRG 1 R,PROD 2 结束（PROD 2 是**触发门控**，没有 TRG 1 R 就不出帧）
 - 结论：**3 PASS / 116 SKIP / 0 FAIL**，#21「PROD 2 帧里有真实数据」点亮。
 - 这份抓包 173 KB / 约 84 帧，全是块门控下的一帧一块。
+
+## real_20261129_222851.{bin,txt}
+
+第一份把**整条报警生命周期**录进同一串字节的抓包：`alm=1` 报警 → `LVL` 重装清掉 →
+之后再报一次。它的价值就是让 #17 第一次有真板证据。
+
+- 位流：`artifacts/core_e3/soc_min_wrapper.bit`（XADC Wizard + AWG + DAC0832）
+- 固件：`sw/build/v1/scope_v1.elf`；354828 B，抓包墙钟 46.3 s（`secs=46.284`，其中
+  二进制段 `tbin=15.44` s），#7 的 11.06 KB/s 是二进制段字节 ÷ `tbin`
+- 下发命令（首行 `# SCAP` 里就是这一串，`|` 分隔）：
+  `VER, PLCHK, CH 0, PLCLK, FMT 1, ENV 0, NS 1024, RATE 1, AWG 1000 128 128 tri,
+  PLCLK TICK 300, MEAS, STAT, AWG 0, DAC 128, PLCLK TICK 50, MEAS, PLCLK TICK 50,
+  LVL 1770, MEAS, STAT, DAC 0, PLCLK TICK 50, MEAS, AWG 1000 128 128 tri, LVL 1600,
+  PLCLK TICK 100, MEAS, RATE 2, PLCLK TICK 1000, STAT, RATE 1, PLCLK TICK 1000, STAT,
+  PLCHK, TRG 1 R, PLCLK TICK 1000, PLCHK, TRG 0, PLCLK TICK 1000, PLCHK, PRE 8,
+  STAT, STAT, PROD 2, PLCLK TICK 200, STAT, PROD 0, PLCLK TICK 200, STAT, PROD 1`
+- 命令要点：
+  - `RATE 2` 与 `RATE 1` 各跟一条 `STAT`（#103 的对照：`fshw` 116424 不动，`fs` 116425 → 58212）
+  - `TRG 1 R` 停一秒再 `TRG 0`（#102：`tcnt` 0 → 1002 → 1013，关触发后残 +11，≤ 容差）
+  - `PRE 8` 连续出帧把 `duty` 顶到 79%（#9），收尾的 `PROD 1` 出 16 帧、CRC 全对（#8）
+  - `PROD 2` 段之后两条 `STAT` 看得到 `blk=` 影子 1 → 0（#2）
+  - `pst` 1 → 3 → 5 → 5 → 13（单调不减，重装也清不掉，#18）
+- 分数：**15 PASS / 104 SKIP / 0 FAIL**。本夹具新点亮 #17；同一次抓包里
+  #8 #9 #16 #18 #102 #103 也都 PASS（#2 #3 #5 #7 #101 早先已被前几份夹具点亮）。
+- **报警是窗口检测**（这份抓包的真正价值）：固件的越界条件是
+  `code > lvl + margin` 或 `code < lvl - margin`（`sw/ps/scope_v1.c` 的
+  `alm_frame_scan`，margin 缺省 64 码）。同一条波形在 `lvl=2048` 时整段低于下界
+  （`alm=1 almn=1024`），`LVL 1770` 把窗口挪到波形上就清掉了（`alm=0 almn=0`），
+  `lvl=1600` 时整段高于上界又报（`alm=1 almn=1013`）。所以「把阈值抬高来关报警」
+  是错的 —— 那只是把越界方向从上翻到下，样本仍旧全部落在窗外。唯一的清法是
+  `LVL` 重装（固件顺手写一次 ALM_CTL.clr）。#17 的判据形状因此是
+  `alm=1 -> 一次 LVL 重装 -> 之后某行 alm=0`，而不是「清掉之后再也不能报警」。

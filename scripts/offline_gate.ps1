@@ -288,6 +288,21 @@ Invoke-Check -Name 'accept raw replay (PROD 2)' -Exe $python.Path -SkipReason $p
     -Expect '3 PASS / \d+ SKIP' `
     -ExpectWhat '3 PASS / N SKIP (core_e3 PROD 2 block frames)'
 
+# The 22:28:51 capture is the only one where the whole alarm cycle is on record:
+# lvl=2048 alarms (every sample is under the window), `LVL 1770` re-arms and
+# clears it (alm=0), lvl=1600 alarms again (every sample is over the window).
+# That lights #17 "the alarm can be cleared" together with PROD 1 frames, duty,
+# out-of-window alarm, the sticky pst count, the trigger chain and RATE
+# decimation -- 15 PASS / 104 SKIP / 0 FAIL.
+# Why this check matters: #17 used to demand "every STAT row after the LAST
+# alm=1 is alm=0", so a capture that alarms again after the clear was SKIPped.
+# The gate now pins the honest shape: alm=1 -> a `LVL` re-load -> alm=0.
+Invoke-Check -Name 'accept raw replay (alarm)' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\real_20261129_222851.txt') `
+    -Expect '15 PASS / \d+ SKIP' `
+    -ExpectWhat '15 PASS / N SKIP (core_e3 capture, alarm cleared by LVL re-load)'
+
 # --- iverilog lint -----------------------------------------------------------
 $lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
 [void]$script:tempFiles.Add($lintVvp)
