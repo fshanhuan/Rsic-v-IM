@@ -8,6 +8,7 @@ idx,offset_hex,name,rw,reset,readback,desc
 39,0x9C,ADC_CH,W,0x0000161B,N,[impl] {ch1_en[15] ch1[14:8] ch0[6:0]} XADC DRP addrs; NO READBACK (H5) read returns 0
 40,0xA0,ADC_CNT,R,-,Y,[impl] 32-bit count of EVERY XADC conversion (cap_now); independent of FIFO full / RATE_DIV / RUN; old RTL counted per FIFO write and froze when full; wraps after 10.3 h at 115.74 kSa/s
 41,0xA4,ADC_LAST,R,-,Y,[impl] {16'h0 adc_last} latest conversion; updates even when FIFO is full
+42,0xA8,PL_CYCCNT,R,-,Y,[impl] 2026-11-29: free-running FCLK0 cycle counter (32-bit); PS reads it twice to MEASURE fclk (dcyc/dms), and dcyc/dADC_CNT gives cycles-per-sample (design intent 312, SPEC H1); pure increment read, NOT cleared by GCTL.RESET; wraps in 130 s at 32.9 MHz; 11-22 idx42 = disp_commit (display dropped in v1)
 43,0xAC,TRIG_TH,W,0x00000800,N,[impl] trigger level [15:0]; NO READBACK (read returns 0)
 44,0xB0,TRIG_CTL,W,0x00000000,N,[impl] bit0=en bit1=clear(1shot) bit3:2=mode 0=rise/1=fall/2=any/3=level; NO READBACK
 45,0xB4,TRIG_ST,R,-,Y,[impl] bit0=fired bit1=above
