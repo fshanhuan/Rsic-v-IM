@@ -78,16 +78,17 @@
 
 ---
 
-## 3. 命令集 v1（15 条，硬上限）
+## 3. 命令集 v1（16 条，硬上限）
 
 格式：`<CMD> [args]`，ASCII，`\n` 结尾，**≤64 字节**。回复以 `# ` 开头；出错 `# ERR <code> <msg>`。
 
 | 命令 | 语义 | 回复示例 |
 |---|---|---|
-| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（15 条 + 3 别名） |
+| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（16 条 + 3 别名） |
 | `VER` | 三件套配对 | `# VER fw=0.1.0 bit=b0 xdc=v1` |
 | `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1 env=0 fmt=0 dbg=0x.../...` |
 | `PLCHK` | PL 与采集链自检（2026-11-29 新增） | `# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=... st=0x... lvl=...`；失败 `# ERR 500 pl_not_ready id=0x...` |
+| `PLCLK` | 只读 SLCR 的 FCLK0/LVL/RST 诊断 | `# PLCLK clk=0x01000121 act=1 div0=33 div1=1 sel=0 lvl=0x0000000f rst=0x00000000`；`act=0` 时行尾追加 ` warn=clkoff` |
 | `RATE <1..256>` | 采样率分频 | `# OK RATE 2 fs=57870` |
 | `NS <16..1024>` | 每帧点数 | `# OK NS 1024` |
 | `ENV <0\|1>` | 预览包络（256 值 MIN-MAX） | `# OK ENV 1` |
@@ -100,13 +101,13 @@
 | `DAC <0..255>` | 软件写 DAC（先清 idx51） | `# OK DAC 128` |
 | `AWG <hz> [amp] [off]` | 硬件波形发生器 | `# OK AWG 1000` |
 
-> 计数口径：命令表 **15 条**（= 固件 `CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
+> 计数口径：命令表 **16 条**（= 固件 `CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
 > `STOP` / `EDGE` / `FMT` 是 `ALIASES[]` 里的**别名**（分派到 `PROD` / `TRG` / `ENV`），
 > 不占名额；`HELP` 会额外打 3 行 `# HELP STOP (alias of PROD)` 这样。
 >
-> ⚠ **在途（2026-11-29 同一批）**：固件在 `CMDS[]` 里还加了调试命令 `PLCLK`（只读 PS 私有
-> SLCR / FCLK0，不走 PL 互连，AXI 挂死时也能回），`HELP` 会多打一行、表长变 **16**。
-> 它算不算正式命令**待裁决**；本 SPEC 按 **15 条正式命令**记，裁决后只改这张表 + `docs/协议_v1.md` §2.4。
+> `PLCLK` 已裁定为**第 16 条正式命令**（2026-11-29 裁决；全仓一律按 16 条记，没有第二种口径）：
+> 它只读 PS 私有 SLCR 的 `FPGA0_CLK_CTRL` / `LVL_SHFTR_EN` / `FPGA_RST_CTRL`，不走 MMIO、
+> 不碰 AXI，所以 AXI 挂死时也能回；`act=0` 时行尾追加 ` warn=clkoff`。
 >
 > `STAT`：前 11 个字段（`fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run`）顺序冻结；
 > **`fshw` 是实测值**（读 idx40 两次、200 ms 窗口，FIFO 满时计数会停所以先抽干），

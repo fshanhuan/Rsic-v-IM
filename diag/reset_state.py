@@ -8,7 +8,7 @@
 历史理由（同文）：`t_batch1` 会留下 `LVL`/`TRG`/`WID`，`t_m3` 会把 `DACW` 留在硬件正弦上，
 下一套踩在残留上（典型表现 `T11 span=88`、`mwid=0`，看着像触发坏了）。
 
-两个 profile（v1 只保留 14 条命令，SPEC §3）：
+两个 profile（v1 共 16 条命令，SPEC §3）：
   * `legacy` —— 档案原样的 8 条，一个不删（默认，用来复现历史门禁）。
   * `v1`     —— 把 v1 已删掉的命令做等价替换；没有等价物的显式跳过并给出原因。
     `DDS OFF`  v1 无 `DDS` 命令 ⇒ 跳过（v1 的 `DAC` 写入由固件先清 idx51，H4）
@@ -187,7 +187,7 @@ def _print_dry(profile):
             print("  [dry]  %-*s -> %s" % (LABEL_WIDTH, step.label, step.command))
     print(result.summary())
     print("")
-    print("# 两个 profile 对照（v1 只保留 SPEC §3 的 14 条命令）")
+    print("# 两个 profile 对照（v1 只保留 SPEC §3 的 16 条命令）")
     print("  #  %-10s %-12s %-12s %s" % ("label", "legacy", "v1", "note"))
     for cmd in RESET_COMMANDS:
         mapping = cmd.v1 if cmd.v1 is not None else "(跳过)"

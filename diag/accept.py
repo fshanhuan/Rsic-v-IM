@@ -9,7 +9,7 @@
   * 9 套回归：同一文件 §「门禁」表的套件名与通过数（38/17/5/9/6/7/6/rc=0/4）。
   * 每套之前 8 条状态复位：`01_现状与不变量_重建.md` §1「★ 门禁自带状态复位」原文。
   * 附加不变量判据 `cnt64l == cnt`：同文件 §2.10。
-  * PLCHK 前置（2026-11-29 固件新增的第 15 条命令）：先把"PL 活着没"问清楚 ——
+  * PLCHK 前置（2026-11-29 固件新增命令，16 条命令表里的第 4 条）：先把"PL 活着没"问清楚 ——
     PL 未就绪时后续数据类判据一律 SKIP 并写明原因，不许 FAIL 成一片。
 
 诚实原则：v1 未实现 / 判据所需的量在 v1 回复里不存在 / 需要物理链路才有输入的项，
@@ -52,6 +52,14 @@ ARCHIVE_AWG_LINEARITY = 1.89  # 档案 #13 实测 F2000/F1000=1.89（v1 的 AWG 
 SOF = b"\xA5\x5A"             # SPEC §4 二进制档帧头
 FRAME_VER = 0x01              # SPEC §4 ver(1)=0x01
 MAX_CMD_BYTES = 64            # SPEC §3：命令 ≤64 字节
+
+# SPEC §3 / docs/协议_v1.md §2.4：16 条正式命令（顺序 = 固件 `CMDS[]` 顺序，`HELP` 逐条打一行）
+# + 3 个别名（`ALIASES[]`，不占 16 条的名额）。PLCHK/PLCLK 都是 2026-11-29 新增；
+# `PLCLK` 已裁定为**第 16 条正式命令**（只读 PS 私有 SLCR，不碰 MMIO/AXI）。
+CMD_NAMES = ("HELP", "VER", "STAT", "PLCHK", "PLCLK", "RATE", "NS", "ENV", "CH",
+             "LVL", "TRG", "CAP", "PRE", "PROD", "DAC", "AWG")
+ALIAS_NAMES = (("STOP", "PROD"), ("EDGE", "TRG"), ("FMT", "ENV"))
+CMD_COUNT = len(CMD_NAMES)    # == 16（固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 判据同值）
 
 PASS, SKIP, FAIL = "PASS", "SKIP", "FAIL"
 
@@ -273,6 +281,14 @@ class FakeTransport(Transport):
                 return "# ERR 500 pl_not_ready id=0x00000000"
             return ("# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=%d st=0x00000004 lvl=%d"
                     % (self.cnt, max(self.ns // 4, 0)))
+        if op == "PLCLK":
+            # 第 16 条正式命令：只读 SLCR（FCLK0/LVL/RST），不碰 MMIO/AXI ⇒ 没有失败路径。
+            # 形状照固件 fn_plclk：一行、8 位小写十六进制、act=0 才追加 warn=clkoff。
+            if "clkoff" in self.faults:
+                return ("# PLCLK clk=0x00003c01 act=0 div0=1 div1=60 sel=0 "
+                        "lvl=0x00000000 rst=0x00000000 warn=clkoff")
+            return ("# PLCLK clk=0x01000121 act=1 div0=33 div1=1 sel=0 "
+                    "lvl=0x0000000f rst=0x00000000")
         if op == "STAT":
             fshw = 100_000 if "fshw" in self.faults else self.fclk // FS_DIV
             return ("# STAT fclk=%d fshw=%d fs=%d rate=%d ns=%d ch=%d trg=%d lvl=%d cnt=%d ovf=0 "
@@ -281,8 +297,11 @@ class FakeTransport(Transport):
                        self.ch, self.trg, self.lvl, self.cnt, 1 if self.prod else 0,
                        self.env, 0, max(self.ns // 4, 0)))
         if op == "HELP":
-            return "# HELP STAT / PLCHK / RATE / NS / ENV / CH / LVL / TRG / EDGE / CAP / PRE / PROD / STOP / DAC / AWG / VER / HELP"
-        # v1 命令集之外（SPEC §3 硬上限 15 条）：DDS / DACW / CALFS / BODE / FFT / THD /
+            # 固件 fn_help 的形状：每条命令一行 `# HELP <NAME> <说明>`，再 3 行别名
+            lines = ["# HELP %s ..." % name for name in CMD_NAMES]
+            lines += ["# HELP %s (alias of %s)" % (name, target) for name, target in ALIAS_NAMES]
+            return "\n".join(lines)
+        # v1 命令集之外（SPEC §3 硬上限 16 条）：DDS / DACW / CALFS / BODE / FFT / THD /
         # CAL / AUTOCAL / WIFI / RVLOAD / FEATX / MEAS 全部不存在
         return "# ERR 2 unknown_cmd %s" % op
 
@@ -728,7 +747,7 @@ def c07_throughput(t, ctx):
 INLINE = (
     Criterion(1, "软核帧内特征与 ARM 完全一致（10 项，`t9_phase.py`）",
               "# FEATX mismatch=0 items=10 (min/max/sum/zc/zcf/zcl/above/almn/almf/trig)",
-              "skip", "v1 命令集（SPEC §3，硬上限 15 条）没有 FEATX；软核特征块与 t9_phase.py 都不在 v1 交付范围"),
+              "skip", "v1 命令集（SPEC §3，硬上限 16 条）没有 FEATX；软核特征块与 t9_phase.py 都不在 v1 交付范围"),
     Criterion(2, "`PROD 2` 自动打开 PL 块门控（软件影子）", "blk=1",
               "skip", "v1 没有寄存器读回命令，idx38 bit3 的软件影子无法观测；SPEC §3 的 STAT 字段集也不含 blk"),
     Criterion(3, "`STAT` 报硬件采样率（`fs = fclk/312`，不用弹 FIFO）",
@@ -789,7 +808,7 @@ PL_PRECHECK = Criterion(
     0, "PLCHK 前置：PL 就绪（`id=0x53434F50` 且 `ok=1`）",
     "# PLCHK id=0x53434f50 ver=0x00010001 ok=1",
     "impl", fn=c00_plchk,
-    reason="PLCHK 是 2026-11-29 固件新增的第 15 条命令；它是所有数据类判据的输入前提")
+    reason="PLCHK 是 2026-11-29 固件新增命令（16 条命令表里的第 4 条）；它是所有数据类判据的输入前提")
 
 # 附加不变量判据（来自 01_现状与不变量 §2.10，不属于那 22 项，单独一组更诚实）
 INVARIANTS = (
@@ -1039,6 +1058,30 @@ def selftest():
     check("套件覆盖数不超过档案通过数",
           all(len(s.checks) <= s.archive_total for s in SUITES))
     check("8 条复位动作齐全", len(reset_state.RESET_COMMANDS) == 8)
+
+    # --- 7.2b HELP 与命令表条数：16 条正式命令 + 3 个别名 ---------------
+    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 16U、
+    # 输出里有 `# HELP PLCHK ` / `# HELP PLCLK ` / `alias of PROD`），两边口径必须同值。
+    help_reply = FakeTransport().send("HELP")
+    help_lines = help_reply.splitlines()
+    cmd_lines = [ln for ln in help_lines if ln.startswith("# HELP ") and "(alias of" not in ln]
+    alias_lines = [ln for ln in help_lines if "(alias of" in ln]
+    check("HELP 列出 16 条正式命令（= 固件 ARRAY_LEN(CMDS) == 16）",
+          len(cmd_lines) == CMD_COUNT == 16, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
+    check("HELP 输出里有 '# HELP PLCHK ' 与 '# HELP PLCLK ' 两行（PLCLK 是第 16 条正式命令）",
+          "# HELP PLCHK " in help_reply and "# HELP PLCLK " in help_reply)
+    check("HELP 另有 3 行别名，不占 16 条的名额",
+          len(alias_lines) == len(ALIAS_NAMES) == 3
+          and all("alias of" in ln for ln in alias_lines), "实际 %d 行" % len(alias_lines))
+    plclk = FakeTransport().send("PLCLK")
+    plclk_kv = parse_kv(plclk)
+    check("PLCLK 回复是只读诊断一行（clk/act/div0/div1/sel/lvl/rst 齐全，act=1 无 warn）",
+          plclk.startswith("# PLCLK ")
+          and all(k in plclk_kv for k in ("clk", "act", "div0", "div1", "sel", "lvl", "rst"))
+          and "warn" not in plclk_kv, plclk)
+    clkoff = FakeTransport(faults=("clkoff",)).send("PLCLK")
+    check("PLCLK act=0 时行尾追加 warn=clkoff",
+          clkoff.endswith(" warn=clkoff") and parse_kv(clkoff).get("act") == "0", clkoff)
     check("PLCHK 前置判据是可实现的（impl + fn）",
           PL_PRECHECK.impl == "impl" and callable(PL_PRECHECK.fn))
     check("数据类判据挂 needs_pl 的正好是 #3/#7/#8/#10",
@@ -1238,9 +1281,9 @@ def main(argv=None):
                         help="只跑指定分组，逗号分隔：t_batch1,inline,invariants")
     parser.add_argument("--selftest", action="store_true", help="无硬件、无板子：验证判定逻辑本身")
     parser.add_argument("--fault", action="append", default=[],
-                        choices=("crc", "fshw", "pre_short", "no_frames", "pl_down"),
+                        choices=("crc", "fshw", "pre_short", "no_frames", "pl_down", "clkoff"),
                         help="只对 fake 有效：注入故障，用来确认闸门真的会红（退出码 1）；"
-                             "pl_down = PLCHK 报未就绪")
+                             "pl_down = PLCHK 报未就绪；clkoff = PLCLK 报 act=0 warn=clkoff")
     args = parser.parse_args(argv)
 
     if args.selftest:
@@ -1275,7 +1318,7 @@ def main(argv=None):
                   "不再逐条 FAIL；先修 PL（位流 / ps7_init / FCLK0）。")
         if not wanted or "plchk" in wanted:
             groups.append(Group("plchk", results=[pre], archive_total=1,
-                                archive_note="PLCHK 前置（第 15 条命令）"))
+                                archive_note="PLCHK 前置（16 条命令表里的第 4 条）"))
         for suite in SUITES:
             if wanted and suite.name not in wanted:
                 continue
