@@ -33,7 +33,11 @@
  *   s_req 保持到 s_gnt；本模块**当拍**给 s_gnt（组合），下一拍给 s_rvalid 单拍脉冲。
  *   写：授权当拍落盘。
  * ============================================================================= */
-module ps_ctrl (
+module ps_ctrl #(
+    /* ★ v2.3 Tier2：HOLD 的复位值。默认 1 = 老行为（等 PS 灌完镜像再放行）。
+     * board_top 把它做成参数，记录仪板传 0（IROM 里固化的软核程序上电就该跑）。 */
+    parameter bit HOLD_INIT = 1'b1
+) (
     input  logic        clk,
     input  logic        aresetn,
 
@@ -77,7 +81,7 @@ module ps_ctrl (
 
     always_ff @(posedge clk) begin
         if (!aresetn) begin
-            hold_r    <= 1'b1;          // ★ 默认按住 CPU，见头部说明
+            hold_r    <= HOLD_INIT;      // ★ 默认按住 CPU，见头部说明（记录仪板传 0）
             ps_irq_r  <= 1'b0;
             scratch_r <= 32'h0;
         end else if (wr) begin

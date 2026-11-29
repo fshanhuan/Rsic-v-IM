@@ -82,7 +82,12 @@ module board_top #(
      *   为什么要留这个口：board_top 是全工程共用的 SoC，记录仪的外设只属于
      *   那个项目，不该把它的寄存器塞进这里；开一个通用转发口，
      *   想加多少寄存器就加多少（6 位索引还有 48 个空位）。 */
-    parameter EXT_MMIO = 0
+    parameter EXT_MMIO = 0,
+    /* ★ Tier2（v2.3）：ps_ctrl.HOLD 的复位值。
+     *   1（默认）= v18/双核协同老行为：上电把 CPU 按住，等 PS 灌完镜像再放行。
+     *   0 = 记录仪板（board_top_ps_rec）用：IROM 里固化了演示/软核程序，上电就该跑
+     *       —— 判据 #20 的 plseq 只有在 CPU 真的在跑时才涨。 */
+    parameter bit PS_HOLD_INIT = 1'b1
 ) (
     input  logic        sys_clk,
     input  logic        btn_rst_n,     // 板卡按键复位，低有效（建议先消抖）
@@ -183,7 +188,19 @@ module board_top #(
     output logic        ext_we,
     output logic [5:0]  ext_idx,
     output logic [31:0] ext_wdata,
-    input  logic [31:0] ext_rdata
+    input  logic [31:0] ext_rdata,
+
+    /* ---- v2.3 Tier2：软核桥的 IROM 写窗口（board/rv_bridge.sv）----
+     * ★ 不变量：只有 `cpu_hold=1`（rv_bridge 的 HOLD，CPU 被按在复位里）时，
+     *   本模块的 IROM 端口 B 才交给这个窗口；CPU 在跑时窗口写**到不了**存储器
+     *   （rv_bridge 那边已经先拒绝并置 err，这里是第二道）。
+     *   `irom_win_addr` 是**字节**地址 = {18'b0, word[13:0], 2'b00}。 */
+    input  logic        cpu_hold,
+    input  logic        irom_win_we,
+    input  logic [31:0] irom_win_addr,
+    input  logic [31:0] irom_win_wdata,
+    input  logic        irom_win_rd,
+    output logic [31:0] irom_win_rdata
 );
 
     /* ---------------- 1) 复位：异步置位、同步释放 ---------------- */
@@ -559,21 +576,29 @@ module board_top #(
         .a_addr  (irom_addr),
         .a_ren   (boot_busy ? 1'b0 : irom_en),
         .a_rdata (irom_data),
-        // ---- 端口 B：CPU 数据读/写（窗口 0x2_0000）/ 引导器写（'B' 帧）----
-        //   ★ 二者互斥：boot_busy=1 时 CPU 在复位，不可能来读/写。
+        // ---- 端口 B：CPU 数据读/写（窗口 0x2_0000）/ 引导器写（'B' 帧）/ 软核 IROM 窗口 ----
+        //   ★ 三者互斥：boot_busy=1 或 cpu_hold=1 时 CPU 在复位，不可能来读/写。
         //   ★ v16：CPU 的 store 也走这一路（写代码区），见上面 2a 段。
-        .b_addr  (boot_busy ? (boot_addr << 2) : perip_addr),
-        .b_ren   (boot_busy ? 1'b0 : bus_re_code),
+        //   ★ v2.3：cpu_hold 时端口 B 完全交给 rv_bridge 的窗口（读写同址，互斥）。
+        .b_addr  (boot_busy ? (boot_addr << 2)
+                            : (cpu_hold ? irom_win_addr : perip_addr)),
+        .b_ren   (boot_busy ? 1'b0
+                            : (cpu_hold ? irom_win_rd : bus_re_code)),
         .b_rdata (irom_d_rdata),
-        .b_wen   (boot_busy ? (boot_we & ~boot_mem_sel) : bus_we_code),
-        .b_wdata (boot_busy ? boot_wdata : perip_wdata),
-        .b_mask  (boot_busy ? 2'b11 : perip_mask)
+        .b_wen   (boot_busy ? (boot_we & ~boot_mem_sel)
+                            : (cpu_hold ? irom_win_we : bus_we_code)),
+        .b_wdata (boot_busy ? boot_wdata
+                            : (cpu_hold ? irom_win_wdata : perip_wdata)),
+        .b_mask  (boot_busy ? 2'b11 : (cpu_hold ? 2'b11 : perip_mask))
     );
+
+    /* 软件核窗口的回读值 = 端口 B 的读数据（CPU 停机时端口 B 只被窗口用） */
+    assign irom_win_rdata = irom_d_rdata;
 
     /* ---------------- 3c) 唯一的 cpu_rst_eff 定义点 ----------------
      * 双核协同（第 1 步）：再加一个 ps_hold（AXI 主机的"等我把镜像灌完"）。
      * AXIL_EN=0 时 ps_hold 被钉成 0 → 与 v18 等价的 cpu_rst | boot_busy。 */
-    assign cpu_rst_eff = cpu_rst | boot_busy | ps_hold;
+    assign cpu_rst_eff = cpu_rst | boot_busy | ps_hold | cpu_hold;
 
     /* ---------------- 4) v12（B/C）MMIO：串口收发 + GPIO @ 0x1000_00xx -----
      * 为什么放在 0x1000_0000：DCache 的 UNCACHE_MASK 默认 0x0FFF_FFFF，地址 ≥ 0x1000_0000
@@ -882,7 +907,9 @@ module board_top #(
 
             assign ax_is_ctrl = ax_addr[17];
 
-            ps_ctrl u_ps_ctrl (
+            ps_ctrl #(
+                .HOLD_INIT  (PS_HOLD_INIT)
+            ) u_ps_ctrl (
                 .clk        (sys_clk),
                 .aresetn    (axil_aresetn),
                 .s_addr     (ax_addr),

@@ -1292,7 +1292,10 @@ if {$SRCSET eq "core"} {
     puts "RESULT adc_ibuf = [llength $_bad_ibuf]"
     foreach _c $_bad_ibuf { puts "   OBS_IBUF $_c" }
     if {[llength $_bad_ibuf] > 0} {
-        puts "WARN: 模拟端口上出现 IBUF（$(_bad_ibuf)）。不拦截 —— 见本段注释：Xilinx 参考设计同样如此，必须由真板数据裁决。"
+        # ★ 2026-11-29 修：原来这里写的是 `$(_bad_ibuf)`，Tcl 把它当变量名 `(_bad_ibuf)`
+        #   去读 ⇒ "can't read (_bad_ibuf)"，整条构建在综合之后、实现之前退出。
+        #   只有过滤器**命中**时才走到这句，所以 core_d1/e1/e2（命中 0 个）没暴露。
+        puts "WARN: 模拟端口上出现 IBUF（[join $_bad_ibuf {, }]）。不拦截 —— 见本段注释：Xilinx 参考设计同样如此，必须由真板数据裁决。"
     }
 }
 # BD 里的 IP 有没有真的进设计，综合这一步就能确认

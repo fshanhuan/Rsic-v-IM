@@ -12,9 +12,10 @@
  *                     └─ axi_interconnect M01 ─> s_axil_mmio_*  ─> axil_slave ─> rec_mmio
  *
  * 两个关键取舍（都为了"先跑通、可验证"）：
- *   1. **CPU 不进这个回路**：board_top 用 EXT_MMIO=0，记录仪寄存器只由 PS 访问，
- *      避免"CPU 和 PS 同时写同一个寄存器"的仲裁问题。IROM 里放 v18 的小程序（prog.hex），
- *      IROM_BOOT=0，CPU 跑它自己的演示，不影响 AXI。
+ *   1. **CPU 不在 AXI 回路上**：记录仪的采集寄存器仍然只由 PS 写（rec_mmio 的 we
+ *      永远是 PS 的），CPU 只能**读**（idx40/54）和往软核桥写"发布寄存器"；
+ *      IROM 里放 RISC-V 程序（prog.hex，IROM_BOOT=0），v2.3 起它上电就跑
+ *      （PS_HOLD_INIT=0），发布 magic/plseq/featver 并处理 FEATX 请求。
  *   2. **ADC 用真 XADC**（VAUX11 = AD11，J5-9/J5-10），不需要 DMA。
  *      ★ core_e2 起 **XADC 不在本模块里**（见文件末尾 core_e2 的说明）：它挪到了
  *      `fpga/scope_top.sv`，本模块只出数字的 DRP 边带（drp_daddr/den/dwe/di →
@@ -157,13 +158,23 @@ module board_top_ps_rec #(
     logic [31:0] ext_wdata;
     logic [31:0] ext_rdata;
 
+    /* ---- v2.3 Tier2：软核桥的边带（IROM 窗口 + 发布寄存器读回） ---- */
+    logic        rv_cpu_hold;
+    logic        rv_irom_we;
+    logic [31:0] rv_irom_addr;
+    logic [31:0] rv_irom_wdata;
+    logic        rv_irom_rd;
+    logic [31:0] rv_irom_rdata;
+    logic [31:0] rv_rd_data;
+
     board_top #(
         .IROM_WORDS (IROM_WORDS),
         .DRAM_WORDS (DRAM_WORDS),
         .IROM_INIT  (IROM_INIT),
         .IROM_BOOT  (IROM_BOOT),
         .AXIL_EN    (1),        // 打开 DRAM 的 AXI 从口
-        .EXT_MMIO   (0)         // ★ 记录仪寄存器不从 CPU 侧走（见文件头取舍 1）
+        .EXT_MMIO   (1),        // ★ v2.3：软核要读 idx40/54、写 idx55/56/57/59/21
+        .PS_HOLD_INIT (1'b0)    // ★ v2.3：IROM 里的软核程序上电就跑（#20 靠它）
     ) u_top (
         .sys_clk   (fclk),
         .btn_rst_n (periph_resetn),
@@ -185,13 +196,19 @@ module board_top_ps_rec #(
         .s_axil_rdata  (s_axil_rdata),  .s_axil_rresp (s_axil_rresp),
         .s_axil_rvalid (s_axil_rvalid), .s_axil_rready(s_axil_rready),
 
+        /* ---- v2.3 Tier2：软核桥的 IROM 写窗口（见 §4） ---- */
+        .cpu_hold        (rv_cpu_hold),
+        .irom_win_we     (rv_irom_we),
+        .irom_win_addr   (rv_irom_addr),
+        .irom_win_wdata  (rv_irom_wdata),
+        .irom_win_rd     (rv_irom_rd),
+        .irom_win_rdata  (rv_irom_rdata),
+
         .ext_we    (ext_we),
         .ext_idx   (ext_idx),
         .ext_wdata (ext_wdata),
         .ext_rdata (ext_rdata)
     );
-
-    assign ext_rdata = 32'h0;   // EXT_MMIO=0 时 CPU 不读这段
 
     /* ================= 2. AXI-Lite → rec_mmio 的桥 ================= */
     logic [31:0] m_addr, m_wdata, m_rdata;
@@ -221,7 +238,12 @@ module board_top_ps_rec #(
     logic [31:0] mmio_rdata_q;
     logic [5:0]  mmio_idx;
 
-    assign mmio_idx = m_addr[7:2];
+    /* ★ v2.3 Tier2：idx 的**读**视图是"PS 优先"的两主 mux。
+     *   PS 在发事务的那一拍优先（它当拍要把 mmio_rdata_comb 采进 mmio_rdata_q），
+     *   其余时间 CPU 的读地址直通 rec_mmio —— 软核程序就靠这条路读 idx40/idx54。
+     *   写没有这个问题：rec_mmio 的写口仍旧只有 PS（下面 .we 就是 m_req&m_we），
+     *   CPU 的写只去 rv_bridge 的发布口，碰不到采集配置。 */
+    assign mmio_idx = m_req ? m_addr[7:2] : ext_idx;
     assign m_gnt    = m_req;                 // rec_mmio 当拍就能收
 
     always_ff @(posedge fclk) begin
@@ -235,6 +257,30 @@ module board_top_ps_rec #(
     end
     assign m_rvalid = mmio_rvalid_q;
     assign m_rdata  = mmio_rdata_q;
+
+    /* CPU 的 MMIO 读值 = rec_mmio 的组合读 mux（含 rv_bridge 的软核寄存器）。
+     * EXT_MMIO=1 时 board_top 的读 mux 在 idx>=16 就取这根线。 */
+    assign ext_rdata = mmio_rdata_comb;
+
+    /* ================= 2b. v2.3 Tier2：软核桥（IROM 写窗口 + 发布寄存器）================= */
+    rv_bridge u_rv (
+        .clk        (fclk),
+        .rst        (rst),
+        .rd_idx     (mmio_idx),
+        .rd_data    (rv_rd_data),
+        .ps_we      (m_req & m_we),
+        .ps_idx     (m_addr[7:2]),
+        .ps_wdata   (m_wdata),
+        .cpu_we     (ext_we),
+        .cpu_idx    (ext_idx),
+        .cpu_wdata  (ext_wdata),
+        .irom_we    (rv_irom_we),
+        .irom_addr  (rv_irom_addr),
+        .irom_wdata (rv_irom_wdata),
+        .irom_rd    (rv_irom_rd),
+        .irom_rdata (rv_irom_rdata),
+        .cpu_hold   (rv_cpu_hold)
+    );
 
     /* ================= 3. 记录仪 MMIO + 采样（真 XADC） ================= */
     logic [15:0] adc_rd_data, adc_last;
@@ -339,7 +385,7 @@ module board_top_ps_rec #(
     rec_mmio u_rec (
         .clk (fclk), .rst (rst),
         .we (m_req & m_we), .idx (mmio_idx), .wdata (m_wdata),
-        .rdata (mmio_rdata_comb),
+        .rdata (mmio_rdata_comb), .rv_rdata (rv_rd_data),
 
         // I2C：本工程不接器件，全部钉住
         .h_scl_oe (), .h_sda_oe (), .h_sda_rd (1'b1),

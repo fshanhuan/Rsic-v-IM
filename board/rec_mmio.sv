@@ -192,7 +192,15 @@ module rec_mmio (
     input  wire         sweep_rd_ok,
     /* dac_byte = 真正送到 DAC 引脚的那个字节（可能是扫描/三角波/MMIO 三者之一）
      * ★ H6：PS 变体里 board_top_ps_rec 把它硬接 8'hFF，不可作为 DAC 回读判据 */
-    input  wire  [ 7:0] dac_byte_eff
+    input  wire  [ 7:0] dac_byte_eff,
+
+    /* ---- v2.3 Tier2：软核桥（board/rv_bridge.sv）的只读视图 ----
+     * 这里**只**把它的读数据并进本模块的读 mux；idx55/56/57/59/21/60..63 的写口
+     * 与安全门全在 rv_bridge 里（它要看到 PS 的 we/idx/wdata，还要拿 IROM 口）。
+     * ★ 为什么不在本模块里译码这些 idx：本模块**没有**"PS 正在读"的选通，
+     *   写 IROM 又必须挂在"CPU 停机"这个跨模块条件上（ps_ctrl.HOLD / rv_bridge.HOLD），
+     *   把两个写口混在一个 always_ff 里会让安全门变成两处判断。 */
+    input  wire  [31:0] rv_rdata
 );
 
     /* ---------------------- v1 版本 / 魔术（只读常量，不占端口） ----------------------
@@ -603,7 +611,7 @@ module rec_mmio (
         endcase
     end
 
-    assign rdata = rd_adc | rd_sys;
+    assign rdata = rd_adc | rd_sys | rv_rdata;
 
 endmodule
 

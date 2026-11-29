@@ -126,7 +126,8 @@ module tb_trig_gate;
         .sweep_ptr (), .sweep_settle (), .sweep_avg (),
         .sweep_busy (1'b0), .sweep_done (1'b0), .sweep_ndone (9'd0),
         .sweep_cur_code (8'd0), .sweep_rd_avg (16'd0), .sweep_rd_ok (1'b0),
-        .dac_byte_eff (8'hFF)
+        .dac_byte_eff (8'hFF),
+        .rv_rdata (32'h0)
     );
 
     /* ========================= 被测：xadc_sampler ========================= */
