@@ -101,6 +101,7 @@
  *   ⇒ 剩下的空间全部留给栈 + 将来的缓冲，不再出现 11-22 那种"余量 1,304 B"。
  * ============================================================================= */
 #include "scope_v1.h"
+#include "rv_prog.h"      /* v2.3：RVLOAD 的内置镜像（sim/gen_rv_prog.py 生成） */
 
 #ifdef SCOPE_HOST_TEST
 #include <stdio.h>
@@ -310,6 +311,80 @@ static int parse_u32(const char *s, u32 *out)
     return 0;
 }
 
+/* 8 位十六进制（可带 0x 前缀）。RVLOAD 的 `<hex...>` 参数用它。 */
+static int parse_hex32(const char *s, u32 *out)
+{
+    u32 v = 0U;
+    int n = 0;
+
+    if ((s == NULL) || (*s == '\0')) { return -1; }
+    if ((s[0] == '0') && ((s[1] == 'x') || (s[1] == 'X'))) { s += 2; }
+    while (*s != '\0') {
+        u32 d;
+        if      ((*s >= '0') && (*s <= '9')) { d = (u32)(*s - '0'); }
+        else if ((*s >= 'a') && (*s <= 'f')) { d = (u32)(*s - 'a') + 10U; }
+        else if ((*s >= 'A') && (*s <= 'F')) { d = (u32)(*s - 'A') + 10U; }
+        else { return -1; }
+        if (n >= 8) { return -1; }
+        v = (v << 4) | d;
+        s++;
+        n++;
+    }
+    if (n == 0) { return -1; }
+    *out = v;
+    return 0;
+}
+
+/* -----------------------------------------------------------------------------
+ * v2.3 Tier2：FEATX 的十项特征（ARM 侧与 RISC-V 程序必须**逐位一致**）
+ * 顺序：min max sum zc zcf zcl above alm almn trig
+ * 口径（写死，不随 LVL/ALM 配置变）：
+ *   · 样本 v = code & 0xFFF（0..4095）
+ *   · THR = 2048：above = #(v > THR)，过零 = 相邻两点跨 THR 的次数
+ *   · 报警窗口 = [THR-512, THR+512] = [1536, 2560]，almn = 窗口外样本数
+ *   · alm = (almn != 0)，trig = (zcf != 0)（有上升沿就算触发过一次）
+ * 软核侧是 sim/gen_rv_prog.py 里的同一套无符号比较；TB（sim/tb_rv_prog.sv）
+ * 用第三份实现交叉验证，所以"mismatch=0"不是自己证自己。
+ * -------------------------------------------------------------------------- */
+#define FEAT_THR    2048U
+#define FEAT_LO     1536U
+#define FEAT_HI     2560U
+
+static void feat10(const u16 *s, u32 n, u32 *f)
+{
+    u32 i, v, prev, mn, mx, sum, zcf = 0U, zcl = 0U, above = 0U, almn = 0U;
+
+    if ((s == NULL) || (n == 0U)) {
+        for (i = 0U; i < RV_ITEM_COUNT; i++) { f[i] = 0U; }
+        return;
+    }
+    v = (u32)s[0] & SCOPE_ADC_MASK;
+    mn = v; mx = v; prev = v; sum = 0U;
+    for (i = 0U; i < n; i++) {
+        v = (u32)s[i] & SCOPE_ADC_MASK;
+        if (v < mn) { mn = v; }
+        if (v > mx) { mx = v; }
+        sum += v;
+        if (v > FEAT_THR) { above++; }
+        if ((v < FEAT_LO) || (v > FEAT_HI)) { almn++; }
+        if (i != 0U) {
+            if ((prev < FEAT_THR) && (v >= FEAT_THR)) { zcf++; }
+            if ((prev >= FEAT_THR) && (v < FEAT_THR)) { zcl++; }
+        }
+        prev = v;
+    }
+    f[0] = mn;
+    f[1] = mx;
+    f[2] = sum;
+    f[3] = zcf + zcl;
+    f[4] = zcf;
+    f[5] = zcl;
+    f[6] = above;
+    f[7] = (almn != 0U) ? 1U : 0U;
+    f[8] = almn;
+    f[9] = (zcf != 0U) ? 1U : 0U;
+}
+
 /* =============================================================================
  * 3. MMIO 层
  *    所有对 PL 寄存器的访问都走 mmio_rd/mmio_wr —— 只有一个地方写地址，
@@ -431,15 +506,73 @@ static void host_note_mmio(void)
     g_mmio_ops++;
 }
 
+/* v2.3 Tier2：host 侧的"假 IROM + 假软核"。
+ * 真板上软核是 RISC-V 程序（sim/gen_rv_prog.py）；host 上没有 CPU，所以这里用
+ * 同一套算法在 C 里算一遍特征、与 ARM 写进特征块的十项逐项比对。它只模拟
+ * **寄存器可见的效果**（idx55/56/57/59/21 与 IROM 内容），固件跑的是同一条命令代码。
+ * g_host_rv_bad=1 时故意把软核看到的第一个样本改掉 ⇒ 算出来的 mismatch 非 0，
+ * 用来证明"mismatch != 0"这条路不是写死的 0。 */
+static u32  g_host_irom[16384];        /* 64 KiB 假 IROM */
+static u32  g_host_irom_addr;
+static u32  g_host_irom_wd;
+static u32  g_host_hold;
+static u32  g_host_irom_done;
+static u32  g_host_irom_err;
+static u32  g_host_irom_loaded;        /* 1 = RVLOAD 写过 0xA55A 头字 */
+static u32  g_host_rv_bad;             /* 故障注入：软核看到的第 0 个样本被改 */
+static u16  g_host_rv_frame[SCOPE_NS_MAX];
+static void host_rv_serve(void);
+
 static inline u32 mmio_rd(u32 idx)
 {
     host_note_mmio();
+    /* v2.3：软核桥的 IROM 窗口。读 idx60 = IROM[addr] 的回读，只有 CPU 停机
+     * （HOLD=1）时有效；与 board/rv_bridge.sv 的"运行时读 0"一致。 */
+    if (idx == IDX_IROM_W0) {
+        return (g_host_hold != 0U) ? g_host_irom[g_host_irom_addr & 0x3FFFU] : 0U;
+    }
+    if (idx == IDX_IROM_W1) { return g_host_irom_addr; }
+    if (idx == IDX_IROM_W3) {
+        return (g_host_irom_done ? IROM_ST_DONE : 0U)
+             | (g_host_hold ? IROM_ST_HELD : 0U)
+             | (g_host_irom_err ? IROM_ST_ERR : 0U);
+    }
     return g_mm[idx & 63U];
 }
 
 static inline void mmio_wr(u32 idx, u32 v)
 {
     host_note_mmio();
+    /* v2.3：IROM 窗口（与 rv_bridge 同一套语义：bit0=wr bit1=inc bit2=HOLD，
+     * HOLD 只在 bit0=0 的"纯控制写"里更新） */
+    if (idx == IDX_IROM_W0) { g_host_irom_wd = v; return; }
+    if (idx == IDX_IROM_W1) { g_host_irom_addr = v & 0x3FFFU; return; }
+    if (idx == IDX_IROM_W2) {
+        if ((v & IROM_CMD_WR) == 0U) {
+            if ((v & IROM_CMD_HOLD) != 0U) {
+                g_host_hold = 1U;
+                g_host_irom_done = 0U;
+                g_host_irom_err  = 0U;
+            } else {
+                g_host_hold = 0U;
+                host_rv_serve();            /* 放行 = 软核从复位向量重新跑 */
+            }
+        } else if (g_host_hold == 0U) {
+            g_host_irom_err = 1U;           /* CPU 在跑：拒绝写（安全门） */
+        } else {
+            g_host_irom[g_host_irom_addr & 0x3FFFU] = g_host_irom_wd;
+            if (((g_host_irom_addr & 0x3FFFU) == (RV_HDR_WORD & 0x3FFFU))
+                && ((g_host_irom_wd >> 16) == 0xA55AU)) {
+                g_host_irom_loaded = 1U;    /* RVLOAD 写了头字 ⇒ 载入镜像在跑 */
+            }
+            g_host_irom_done = 1U;
+            g_host_irom_err  = 0U;
+            if ((v & IROM_CMD_INC) != 0U) {
+                g_host_irom_addr = (g_host_irom_addr + 1U) & 0x3FFFU;
+            }
+        }
+        return;
+    }
     g_mm[idx & 63U] = v;
     if (idx == IDX_ADC_CTL) {
         if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
@@ -524,6 +657,47 @@ static void host_out_reset(void)
     g_tx_bytes = 0U;
 }
 
+/* 假软核：HOLD 被释放时"跑一遍程序"（见上面的状态注释）。
+ * 顺序与 sim/gen_rv_prog.py 逐条对应：
+ *   1) 发布 magic / featver / RV_WORDS，PLSEQ +1；
+ *   2) 若有 {0xF00D,seq} 请求：按 CFG 的 n 读帧缓冲、算十项、与 ARM 特征块比对、
+ *      把 {items,mismatch,seq} 写到 idx21，并留下 ACK/MISMATCH/ITEMS 审计字。 */
+static void host_rv_serve(void)
+{
+    u32 hdr, words, ns, seq, i, mism = 0U;
+    u32 arm[RV_ITEM_COUNT], rv[RV_ITEM_COUNT];
+
+    g_mm[IDX_RV_MAGIC] = RV_MAGIC;
+    g_mm[IDX_FEATVER]  = (g_host_irom_loaded != 0U) ? RV_FEATVER_LOADED
+                                                   : RV_FEATVER_BOOT;
+    hdr   = g_host_irom[RV_HDR_WORD & 0x3FFFU];
+    words = hdr & 0xFFFFU;
+    g_mm[IDX_RV_WORDS] = words;
+    g_mm[IDX_PLSEQ]    = g_mm[IDX_PLSEQ] + 1U;
+
+    if ((g_host_irom[RV_REQ_WORD & 0x3FFFU] >> 16) != 0xF00DU) { return; }
+    ns = g_host_irom[RV_CFG_WORD & 0x3FFFU] & 0x7FFU;
+    if (ns == 0U) { ns = SCOPE_NS_MAX; }
+    if (ns > SCOPE_NS_MAX) { ns = SCOPE_NS_MAX; }
+    for (i = 0U; i < ns; i++) {
+        u32 s = g_host_irom[(RV_FRAME_WORD + i) & 0x3FFFU] & SCOPE_ADC_MASK;
+
+        if ((g_host_rv_bad != 0U) && (i == 0U)) { s = (s ^ 0x155U) & SCOPE_ADC_MASK; }
+        g_host_rv_frame[i] = (u16)s;
+    }
+    feat10(g_host_rv_frame, ns, rv);
+    for (i = 0U; i < RV_ITEM_COUNT; i++) {
+        arm[i] = g_host_irom[(RV_FEAT_ARM + i) & 0x3FFFU];
+        g_host_irom[(RV_FEAT_RV + i) & 0x3FFFU] = rv[i];
+        if (arm[i] != rv[i]) { mism++; }
+    }
+    seq = g_host_irom[RV_REQ_WORD & 0x3FFFU] & 0xFFFFU;
+    g_host_irom[RV_MIS_WORD & 0x3FFFU]   = mism;
+    g_host_irom[RV_ITEMS_WORD & 0x3FFFU] = RV_ITEM_COUNT;
+    g_host_irom[RV_ACK_WORD & 0x3FFFU]   = 0xA55A0000UL | seq;
+    g_mm[IDX_RV_RESULT] = (RV_ITEM_COUNT << 24) | (mism << 16) | seq;
+}
+
 static void host_early_init(void)
 {
     u32 i;
@@ -531,6 +705,10 @@ static void host_early_init(void)
     for (i = 0U; i < ARRAY_LEN(g_mm); i++) { g_mm[i] = 0U; }
     g_mm[IDX_SYS_ID]  = SCOPE_RTL_MAGIC;      /* 52：魔术 */
     g_mm[IDX_SYS_VER] = 0x00010001UL;         /* 53：0.1 / b0 / v1 */
+    /* v2.3：假软核上电"已经跑过"：IROM 里固化的是 prog.hex，所以 magic 可见、
+     * featver 是固化镜像的值（0x46540000）。RVLOAD 之后由 serve() 改成载入值。 */
+    g_mm[IDX_RV_MAGIC] = RV_MAGIC;
+    g_mm[IDX_FEATVER]  = RV_FEATVER_BOOT;
     host_fifo_fill(1024U);
 }
 #else
@@ -1855,6 +2033,10 @@ static int fn_fft(int argc, char **argv);
 /* ---- 11.13 BODE（v2.1 新增的第 19 条；依赖 AWG，实现放在 fft_run 之后）--- */
 static int fn_bode(int argc, char **argv);
 
+/* ---- 11.14/11.15 RVLOAD / FEATX（v2.3 的第 20/21 条，软核桥）------------ */
+static int fn_rvload(int argc, char **argv);
+static int fn_featx(int argc, char **argv);
+
 /* -----------------------------------------------------------------------------
  * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条**（docs/协议_v1.md
  * §2.4 / docs/SPEC_v2_增量.md §2/§5）。
@@ -1898,6 +2080,8 @@ static const struct cmd CMDS[] = {
     { "DAC",   1, "<0..255> software DAC (clears REC_DDS+en)", fn_dac  },
     { "AWG",  -1, "<hz> [amp] [off] [0-3|sin|tri|sq|saw]",    fn_awg  },
     { "BODE", -1, "[4..16] sweep AWG->FFT, 12 points default", fn_bode },
+    { "RVLOAD", -1, "[hex...] load IROM + start the RV soft core", fn_rvload },
+    { "FEATX",  0, "compare 10 softcore features with ARM (mismatch)", fn_featx },
 };
 
 /* 别名：不占命令表位（v1 硬上限 16 条），但用户输入的这三个名字都要能用。
@@ -1985,6 +2169,17 @@ static char *fmt_snum(char *p, s32 v)
         return fmt_num(p, (u32)(-v));
     }
     return fmt_num(p, (u32)v);
+}
+
+/* 固定 8 位小写十六进制（**不带** 0x）：给 STAT/FEATX 的尾字段缓冲用。
+ * 需要 0x 前缀的地方由调用者自己拼（uart_put_hex 是直接发串口的版本）。 */
+static char *fmt_hex8(char *p, u32 v)
+{
+    static const char hx[] = "0123456789abcdef";
+    int i;
+
+    for (i = 7; i >= 0; i--) { *p++ = hx[(v >> (unsigned)(i * 4)) & 0xFU]; }
+    return p;
 }
 
 /* -------------------------------- 11.3 STAT ------------------------------
@@ -2080,6 +2275,16 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, " blk=");
     blk = (((mmio_rd(IDX_ADC_CTL) >> ADC_CTL_BLK_SHIFT) & 1U) != 0U) ? 1U : 0U;
     p = fmt_num(p, blk | ((g_blk != 0U) ? 1U : 0U));
+    /* ★ v2.3 尾字段（**整行最后**，判据 #19/#20 的输入）：
+     *   rv= 软核 magic（0x53434f50；老位流读 0 → 判据 SKIP，不是 FAIL）
+     *   plseq= 软核发布帧序号（每次发布 +1；两次 STAT 之间应增长 = #20）
+     *   featver= 软核特征版本（固化 0x46540000 / RVLOAD 载入 0x46540001 = #22） */
+    p = fmt_str(p, " rv=0x");
+    p = fmt_hex8(p, mmio_rd(IDX_RV_MAGIC));
+    p = fmt_str(p, " plseq=");
+    p = fmt_num(p, mmio_rd(IDX_PLSEQ));
+    p = fmt_str(p, " featver=0x");
+    p = fmt_hex8(p, mmio_rd(IDX_FEATVER));
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -3399,8 +3604,282 @@ static int fn_bode(int argc, char **argv)
 
 
 /* =============================================================================
+ * 11.14 RVLOAD（v2.3 第 20 条命令）—— 把镜像写进 IROM，放软核跑
+ * 11.15 FEATX  （v2.3 第 21 条命令）—— ARM 与软核的十项特征对账
+ * -----------------------------------------------------------------------------
+ * 回包格式**逐字照档案台账**（判据 #1/#22 按它判）：
+ *   # RVLOAD words=<n> cnt=<n> featver=0x........ magic=0x........ hann=<0|1>
+ *   # FEATX mismatch=<0..10> items=10
+ *   # FEATX rv=0x........ featver=0x........ plseq=<n>
+ *
+ * ★ 为什么 RVLOAD 可以不带参数：命令行长 ≤ 64 B（SCOPE_LINE_MAX），
+ *   而 SPEC_v2 §2.4 允许 4096 字 —— 64 B 连 6 个 8 位十六进制字都放不下。
+ *   所以 `RVLOAD` 空参 = 载入固件内置的**载入镜像**（sw/ps/rv_prog.h，
+ *   与固化镜像只差 FEATVER 的立即数 0→1）；带参 = 载入这几个字（自测/调试用）。
+ *   两种形态走的是同一条写窗口代码，回包同一格式。
+ *
+ * ★ 安全门：写 IROM 前先把 `idx62.bit2 (HOLD)` 置 1，等 `idx63.bit2` 读回 1，
+ *   这才开始写；写的过程中 PS 看到的 err 位必须一直是 0。RVLOAD 最后再放行。
+ *   这一步是**硬约束**（覆盖正在执行的代码 = 死机），RTL 侧 rv_bridge 也会拒绝
+ *   CPU 在跑时的写并置 err，所以软件漏做也不会悄悄改掉代码（只是命令会失败）。
+ *
+ * ★ 为什么不等 PROD 停：本实现是"真停机"（CPU 在复位里），不是 v1 那种"不停机
+ *   硬写"，所以 SPEC_v2 §2.4 的 409 busy 前提不成立；IROM 窗口对采集通路零影响。
+ * ============================================================================= */
+
+#define RV_SPIN 200000UL       /* 每 1 次 = 一次 MMIO 读；AXI 上约 30~60 ns */
+
+static u32 g_featx_seq;        /* FEATX 请求序号（1..0xFFFF 循环） */
+
+/* 轮询 idx 的某些位（返回 0 = 命中，-1 = 超时） */
+static int rv_wait_mask(u32 idx, u32 mask, u32 want)
+{
+    u32 k;
+
+    for (k = 0U; k < RV_SPIN; k++) {
+        if ((mmio_rd(idx) & mask) == want) { return 0; }
+    }
+    return -1;
+}
+
+/* 写 IROM 的一个字（显式地址，不依赖 inc；调用者必须已 HOLD） */
+static void rv_irom_word(u32 addr, u32 w)
+{
+    mmio_wr(IDX_IROM_W1, addr);
+    mmio_wr(IDX_IROM_W0, w);
+    mmio_wr(IDX_IROM_W2, IROM_CMD_WR);
+}
+
+/* 进入/退出停机。进入后 done/err 已被清；退出 = 写 0（bit0=0 的纯控制写）。 */
+static int rv_hold_enter(void)
+{
+    mmio_wr(IDX_IROM_W2, IROM_CMD_HOLD);
+    return rv_wait_mask(IDX_IROM_W3, IROM_ST_HELD, IROM_ST_HELD);
+}
+
+static void rv_hold_exit(void)
+{
+    mmio_wr(IDX_IROM_W2, 0U);
+}
+
+static int fn_rvload(int argc, char **argv)
+{
+    u32 n, i, v, first, last, hdr, st, cnt = 0U, featver = 0U, magic = 0U;
+    u32 spin;
+    char b[160];
+    char *p;
+
+    if (mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC) {
+        err_reply(ERR_HW, "hw_fail (mmio magic)");
+        return ERR_HW;
+    }
+    /* 词源：空参 = 内置镜像；否则逐个 8 位十六进制字 */
+    if (argc >= 2) {
+        n = (u32)(argc - 1);
+        if (n > RV_CODE_MAX_WORDS) {
+            err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD <= 4096 words)");
+            return ERR_BAD_ARG;
+        }
+        for (i = 1U; i < (u32)argc; i++) {
+            if (parse_hex32(argv[i], &v) != 0) {
+                err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD <hex...>)");
+                return ERR_BAD_ARG;
+            }
+        }
+        (void)parse_hex32(argv[1], &first);
+        (void)parse_hex32(argv[argc - 1], &last);
+    } else {
+        n = RV_PROG_WORDS;
+        if (n > RV_CODE_MAX_WORDS) {
+            err_reply(ERR_BAD_ARG, "bad_arg (built-in image too long)");
+            return ERR_BAD_ARG;
+        }
+        first = rv_prog_words[0];
+        last  = rv_prog_words[n - 1U];
+    }
+
+    if (rv_hold_enter() != 0) {
+        err_reply(ERR_HW, "hw_fail (IROM hold timeout)");
+        return ERR_HW;
+    }
+
+    /* 1) 程序字 */
+    for (i = 0U; i < n; i++) {
+        if (argc >= 2) {
+            (void)parse_hex32(argv[i + 1U], &v);
+        } else {
+            v = rv_prog_words[i];
+        }
+        rv_irom_word(i, v);
+    }
+    /* 2) 128 点 Hann 表（hann=1 的依据：它真的进了 IROM 的 16240 字） */
+    for (i = 0U; i < RV_HANN_N; i++) {
+        rv_irom_word(RV_HANN_WORD + i, (u32)fft_hann_q15(i, RV_HANN_N));
+    }
+    /* 3) 头字放最后：{0xA55A, words} —— 软核读它来报 cnt */
+    rv_irom_word(RV_HDR_WORD, (0xA55AU << 16) | (n & 0xFFFFU));
+
+    /* 4) done / err（这就是 SPEC_v2 说的"idx63 不 done ⇒ 500 hw_fail"） */
+    st = mmio_rd(IDX_IROM_W3);
+    if (((st & IROM_ST_DONE) == 0U) || ((st & IROM_ST_ERR) != 0U)) {
+        rv_hold_exit();
+        err_reply(ERR_HW, "hw_fail (IROM write not done)");
+        return ERR_HW;
+    }
+
+    /* 5) 写-读自洽：首字 / 末字 / 头字各回读一次 */
+    mmio_wr(IDX_IROM_W1, 0U);
+    v = mmio_rd(IDX_IROM_W0);
+    if (v != first) {
+        rv_hold_exit();
+        err_reply(ERR_HW, "hw_fail (IROM readback word0)");
+        return ERR_HW;
+    }
+    mmio_wr(IDX_IROM_W1, n - 1U);
+    v = mmio_rd(IDX_IROM_W0);
+    if (v != last) {
+        rv_hold_exit();
+        err_reply(ERR_HW, "hw_fail (IROM readback last word)");
+        return ERR_HW;
+    }
+    mmio_wr(IDX_IROM_W1, RV_HDR_WORD);
+    hdr = mmio_rd(IDX_IROM_W0);
+    if (hdr != ((0xA55AU << 16) | (n & 0xFFFFU))) {
+        rv_hold_exit();
+        err_reply(ERR_HW, "hw_fail (IROM readback header)");
+        return ERR_HW;
+    }
+
+    /* 6) 放行：软核从复位向量 0x0 重新开始跑 */
+    rv_hold_exit();
+
+    /* 7) 等它把身份发布出来（featver 是**新程序**写的，这就是 #22 的因果链） */
+    for (spin = 0U; spin < RV_SPIN; spin++) {
+        featver = mmio_rd(IDX_FEATVER);
+        magic   = mmio_rd(IDX_RV_MAGIC);
+        if ((featver == RV_FEATVER_LOADED) && (magic == RV_MAGIC)) { break; }
+    }
+    cnt = mmio_rd(IDX_RV_WORDS);
+
+    /* 8) 回包（无论成败都打这一行：判据 #22 就从这里取值；返回码另有含义） */
+    p = b;
+    p = fmt_str(p, "# RVLOAD words=");
+    p = fmt_num(p, n);
+    p = fmt_str(p, " cnt=");
+    p = fmt_num(p, cnt);
+    p = fmt_str(p, " featver=0x");
+    p = fmt_hex8(p, featver);
+    p = fmt_str(p, " magic=0x");
+    p = fmt_hex8(p, magic);
+    p = fmt_str(p, " hann=");
+    p = fmt_num(p, (RV_HANN_N != 0U) ? 1U : 0U);
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    if ((featver != RV_FEATVER_LOADED) || (magic != RV_MAGIC)) {
+        err_reply(ERR_HW, "pl_not_ready (loaded image did not publish featver)");
+        return ERR_HW;
+    }
+    if (cnt != n) {
+        err_reply(ERR_HW, "hw_fail (softcore did not receive all words)");
+        return ERR_HW;
+    }
+    return 0;
+}
+
+static int fn_featx(int argc, char **argv)
+{
+    u32 n, i, f[RV_ITEM_COUNT], st, seq, v, mism, items, spin;
+    char b[128];
+    char *p;
+
+    (void)argc;
+    (void)argv;
+    /* 软核不在跑（老位流 / 还没 RVLOAD）：回 500，让 PC 侧明确"这条判据没输入" */
+    if (mmio_rd(IDX_RV_MAGIC) != RV_MAGIC) {
+        err_reply(ERR_HW, "pl_not_ready (rv magic != 0x53434f50)");
+        return ERR_HW;
+    }
+    blk_off();                       /* 一次性命令：退出块模式 */
+
+    /* 1) ARM 自己取一帧（与 MEAS 同一个入口，pst/alm/cnt64 观察照做） */
+    n = frame_grab(g_ns);
+    if (n < g_ns) {
+        err_reply(ERR_TIMEOUT, "fifo_timeout");
+        return ERR_TIMEOUT;
+    }
+    /* 2) ARM 自己算十项 */
+    feat10(g_samp, n, f);
+
+    /* 3) 停机 → 把"同一帧"和 ARM 的十项写进 IROM */
+    if (rv_hold_enter() != 0) {
+        err_reply(ERR_HW, "hw_fail (IROM hold timeout)");
+        return ERR_HW;
+    }
+    for (i = 0U; i < n; i++) {
+        rv_irom_word(RV_FRAME_WORD + i, (u32)g_samp[i] & SCOPE_ADC_MASK);
+    }
+    rv_irom_word(RV_CFG_WORD, n);
+    for (i = 0U; i < RV_ITEM_COUNT; i++) {
+        rv_irom_word(RV_FEAT_ARM + i, f[i]);
+    }
+    g_featx_seq = (g_featx_seq % 0xFFFFU) + 1U;
+    seq = g_featx_seq;
+    rv_irom_word(RV_REQ_WORD, 0xF00D0000UL | seq);
+
+    st = mmio_rd(IDX_IROM_W3);
+    if (((st & IROM_ST_DONE) == 0U) || ((st & IROM_ST_ERR) != 0U)) {
+        rv_hold_exit();
+        err_reply(ERR_HW, "hw_fail (FEATX mailbox write not done)");
+        return ERR_HW;
+    }
+    /* 4) 放行：软核读同一帧、自己算十项、逐项比对，回执写 idx21 */
+    rv_hold_exit();
+
+    items = 0U;
+    mism  = 0U;
+    for (spin = 0U; spin < RV_SPIN; spin++) {
+        v = mmio_rd(IDX_RV_RESULT);
+        if ((v & 0xFFFFU) == seq) {
+            mism  = (v >> 16) & 0xFFU;
+            items = (v >> 24) & 0xFFU;
+            break;
+        }
+    }
+    if ((items == 0U) && (spin >= RV_SPIN)) {
+        err_reply(ERR_TIMEOUT, "pl_timeout (no FEATX ack from softcore)");
+        return ERR_TIMEOUT;
+    }
+
+    /* 5) 两行回包（字段顺序照 SPEC_v2 §2.5，逐字） */
+    p = b;
+    p = fmt_str(p, "# FEATX mismatch=");
+    p = fmt_num(p, mism);
+    p = fmt_str(p, " items=");
+    p = fmt_num(p, items);
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    p = b;
+    p = fmt_str(p, "# FEATX rv=0x");
+    p = fmt_hex8(p, mmio_rd(IDX_RV_MAGIC));
+    p = fmt_str(p, " featver=0x");
+    p = fmt_hex8(p, mmio_rd(IDX_FEATVER));
+    p = fmt_str(p, " plseq=");
+    p = fmt_num(p, mmio_rd(IDX_PLSEQ));
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+    return 0;
+}
+
+
+/* =============================================================================
  * 12. 命令分派（表驱动；不许写 if 链）
  * ============================================================================= */
+
 static const struct cmd *find_cmd(const char *name)
 {
     unsigned i;
@@ -3942,12 +4421,14 @@ int main(void)
 
     hsend("HELP");
     bad += hcheck("HELP lists table", strstr(g_out, "HELP") && strstr(g_out, "AWG")
-                                   && (ARRAY_LEN(CMDS) == 19U));
+                                   && (ARRAY_LEN(CMDS) == 21U));
     bad += hcheck("HELP lists PLCHK", strstr(g_out, "# HELP PLCHK ") != NULL);
     bad += hcheck("HELP lists PLCLK", strstr(g_out, "# HELP PLCLK ") != NULL);
     bad += hcheck("HELP lists MEAS", strstr(g_out, "# HELP MEAS ") != NULL);
     bad += hcheck("HELP lists FFT", strstr(g_out, "# HELP FFT ") != NULL);
     bad += hcheck("HELP lists BODE", strstr(g_out, "# HELP BODE ") != NULL);
+    bad += hcheck("HELP lists RVLOAD", strstr(g_out, "# HELP RVLOAD ") != NULL);
+    bad += hcheck("HELP lists FEATX", strstr(g_out, "# HELP FEATX ") != NULL);
     bad += hcheck("HELP aliases", strstr(g_out, "alias of PROD") != NULL);
 
     hsend("RATE 2");
@@ -4917,6 +5398,82 @@ int main(void)
                           && (strstr(g_out, "# ERR 500 hw_fail") != NULL));
             g_mm[IDX_SYS_ID] = SCOPE_RTL_MAGIC;
             hsend("NS 1024");            /* 还原默认帧长 */
+        }
+
+        /* ---- (10) v2.3 Tier2：RVLOAD / FEATX（软核桥）------------------
+         * 四条档案判据的输入全在这里：#19 rv= / #20 plseq / #22 featver /
+         * #1 FEATX mismatch。假 IROM + 假软核见 §3a 的 host_rv_serve()。 */
+        {
+            u32 fv = 0U, cnt = 0U, mis = 0U, it = 0U, pl0 = 0U, pl1 = 0U;
+
+            hsend("STAT");
+            bad += hcheck("STAT tail rv=0x53434f50",
+                          strstr(g_out, " rv=0x53434f50") != NULL);
+            bad += hcheck("STAT tail plseq=", strstr(g_out, " plseq=") != NULL);
+            bad += hcheck("STAT tail featver (boot image) = 0x46540000",
+                          strstr(g_out, " featver=0x46540000") != NULL);
+            (void)hfield(" plseq=", &pl0);
+
+            /* RVLOAD：空参 = 内置载入镜像（145 字 + Hann + 头字） */
+            hsend("RVLOAD");
+            bad += hcheck("RVLOAD reply is the archive line",
+                          strstr(g_out, "# RVLOAD words=145 cnt=145 "
+                                        "featver=0x46540001 magic=0x53434f50 hann=1")
+                          != NULL);
+            bad += hcheck("RVLOAD rc=0", g_last_rc == 0U);
+
+            hsend("STAT");
+            bad += hcheck("STAT featver after RVLOAD = 0x46540001",
+                          strstr(g_out, " featver=0x46540001") != NULL);
+            (void)hfield(" plseq=", &pl1);
+            bad += hcheck("STAT plseq grew across the two STATs (#20)", pl1 > pl0);
+
+            /* FEATX：ARM 取一帧 → 写同一帧给软核 → 软核算十项 → mismatch=0 */
+            host_fifo_fill(SCOPE_NS_MAX);
+            hsend("FEATX");
+            bad += hcheck("FEATX reply line 1 = mismatch=0 items=10",
+                          strstr(g_out, "# FEATX mismatch=0 items=10") != NULL);
+            bad += hcheck("FEATX reply line 2 = rv/featver/plseq",
+                          (strstr(g_out, "# FEATX rv=0x53434f50 "
+                                          "featver=0x46540001 plseq=") != NULL));
+            bad += hcheck("FEATX rc=0", g_last_rc == 0U);
+            (void)hfield(" mismatch=", &mis);
+            (void)hfield(" items=", &it);
+            bad += hcheck("FEATX parsed mismatch=0 items=10", (mis == 0U) && (it == 10U));
+
+            /* 故障注入：软核看到的第一点被改 ⇒ 真的算出非 0 mismatch */
+            g_host_rv_bad = 1U;
+            host_fifo_fill(SCOPE_NS_MAX);
+            hsend("FEATX");
+            (void)hfield(" mismatch=", &mis);
+            bad += hcheck("FEATX injected mismatch != 0 (and items=10)",
+                          (g_last_rc == 0U) && (mis != 0U) && (mis <= 10U)
+                          && (strstr(g_out, " items=10") != NULL));
+            g_host_rv_bad = 0U;
+
+            /* 显式 hex 参数（≤64 B 一行放得下 5 个 8 位字）：words/cnt 一致 */
+            hsend("RVLOAD 00000013 00100093");
+            bad += hcheck("RVLOAD explicit 2 words -> words=2 cnt=2",
+                          strstr(g_out, "# RVLOAD words=2 cnt=2") != NULL);
+            bad += hcheck("RVLOAD explicit rc=0", g_last_rc == 0U);
+
+            hsend("RVLOAD 123456789");
+            bad += hcheck("RVLOAD 9 hex digits -> 400 bad_arg",
+                          (g_last_rc == (u32)ERR_BAD_ARG)
+                          && (strstr(g_out, "# ERR 400 bad_arg") != NULL));
+            hsend("RVLOAD 12345678 zz");
+            bad += hcheck("RVLOAD non-hex arg -> 400 bad_arg",
+                          (g_last_rc == (u32)ERR_BAD_ARG));
+            host_fifo_fill(SCOPE_NS_MAX);
+            hsend("FEATX 1");
+            bad += hcheck("FEATX rejects an extra arg (arity 405)",
+                          g_last_rc == (u32)ERR_ARITY);
+
+            /* 还原内置镜像，别让后面的 housekeeping 看到 2 字垃圾镜像 */
+            hsend("RVLOAD");
+            bad += hcheck("RVLOAD restores the built-in image",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, "# RVLOAD words=145 cnt=145") != NULL));
         }
     }
 

@@ -181,6 +181,51 @@ typedef signed long long   s64;
 #define IDX_IROM_W2      62
 #define IDX_IROM_W3      63
 
+/* ---- v2.3 Tier2：软核桥（board/rv_bridge.sv）---------------------------------
+ * 这些 idx 的**读**由 rv_bridge 译码、写由 rv_bridge 的安全门把关：
+ *   55 FEATVER  R  软核特征版本（载入镜像 0x46540001 / 固化镜像 0x46540000）
+ *   56 PLSEQ    R  软核发布帧序号（每次发布 +1）
+ *   57 RV_MAGIC R  0x53434F50
+ *   59 RV_WORDS R  软核自报的 IROM 字数
+ *   21 RV_RESULT R {items[31:24], mismatch[23:16], seq[15:0]}（FEATX 的回执）
+ *   60..63 见上（IROM 写窗口；60 的读 = IROM[61] 回读，仅在 CPU 停机时有效）
+ * --------------------------------------------------------------------------- */
+#define IDX_RV_RESULT    21
+#define IDX_FEATVER      55
+#define IDX_PLSEQ        56
+#define IDX_RV_MAGIC     57
+#define IDX_RV_WORDS     59
+
+#define RV_MAGIC             0x53434F50UL
+#define RV_FEATVER_BOOT      0x46540000UL
+#define RV_FEATVER_LOADED    0x46540001UL
+#define RV_ITEM_COUNT        10U
+
+/* IROM 字地址（与 sim/gen_rv_prog.py 的头部注释、board/rv_bridge.sv 同一张表） */
+#define RV_FRAME_WORD    8192U    /* 1024 x 32b 帧缓冲（低 12 位 = 样本） */
+#define RV_FEAT_ARM      9232U    /* ARM 算的 10 项特征（ARM -> 软核） */
+#define RV_FEAT_RV       9248U    /* 软核算的 10 项特征（软核 -> ARM，审计） */
+#define RV_HANN_WORD     16240U   /* 128 点 Q15 Hann 表（RVLOAD 一起载） */
+#define RV_HANN_N        128U
+#define RV_HDR_WORD      16368U   /* {16'hA55A, words} */
+#define RV_CFG_WORD      16369U   /* {ns[10:0]} */
+#define RV_REQ_WORD      16370U   /* {16'hF00D, seq} */
+#define RV_ACK_WORD      16371U
+#define RV_MIS_WORD      16372U
+#define RV_ITEMS_WORD    16373U
+#define RV_CODE_MAX_WORDS 4096U   /* SPEC_v2 §2.4 的 RVLOAD 上限 */
+
+/* idx62 IROM_CMD 的位（docs/寄存器表_v1.md 表 B + Tier2 追加的 HOLD/CLR） */
+#define IROM_CMD_WR      0x1U
+#define IROM_CMD_INC     0x2U
+#define IROM_CMD_HOLD    0x4U
+#define IROM_CMD_CLR     0x8U
+/* idx63 IROM_ST 的位 */
+#define IROM_ST_BUSY     0x1U
+#define IROM_ST_DONE     0x2U
+#define IROM_ST_HELD     0x4U
+#define IROM_ST_ERR      0x8U
+
 /* RTL 侧魔术：读 idx52 得到它就说明 AXI 通路活着（banner 用它做自检） */
 #define SCOPE_RTL_MAGIC   0x53434F50UL
 /* "还没读过 MMIO" 的哨兵：banner 现在挪到**任何** mmio_* 之前，所以它拿不到

@@ -249,3 +249,22 @@ v1 的尾部顺序是 `… fmt= env= [fsbad=1] dbg=…`。v2 在其后按**固�
   这样"3 通道 × 26 周期 × 4 分频 = 312"才在**通道数**上也成立，而不只是算术上成立。
 - 改序列**不影响** `fs = fclk/312`（PERIOD 参数决定的），所以 `fps100=31200` 仍应成立；
   改完要用既有的 `tb_acq_engine` + 一次真板 `PLCLK fps100=` 复核。
+
+---
+
+## 8. v2.3 Tier2 落定（2026-11-29，软核桥）
+
+§3 的 55/56/57 与 60–63 已由 `board/rv_bridge.sv` 实现，另补两个号（21/59），
+完整位域、IROM 布局与回包原文见 `docs/寄存器表_v1.md` §8。这里只记契约层面的追加：
+
+- `idx21 RV_RESULT`（R）：`{items[31:24], mismatch[23:16], seq[15:0]}`，FEATX 的回执。
+- `idx59 RV_WORDS`（R）：软核自报的 IROM 字数（`cnt` 的来源）。
+- `idx62 IROM_CMD` 追加 `bit2=HOLD`（电平）与 `bit3=CLR_ST`；**HOLD 只在 bit0=0 的写里更新**
+  ——所以按表 B 原来的 `0x1/0x3` 写命令不需要带 HOLD 位。
+- `idx63 IROM_ST`：`bit0=busy bit1=done bit2=held bit3=err`；CPU 在跑时写 idx62.bit0
+  被拒并置 err（安全门的可读证据）。
+- `idx60` 的**读** = `IROM[idx61]` 回读，仅 CPU 停机（HOLD=1）时有效；运行时读 0。
+- `STAT` 尾部追加 ` rv=0x........ plseq=<n> featver=0x........`（整行最后）；
+  `PLSEQ` = 软核每 1024 次 ADC 转换发布一帧、每次 FEATX 再 +1。
+- `RVLOAD` 空参 = 固件内置镜像（`sw/ps/rv_prog.h`）；带参 = ≤5 个 8 位十六进制字。
+  内置镜像与固化镜像（`prog.hex`）的唯一代码差异是 FEATVER 常量 0x46540000 → 0x46540001。
