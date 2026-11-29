@@ -103,3 +103,7 @@ dfx_runtime.txt
 
 # build outputs (regenerable)
 sw/build/
+
+# sim build artifacts
+sim/build/
+*.vvp
