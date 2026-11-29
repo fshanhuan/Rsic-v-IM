@@ -16,7 +16,7 @@
  *   ① board_top.sv 只把 **idx>=16** 转发给 rec_mmio；idx0..15 是 SoC 核心寄存器
  *      （rtl/soc_map.sv：idx0=TXDATA、idx2=RXDATA、idx5=BOOTREQ……）。
  *      所以**任何新功能都不许用 0..15** —— 写 idx0 会把字节发到串口 TX，写
- *      idx5 会触发重新引导。v1 的新寄存器因此落在 47..54。
+ *      idx5 会触发重新引导。v1 的新寄存器因此落在 42 与 47..54。
  *      （代价：11-22 里 idx47..50 是 MEAS_MIN/MAX/MEAN/CNT，v1 整体删掉了窗内
  *        测量，把那四个号**重新分配**给 预触发深度/采样率/帧长/全局控制。）
  *
@@ -80,6 +80,9 @@ typedef signed int         s32;
  *   39 / 0x9C  ADC_CH     W    0x0000161B  N  {ch1_en[15] ch1[14:8] ch0[6:0]}；★H5
  *   40 / 0xA0  ADC_CNT    R    -           Y  32 位累计样本数（10.3 h 回绕）
  *   41 / 0xA4  ADC_LAST   R    -           Y  {16'h0, adc_last}（FIFO 满也更新）
+ *   42 / 0xA8  PL_CYCCNT  R    -           Y  自由运行 FCLK0 拍数（32 位）：
+ *                                             读两次测 fclk；Δcyc/Δidx40 = 每样本拍数
+ *                                             （设计 312）；GCTL.RESET **不清**它
  *
  *  DAC / DDS
  *   34 / 0x88  DAC        W    0x000000FF  N  dac[7:0] → DAC0832；立即生效
@@ -126,6 +129,7 @@ typedef signed int         s32;
 #define IDX_ADC_CH       39   /* csv: ADC_CH   W, ★H5：无读回 */
 #define IDX_ADC_CNT      40   /* csv: ADC_CNT  R */
 #define IDX_ADC_LAST     41   /* csv: ADC_LAST R */
+#define IDX_PL_CYCCNT    42   /* v1 新增（2026-11-29）：自由运行 fclk 拍数，用于实测 fclk */
 #define IDX_TRIG_TH      43   /* csv: TRIG_TH  W, 无读回 */
 #define IDX_TRIG_LVL     IDX_TRIG_TH   /* 旧名兼容（SPEC 叫"触发电平"） */
 #define IDX_TRIG_CTL     44   /* csv: TRIG_CTL W, 无读回 */
@@ -140,8 +144,10 @@ typedef signed int         s32;
 #define IDX_MAGIC        IDX_SYS_ID    /* 旧名兼容 */
 #define IDX_SYS_VER      53   /* csv: SYS_VER  R */
 #define IDX_VER          IDX_SYS_VER   /* 旧名兼容 */
-/* idx54：CSV 里**没有这一行**（表从 53 直接跳到 58）。分配口令上留了一个
- * "帧状态"，但 v1 不读它 —— 保持空号，免得将来有人以为读得到东西。 */
+/* idx54：CSV 里**没有这一行**（表从 53 直接跳到 58），但 2026-11-29 的 RTL
+ * 已经把它实现成只读 FRAME_ST（帧计数/帧边界粘滞位/帧内位置，见
+ * board/rec_mmio.sv）。v1 固件不读它，宏名保留 "UNUSED" 只是历史；补 CSV 时
+ * 别改号。 */
 #define IDX_FRAME_ST_UNUSED 54
 #define IDX_ADC_PAIR     58   /* csv: ADC_PAIR R */
 #define IDX_DAC_BYTE     IDX_ADC_PAIR  /* 旧名兼容（H6 判据不可用） */
@@ -197,10 +203,15 @@ typedef signed int         s32;
 
 /* -----------------------------------------------------------------------------
  * 3. 采样率：fs = fclk / 312 / rate，312 = 4 分频 × 3 通道 × 26 周期（H1）
- *    JTAG 启动时 fclk = 36,111,110 Hz ⇒ fs_hw = 115,740 Sa/s。
- *    这里**不写死 fs**，一律由 fclk 现算 —— 换 BD 改 fclk 就只改一个宏。
+ *    ★ 2026-11-29 修正：fclk **不再是常量**。上板实测（JTAG 档，FCLK0 = 0x0100_0121，
+ *      DIVISOR0=33、SRCSEL=IO PLL=1200 MHz）是 36,363,636 Hz（= 1200/33），
+ *      对应 fs = 116,550 Sa/s；以前写死的 36,111,110（丢失项目的旧实测值）
+ *      与之差 0.7%，拿它当判据会让 `fsbad` 误报。
+ *      现在 STAT 的 `fclk=` 来自窗口实测（idx42 自由运行拍数 / 窗口时长），
+ *      下面这几个宏只在"实测不可用"（老位流没有 idx42）时兜底。
  * -------------------------------------------------------------------------- */
-#define SCOPE_FCLK_HZ     36111110UL
+#define SCOPE_FCLK_HZ     36111110UL             /* 兜底常量（老位流/文档参考值） */
+#define SCOPE_FCLK_NOM    SCOPE_FCLK_HZ
 #define SCOPE_FS_DEN      312UL                  /* 4 × 3 × 26，见 H1 */
 #define SCOPE_FS_HW       (SCOPE_FCLK_HZ / SCOPE_FS_DEN)   /* 理论值：只作文档/参考，STAT 的 fshw= 用实测（§3b） */
 #define SCOPE_FS_OF(rate) (SCOPE_FCLK_HZ / (SCOPE_FS_DEN * (u32)(rate)))
@@ -209,18 +220,22 @@ typedef signed int         s32;
  * 3b. 实测采样率（`STAT` 的 `fshw=` 只能来自实测，不许再用 SCOPE_FS_HW）
  *   为什么必须实测：SCOPE_FS_HW 就是 fclk/312 的常量，拿它去"验证" fclk/312 是
  *   循环论证 —— 无论 PL 是不是真按这个速率产生样本，它都是这个数。
- *   实测方法：读两次 idx40(ADC_CNT)，用窗口内的差值算速率。
- *     · 窗口 ≥200 ms（1 kHz tick 量化 ⇒ 约 0.5% 分辨率）
- *     · 最多每 500 ms 重算一次（STAT 只读缓存，绝不阻塞 200 ms）
- *     · 与理论值 fclk/(312*rate) 偏差 >2% ⇒ STAT 追加 `fsbad=1`
+ *   实测方法：同一个窗口里读两次 idx40(ADC_CNT) 和 idx42(PL_CYCCNT)，用窗口内
+ *   的差值算速率与时钟；delta 用 u64 中间量防溢出。
+ *     · 窗口 ≥500 ms（1 kHz tick 量化；200 ms 时上电死区会吃掉 10%，见 §5b ⑥）
+ *     · 最多每 600 ms 重算一次（STAT 只读缓存，绝不阻塞 500 ms）
+ *     · fclk = Δidx42/Δt；每样本拍数 = Δidx42/Δidx40（×100，31200 = 312.00）
+ *     · 有 idx42 ⇒ 比每样本拍数与 312（比值判据，窗口/时基误差一起抵消）；
+ *       老位流没有 idx42 ⇒ 退回与理论值 fclk/(312*rate) 比绝对值
+ *     · 任一判据偏差 >2% ⇒ STAT 追加 `fsbad=1`
  * ★ idx40 的语义（board/xadc_sampler.sv，2026-11-29 起）：sample_cnt 在**每次
  *   转换**上 +1，与 FIFO 满、RATE_DIV、RUN 都无关（只有"写进 FIFO"才带 !full 闸门）。
  *   所以测量窗口**只读 idx40 差分**，不需要（也不许）抽干 FIFO —— 抽干只会让紧接着
  *   的 CAP 取不到完整一帧。旧 RTL 是"每写一次 FIFO +1"、FIFO 满就停（上板症状
  *   "adc_cnt 停在 1024"），那条老办法已随 RTL 一起作废；细节见 scope_v1.c §5b。
  * -------------------------------------------------------------------------- */
-#define SCOPE_FS_WIN_MS     200U    /* 测量窗口 ≥ 200 ms */
-#define SCOPE_FS_PERIOD_MS  500U    /* 重算节流：最多 500 ms 一次 */
+#define SCOPE_FS_WIN_MS     500U    /* 测量窗口 ≥ 500 ms（200 ms 时上电死区会吃掉 10%，见 §5b ⑥） */
+#define SCOPE_FS_PERIOD_MS  600U    /* 重算节流：最多 600 ms 一次 */
 #define SCOPE_FS_TOL_PCT    2U      /* 实测 vs 理论允许偏差（%） */
 #define SCOPE_CNT_INVALID   0xFFFFFFFFUL  /* AXI 没配好时 idx40 恒定读回的哨兵值 */
 
@@ -230,6 +245,7 @@ typedef signed int         s32;
  *      ↓            .stack 6 KB → _stack_top
  *      ↓            .irq_stack 2 KB → _irq_stack_top
  *      ↓            [_irq_stack_top, 0x1FFF0)  SD 缓冲/预留（NOLOAD，不算段）
+ *      0x0001_F000  开机脚本窗口 3,008 B（**不在任何段里**，见 §4b）
  *      0x0001_FFF0  开机标志 8 B（**不被任何段覆盖**，H8）
  *      0x0002_0000  历史 SD DMA 缓冲起点（v1 不再用 DMA，只留号）
  *      0x0002_E000  链接区结束（再往上不是我们的）
@@ -245,6 +261,33 @@ typedef signed int         s32;
 #define SCOPE_SD_BUF_LEGACY  0x00020000UL   /* 11-22 版 SD 缓冲起点，v1 仅记录 */
 #define SCOPE_SD_BUF_MAX     0x00004000UL   /* 16 KB：link_ps_v1.ld 会 ASSERT 够大 */
 #define SCOPE_SD_BUF_CEIL    0x0001FFF0UL   /* SD 缓冲上界 = 开机标志之前 */
+
+/* -----------------------------------------------------------------------------
+ * 4b. 开机脚本通道（2026-11-29 新增）—— 解决"JTAG halt 不了运行中的 A9"
+ *     背景：g_jtag_line/len/req 在 .bss，启动代码会清零，所以"con 之前预置命令"
+ *     必被清掉；而固件跑起来以后 `dow`/`mwr` 又被 Cannot halt processor core
+ *     拒掉 ⇒ 邮箱根本写不进去，一次上电只能跑零条命令。
+ *
+ *     解法：`dow` 之后、`con` 之前（核还停在复位，`mwr -force` 写得动）由 xsdb
+ *     往 OCM 的**固定地址**预置一个脚本；固件 main() 在 banner 之后、进轮询循环
+ *     之前消费一次。布局：
+ *
+ *       0x0001_F000  u32   magic = SCOPE_SCRIPT_MAGIC（"SCRP"）
+ *       0x0001_F004  u32   len   = 正文字节数（1..SCOPE_SCRIPT_MAX_LEN）
+ *       0x0001_F008  ...   正文：NUL 分隔的命令文本，**最后一条也以 NUL 结尾**
+ *
+ *     ★ 这块地址**不属于任何链接段**（link_ps_v1.ld 里 .bss/.stack/.irq_stack
+ *       都止于 0x6000 左右，再往上是 v1 不用的 .sd_buf 预留跨度）：
+ *       .bss 清零和 start_ps_sd.S 都碰不到它。
+ *       上界 0x1F000+8+3000 = 0x1FBC0，离开机标志 0x1FFF0 还有 0x430。
+ *     ★ 生成二进制 / xsdb Tcl：tools/mb_script.py（--build / --tcl / --selftest）。
+ * -------------------------------------------------------------------------- */
+#define SCOPE_SCRIPT_ADDR      0x0001F000UL    /* magic 字（提交点） */
+#define SCOPE_SCRIPT_MAGIC     0x50524353UL    /* 内存里的字节 = "SCRP" */
+#define SCOPE_SCRIPT_LEN_ADDR  (SCOPE_SCRIPT_ADDR + 0x4UL)   /* u32 正文字节数 */
+#define SCOPE_SCRIPT_BODY_ADDR (SCOPE_SCRIPT_ADDR + 0x8UL)   /* NUL 分隔正文 */
+#define SCOPE_SCRIPT_MAX_LEN   3000U           /* 正文上限（字节） */
+#define SCOPE_SCRIPT_MAX_CMDS  64U             /* 一次最多执行几条 */
 
 /* -----------------------------------------------------------------------------
  * 5. 规模上限 / 命令语法（放在协议常量之前：SCOPE_PKT_MAX 要用 SCOPE_NS_MAX）
@@ -374,6 +417,15 @@ typedef signed int         s32;
 #define FPGA0_SRCSEL_MASK   0x000F0000UL
 #define FPGA0_SRCSEL_SHIFT  16U
 #define FPGA0_CLKACT        (1UL << 24)   /* bit24：1 = FCLK0 在跑 */
+
+/* 另外三个 SLCR 时钟寄存器（PLCLK 里一起打出来）：FCLK0 到底是哪个 PLL
+ * 除出来的，只有把源 PLL 配置和 ARM/UART 分频一起读出来才能反推。
+ * 全部是 PS 私有寄存器，读它们不经过 PL 互连，挂死现场也能用。 */
+#define ARM_CLK_CTRL_OFST   0x120U   /* [13:8] CPU 分频，[5:4] SRCSEL */
+#define UART_CLK_CTRL_OFST  0x154U   /* [13:8] UART 分频，[5:4] SRCSEL */
+#define PLL_ARM_CTRL_OFST   0x110U   /* ARM PLL  */
+#define PLL_DDR_CTRL_OFST   0x114U   /* DDR PLL  */
+#define PLL_IO_CTRL_OFST    0x118U   /* IO  PLL  */
 
 /* Cortex-A9 私有：Global Timer（64 位向上计数，CPU/2 = 333.33 MHz） */
 #define A9_GT_BASE         0xF8F00200UL

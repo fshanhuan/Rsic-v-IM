@@ -563,13 +563,18 @@ foreach {_k _v} $_ps7_cfg {
 #   为什么不用 FCLK_RESET0_N 直连：它是**异步**低有效，而 AXI 从端要的是"同步释放"
 #   的 aresetn；proc_sys_reset 干的就是这件事（异步置位、同步释放）。
 #   ★ 复位同源 = 互连/从口全部来自**同一个** proc_sys_reset，不许出现第二个复位源。
-#   ★ C_AUX_RESET_HIGH {1} 不能省：aux_reset_in 在这张图里**不连**（BD 会把它钉 0），
-#     若极性设成 0（低有效），"钉 0"就等于**永久按住复位** —— 典型症状是
-#     "综合实现全过、上板 PS 一访问 AXI 就没响应"。设成 1（高有效）⇒ 钉 0 = 不复位。
+#   ★★ 2026-11-29 真板实测更正（这条坑把我坑了几个小时）：
+#     BD 生成 HDL 时 `aux_reset_in` **钉的是 1'b1**（不是注释里以前说的 1'b0）。
+#     所以 `C_AUX_RESET_HIGH` 必须设 **0（低有效）** 才不会复位；
+#     设成 1（高有效）⇒ 常量 1 = 永久按住复位 ⇒ peripheral/interconnect aresetn 永不释放
+#     ⇒ **PS 一访问 AXI 就无响应**（连 stock axi_gpio 都不回），而综合/实现/时序全绿。
+#     对照证据：Vivado 自己的 `apply_bd_automation` 生成的是 C_AUX_RESET_HIGH=0 + aux=1'b1。
+#     2026-11-29 修：{1} → {0}；改成 0 之后 automation 版设计上 AXI 写读回 0x0000000F 通过。
 create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_ps7
 set_property -dict [list \
     CONFIG.C_EXT_RST_WIDTH {1} \
-    CONFIG.C_AUX_RESET_HIGH {1} \
+    CONFIG.C_EXT_RESET_HIGH {0} \
+    CONFIG.C_AUX_RESET_HIGH {0} \
     CONFIG.C_NUM_BUS_RST {1} \
     CONFIG.C_NUM_PERP_RST {1} \
 ] [get_bd_cells rst_ps7]

@@ -3,7 +3,7 @@
 /* =============================================================================
  * sw/ps/scope_v1.c -- 示波器/记录仪 v1 的 PS 侧裸机固件（Cortex-A9，无 BSP）
  * -----------------------------------------------------------------------------
- * 一句话：**单文件、无 malloc、表驱动、≤2000 行**的 v1 固件。命令从 JTAG 邮箱进，
+ * 一句话：**单文件、无 malloc、表驱动、≤3000 行**的 v1 固件。命令从 JTAG 邮箱进，
  *         数据从 UART1 TX 出。历史版本 490 KB / 1.2 万行，这次刻意砍到骨头。
  *
  * 为什么这么砍（三条硬边界，来自 SPEC）：
@@ -15,8 +15,8 @@
  *
  * 与 11-22 版的关系（**不是重写，是同一套硬件语义的瘦身**）：
  *   · 寄存器 idx / 位定义：sw/ps/scope_v1.h（唯一来源）。号的权威文件是
- *     `docs/寄存器表_v1.csv`（S2 从 board/rec_mmio.sv 反推），v1 的 35..54
- *     都在那里，**别在代码里另写数字**。
+ *     `docs/寄存器表_v1.csv`（S2 从 board/rec_mmio.sv 反推），v1 的 35..53 与 58
+ *     都在那里，**别在代码里另写数字**（54 是唯一例外：CSV 还没这一行）。
  *   · FIFO 取样本的两个真 bug 修正：照抄 sw/ps/rec_capture.h 的结论
  *       (1) 读 idx35 只是窥视队头，弹出必须写 idx38 bit2；
  *       (2) XADC 结果左对齐，12 位码在 [15:4]，不是 [11:0]。
@@ -31,19 +31,20 @@
  * ××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××××
  * OCM 预算表（H7：链接区 188,416 B；数字来自 arm-none-eabi-size -A 实测）
  * -----------------------------------------------------------------------------
- *   区段                        改前 → 改后           说明
- *   .text                       7,504 → 8,896 B       代码（-Os）；+1,392（含 v1c 的 PLCLK/FCLK0 守卫）
- *   .rodata                     2,496 → 2,756 B       常量/help 串（16 条命令 + 提示）
+ *   区段                        改前 → 现在           说明
+ *   .text                       7,504 → 10,040 B      代码（-Os）；+2,536（PLCLK/FCLK0 守卫 + 开机脚本通道 + idx42 实测）
+ *   .rodata                     2,496 →  2,908 B      常量/help 串（16 条命令 + 提示 + PLCLK TICK）
  *   .data                          72 →    72 B       ★正好是 JTAG 邮箱三件套 64+4+4
- *   .bss                        2,760 → 2,784 B       样本/包络缓冲 + 影子状态 + 实测 fshw 状态
+ *   .bss                        2,760 →  2,800 B      样本/包络缓冲 + 影子状态 + 实测 fshw/fclk 状态
  *   .stack                          6,144 B           link_ps_v1.ld
  *   .irq_stack                      2,048 B           link_ps_v1.ld（_irq_stack_top）
- *   .sd_buf（NOLOAD 填充）      3,552 → 1,872 B       ld 把 .sd_buf 补到 0x6000 的余量
+ *   .sd_buf（NOLOAD 填充）      3,552 →   560 B       ld 把 .sd_buf 补到 0x6000 的余量
  *   开机标志 0x1FFF0                    8 B           不归任何段（H8）
  *   ------------------------------------------------------------------------
- *   链接区实际用到 0x6000 为止：**24,572 B，改前改后一样** —— v1c 新加的 520 B
- *   代码/常量（banner 提前 + FCLK0 守卫 + PLCLK）只是从 .sd_buf 的填充里挪
- *   进来的，不占新地方。188,416 B 的链接区余量仍有 ≈ 160 KB。
+ *   链接区实际用到 0x6000 为止：**24,572 B**（本次 `-A` 实测；与上一次记录的总数相同）。
+ *   2026-11-29 新加的 1,312 B 代码/常量（PLCLK TICK + 开机脚本通道 + idx42 实测；
+ *   .text/.rodata/.bss 分别 +1,144 / +152 / +16）只是从 .sd_buf 的填充
+ *   （1,872 → 560 B）里挪进来的，不占新地方。188,416 B 的链接区余量仍有 ≈ 160 KB。
  *   历史版本是 490 KB / 余量 1,304 B。
  *   新加任何全局量，先在这张表上记一笔（`arm-none-eabi-size -A` 复核）。
  *
@@ -55,10 +56,10 @@
  *   g_argv[8]        char*        32 B   参数指针（SCOPE_ARG_MAX+2）
  *   g_samp[1024]     u16       2,048 B   一帧原始样本（12 位码）
  *   g_env[256]       u16         512 B   128 对 MIN/MAX（存全 12 位）
- *   实测 fshw 状态   u32×7        28 B   g_fshw_meas / g_fs_win_cnt / g_fs_have ...（见 §1.6）
+ *   实测 fshw/fclk 状态 u32×10      40 B   g_fshw_meas / g_fclk_meas / g_fs_win_*（见 §1.6）
  *   其余状态/计数器  u32×~20      80 B   g_rate/g_ns/g_ch/...（见 §1）
  *   ------------------------------------------------------------------------
- *   合计 ≈ 3.0 KB（不含栈）。.text 约 10 KB（-Os）。整包远小于 180 KB 预算
+ *   合计 2,872 B（.data 72 + .bss 2,800，不含栈）。.text 10,040 B（-Os）。整包远小于 180 KB 预算
  *   ⇒ 剩下的空间全部留给栈 + 将来的缓冲，不再出现 11-22 那种"余量 1,304 B"。
  * ============================================================================= */
 #include "scope_v1.h"
@@ -137,13 +138,16 @@ static u32 g_bootrec;       /* 4 B 开机标志原值（诊断用） */
 static u64 g_gt_last;       /* 8 B 上一拍的 Global Timer 计数 */
 static u16 g_crc;           /* 2 B 当前帧的 CRC16 累加器 */
 
-/* --- 1.6 实测采样率状态（STAT 的 fshw=，见 §5b）---------------------------
- * 为什么单独一组：STAT **不能**为了测速阻塞 200 ms，所以"两次读 idx40 求差分"
- * 只能在主循环里慢慢做，结果缓存在这里给 STAT 读（STAT 零等待）。 */
+/* --- 1.6 实测采样率状态（STAT 的 fshw= / fclk=，见 §5b）--------------------
+ * 为什么单独一组：STAT **不能**为了测速阻塞 500 ms，所以"两次读 idx40/idx42
+ * 求差分"只能在主循环里慢慢做，结果缓存在这里给 STAT 读（STAT 零等待）。 */
 static u32 g_fshw_meas;     /* 4 B  最近一次实测值（Sa/s）；0 = 没测到/不可信 */
+static u32 g_fclk_meas;     /* 4 B  同一窗口实测的 fclk（Hz）；0 = 老位流/不可信 */
+static u32 g_cyc_per_smp;   /* 4 B  实测每样本拍数（×100）；31200 = 312.00 */
 static u32 g_fs_win_cnt;    /* 4 B  窗口起点的 idx40 计数 */
+static u32 g_fs_win_cyc;    /* 4 B  窗口起点的 idx42 拍数 */
 static u32 g_fs_win_ms;     /* 4 B  窗口起点的 g_ms */
-static u32 g_fs_calc_ms;    /* 4 B  上次算出结果的 g_ms（500 ms 节流用） */
+static u32 g_fs_calc_ms;    /* 4 B  上次算出结果的 g_ms（600 ms 节流用） */
 static u32 g_fs_have;       /* 4 B  1 = 已经出过一次结果（节流判据，见 §5b） */
 static u32 g_fs_win_on;     /* 4 B  1 = 窗口进行中 */
 static u32 g_fs_bad;        /* 4 B  1 = 计数字段缺失/读不到 ⇒ fshw 不可信 */
@@ -232,6 +236,10 @@ static u32 g_host_rp;
 static u32 g_mmio_ops;                  /*   4 B 假 MMIO 访问次数 */
 static u32 g_out_len_at_first_mmio;     /*   4 B 第一次 MMIO 时的 g_out_len */
 static char g_out_at_first_mmio[192];   /* 192 B 第一次 MMIO 之前的输出快照 */
+
+/* 开机脚本窗口（0x1F000 起，见 scope_v1.h §4b）的假内存：真板上是 OCM，
+ * host 上必须是普通数组 —— 否则 boot_script_run() 会去解引用 0x1F000。 */
+static u32 g_host_script[(SCOPE_SCRIPT_MAX_LEN + 8U + 3U) / 4U];   /* 752 words */
 
 /* 方波 + 锯齿，12 位码，按 XADC 的**左对齐 16 位**摆放（[15:4] 是码） */
 static u32 host_wave(void)
@@ -385,6 +393,29 @@ static void host_early_init(void) { }
 /* PS 私有寄存器（SLCR / A9 私有定时器与看门狗）的直接访问 */
 #define PS_RD(addr)      (*(volatile u32 *)(addr))
 #define PS_WR(addr, val) (*(volatile u32 *)(addr) = (u32)(val))
+
+/* --- 开机脚本窗口（scope_v1.h §4b）：真机读 OCM，host 读上面的假数组 -----
+ * 地址一律用**绝对地址**（0x1F000 起），这样同一份 boot_script_run() 两边都跑。
+ * host 上越界读返回 0、越界写丢弃：坏脚本只该打印提示，不该把自测搞崩。 */
+#ifdef SCOPE_HOST_TEST
+static u32 script_rd32(u32 addr)
+{
+    u32 off = addr - SCOPE_SCRIPT_ADDR;
+
+    if (off >= (u32)sizeof(g_host_script)) { return 0U; }
+    return g_host_script[off >> 2];
+}
+
+static void script_wr32(u32 addr, u32 val)
+{
+    u32 off = addr - SCOPE_SCRIPT_ADDR;
+
+    if (off < (u32)sizeof(g_host_script)) { g_host_script[off >> 2] = val; }
+}
+#else
+#define script_rd32(addr)      PS_RD(addr)
+#define script_wr32(addr, val) PS_WR((addr), (u32)(val))
+#endif
 
 /* SLCR 的读写闸门：真机直接落到 0xF800_xxxx；host 自测换成一张 4 KB 的假表，
  * 这样 pl_reset_release() / pl_clk_ensure() / PLCLK 在没板子的机器上也能跑，
@@ -588,15 +619,16 @@ static u32 elapsed_ms(u32 since)
 }
 
 /* =============================================================================
- * 5b. 实测采样率 fshw（`STAT` 的 `fshw=` **只能**来自这里）
+ * 5b. 实测采样率 fshw + 实测 fclk（`STAT` 的 `fshw=` / `fclk=` **只能**来自这里）
  * -----------------------------------------------------------------------------
  * 为什么必须实测：以前 `fshw=` 打的是 SCOPE_FS_HW = fclk/312。那是循环论证 ——
  * 拿"理论值"去证明"理论值"，PL 到底有没有按这个速率产样本，它一个字都没说。
- * 真测量只能问硬件：idx40(ADC_CNT) 在窗口里涨了多少。
+ * 真测量只能问硬件：同一个窗口里 idx40(ADC_CNT) 与 idx42(PL_CYCCNT) 各涨多少。
+ *   fclk = Δidx42/Δt；fs = Δidx40/Δt；Δidx42/Δidx40 = 每样本拍数（设计 312）。
  *
  * 做法（每条都有上板理由，别简化）：
- *   ① 两次读 idx40，间隔 ≥200 ms，用 g_ms 计时；u64 中间量算差值防溢出。
- *   ② 节流：结果缓存，最多每 500 ms 重算一次 —— STAT 只读缓存，零阻塞。
+ *   ① 两次读 idx40 + idx42，间隔 ≥500 ms，用 g_ms 计时；u64 中间量算差值防溢出。
+ *   ② 节流：结果缓存，最多每 600 ms 重算一次 —— STAT 只读缓存，零阻塞。
  *   ③ ★ 窗口里**不再抽干 FIFO**（2026-11-29 改）。旧代码必须先抽干，是因为
  *      旧 RTL 把 sample_cnt 的 +1 放在"写进 FIFO"那一拍：FIFO 一满计数就停
  *      （上板症状"adc_cnt 卡在 1024"）。2026-11-29 起的 board/xadc_sampler.sv
@@ -606,12 +638,12 @@ static u32 elapsed_ms(u32 since)
  *      `CAP` 随后只能取到几毫秒里新填的点（板上表现是短帧/点数不足）。
  *      不抽干 ⇒ 空闲态 FIFO 保持满（1024 点），`CAP` 拿到的就是完整一帧。
  *      测量期间 FIFO 满不满都不影响 idx40，所以这条对 fshw 没有副作用。
- *   ④ 计数字段不可信（读回 0xFFFFFFFF，或窗口里一点没涨）⇒ fshw=0 且
- *      fsbad=1。宁可报"测不到"，也不拿一个看起来正常的假数糊过去。
+ *   ④ 计数字段不可信（读回 0xFFFFFFFF，或窗口里一点没涨）⇒ fshw=0、fclk=0
+ *      且 fsbad=1。宁可报"测不到"，也不拿一个看起来正常的假数糊过去。
  *   ⑤ 出帧（PROD）期间不开窗口：那时写进 FIFO 的速率由 UART 吞吐和取数节奏
  *      决定，测出来不是硬件采样率；沿用上次缓存值即可。
- *   ⑥ 开机先用一个窗口把值填上（fs_meas_prime，约 200 ms 一次），否则上电后
- *      头 200 ms 的 STAT 只能报 fshw=0，PC 侧会以为没起来。
+ *   ⑥ 开机先用一个窗口把值填上（fs_meas_prime，约 500 ms 一次），否则上电后
+ *      头 500 ms 的 STAT 只能报 fshw=0，PC 侧会以为没起来。
  * ============================================================================= */
 
 /* idx40 的值能不能当"计数器"用：只排除 AXI 没响应时的哨兵值 0xFFFFFFFF。
@@ -623,11 +655,11 @@ static int fs_cnt_ok(u32 c)
     return (c != SCOPE_CNT_INVALID) ? 1 : 0;
 }
 
-/* 每圈调一次（housekeeping 里）。不阻塞：窗口没满 200 ms 就直接返回。 */
+/* 每圈调一次（housekeeping 里）。不阻塞：窗口没满 SCOPE_FS_WIN_MS 就直接返回。 */
 static void fs_meas_poll(void)
 {
-    u32 cnt, dms;
-    u64 dcnt;
+    u32 cnt, cyc, dms;
+    u64 dcnt, dcyc;
 
     /* ⑤ 出帧期间不测：已有窗口就地作废，保留上次的值 */
     if (g_prod != 0U) {
@@ -635,7 +667,7 @@ static void fs_meas_poll(void)
         return;
     }
 
-    /* ② 节流：出过一次结果后 500 ms 内不再开新窗口。
+    /* ② 节流：出过一次结果后 600 ms 内不再开新窗口。
      *    用 g_fs_have 而不是 "g_fs_calc_ms != 0"：开机那一刻 g_ms 就是 0，
      *    拿时间戳当"有没有出过结果"的判据会把开机首测漏掉。 */
     if ((g_fs_win_on == 0U) && (g_fs_have != 0U)
@@ -643,13 +675,16 @@ static void fs_meas_poll(void)
         return;
     }
 
-    if (g_fs_win_on == 0U) {                 /* 开窗口：记起点，200 ms 后再读 */
+    if (g_fs_win_on == 0U) {                 /* 开窗口：记起点，窗口满了再读 */
         cnt = mmio_rd(IDX_ADC_CNT);           /* ③ 只读计数，不碰 FIFO */
         g_fs_win_cnt = cnt;
+        g_fs_win_cyc = mmio_rd(IDX_PL_CYCCNT);
         g_fs_win_ms  = g_ms;
         g_fs_win_on  = 1U;
-        if (fs_cnt_ok(cnt) == 0) {           /* 起点就读不到：立刻判坏，别等 200 ms */
+        if (fs_cnt_ok(cnt) == 0) {           /* 起点就读不到：立刻判坏，别等窗口 */
             g_fshw_meas  = 0U;
+            g_fclk_meas  = 0U;
+            g_cyc_per_smp = 0U;
             g_fs_bad     = 1U;
             g_fs_calc_ms = g_ms;
             g_fs_have    = 1U;
@@ -660,11 +695,13 @@ static void fs_meas_poll(void)
 
     cnt = mmio_rd(IDX_ADC_CNT);              /* ③ 只读计数，FIFO 满着也一样在涨 */
     dms = elapsed_ms(g_fs_win_ms);
-    if (dms < SCOPE_FS_WIN_MS) { return; }   /* 窗口还没满 200 ms */
+    if (dms < SCOPE_FS_WIN_MS) { return; }   /* 窗口还没满 */
 
     if ((fs_cnt_ok(g_fs_win_cnt) == 0) || (fs_cnt_ok(cnt) == 0)
         || (cnt == g_fs_win_cnt)) {
         g_fshw_meas = 0U;                    /* 恒定 ⇒ 一个样本都没写进去 */
+        g_fclk_meas = 0U;
+        g_cyc_per_smp = 0U;
         g_fs_bad    = 1U;
     } else {
         /* 32 位计数 10.3 h 会回绕（docs 记着），回绕时按 2^32 补一圈 */
@@ -673,36 +710,74 @@ static void fs_meas_poll(void)
              : (((u64)0x100000000ULL - (u64)g_fs_win_cnt) + (u64)cnt);
         g_fshw_meas = (u32)((dcnt * 1000ULL) / (u64)dms);   /* ① u64 防溢出 */
         g_fs_bad    = (g_fshw_meas == 0U) ? 1U : 0U;
+
+        /* ★ 同一个窗口顺手把 fclk 也量了（idx42 = 自由运行 fclk 拍数）。
+         *  老位流没有 idx42 ⇒ 读回 0，这里 dcyc 恒 0 ⇒ 走"没有实测时钟"分支，
+         *  行为退回 2026-11-29 之前（fclk 用兜底常量、fsbad 比常量）。 */
+        cyc = mmio_rd(IDX_PL_CYCCNT);        /* ④ 纯增量读，无副作用 */
+        if (cyc > g_fs_win_cyc) {
+            dcyc = (u64)(cyc - g_fs_win_cyc);
+            g_fclk_meas = (u32)((dcyc * 1000ULL) / (u64)dms);
+            /* 每样本拍数 ×100（31200 = 312.00）：这是"fshw == fclk/312"的
+             * **比值形式**，与窗口时长/时基误差无关，天生长在同一个窗口里。 */
+            g_cyc_per_smp = (u32)((dcyc * 100ULL) / dcnt);
+        } else {
+            g_fclk_meas   = 0U;
+            g_cyc_per_smp = 0U;
+        }
     }
     g_fs_calc_ms = g_ms;
     g_fs_have    = 1U;
     g_fs_win_on  = 0U;
 }
 
-/* 1 = fshw 不可信（没测到，或与理论值偏差 >2%）⇒ STAT 追加 fsbad=1。
- * 注意：理论值用 **当前 rate**（fs = fclk/312/rate），这样 idx48(RATE_DIV) 的
- * 抽点要是没生效（2026-11-29 起该寄存器有 RTL：xadc_sampler 的 rate_ph 抽点），
- * 差异会自己暴露出来，不用另写一条判据。 */
+/* 1 = fshw 不可信 ⇒ STAT 追加 `fsbad=1`。
+ * 判据分两条，**优先用比值**：
+ *   ① 有新位流（idx42 读得到、窗口里涨了）⇒ 比**每样本拍数** dcyc/dcnt 与 312。
+ *      这是 "fshw == fclk/312" 的比值形式：两个计数**同一个窗口**里采的，
+ *      时基偏 5% 也一起偏，比值不受影响 —— 它只回答"ADC 到底按不按 312 拍转"。
+ *   ② 老位流没有 idx42 ⇒ 退回绝对比较：fshw vs fclk/(312*rate)，fclk 用兜底常量。
+ * 用**当前 rate**：idx48(RATE_DIV) 的抽点只改"哪些转换入 FIFO"、不改转换率，
+ * 所以理论值是 fclk/312/rate（抽点生效时 fshw 也应落在 1/rate 上）。 */
 static int fs_meas_bad(void)
 {
     u32 th;
     u64 diff;
 
     if ((g_fs_bad != 0U) || (g_fshw_meas == 0U)) { return 1; }
+
+    if ((g_fclk_meas != 0U) && (g_cyc_per_smp != 0U)) {
+        u32 want = (u32)(SCOPE_FS_DEN * (u32)g_rate * 100ULL);   /* 31200 * rate */
+        u64 d = (g_cyc_per_smp > want) ? (u64)(g_cyc_per_smp - want)
+                                       : (u64)(want - g_cyc_per_smp);
+        return ((d * 100ULL) > ((u64)want * (u64)SCOPE_FS_TOL_PCT)) ? 1 : 0;
+    }
+
     th = (u32)SCOPE_FS_OF(g_rate);
     if (th == 0U) { return 1; }
     diff = (u64)((g_fshw_meas > th) ? (g_fshw_meas - th) : (th - g_fshw_meas));
     return ((diff * 100ULL) > ((u64)th * (u64)SCOPE_FS_TOL_PCT)) ? 1 : 0;
 }
 
-/* 开机先把 fshw 测出来（只此一次，约 200 ms）。硬件不可信时立刻返回，
- * 绝不为坏硬件卡住开机 —— 判坏的条件在 fs_meas_poll 里，这里是纯等待。 */
+/* 开机先把 fshw 测出来（只此一次，约 SCOPE_FS_WIN_MS）。
+ * ★ 2026-11-29 加"等转换先动起来"：上电头 ~20 ms 里 idx40 还不动（PL 刚配好、
+ *   XADC 刚使能），窗口要是从那一刻开，死区会被算进分母 —— 上板实测把
+ *   116,550 Sa/s 量成 105,350（低 10%），fsbad 跟着误报。
+ *   所以先等 idx40 涨（上限 200 ms），再开窗口。硬件不可信就立刻返回，
+ *   绝不为坏硬件卡住开机 —— 判坏的条件都在 fs_meas_poll 里，这里是纯等待。 */
 static void fs_meas_prime(void)
 {
     u32 t0 = g_ms;
+    u32 c0;
 
+    c0 = mmio_rd(IDX_ADC_CNT);
+    while ((mmio_rd(IDX_ADC_CNT) == c0) && (elapsed_ms(t0) < 200U)) {
+        tick_poll();
+    }
+
+    t0 = g_ms;
     fs_meas_poll();
-    while ((g_fs_win_on != 0U) && (elapsed_ms(t0) < (SCOPE_FS_WIN_MS * 5U))) {
+    while ((g_fs_win_on != 0U) && (elapsed_ms(t0) < (SCOPE_FS_WIN_MS * 4U))) {
         tick_poll();
         fs_meas_poll();
     }
@@ -807,7 +882,8 @@ static u32 fclk_act(u32 c)  { return ((c & FPGA0_CLKACT) != 0U) ? 1U : 0U; }
  * IO PLL = 1000 MHz ⇒ 1000/(33*1) ≈ 30.30 MHz；= 1200 MHz ⇒ ≈ 36.36 MHz。
  * 两者都在 AXI 与设计约束范围内，够让 MMIO 返回、让 banner/诊断落地。
  * ★ 这只是**应急使能**，不是最终频率策略：正式频率仍由 BD/ps7_init 决定
- *   （H1 的 36,111,110 Hz），本函数只在原本没开时兜底。
+ *   （真板实测 = 36,363,636 Hz；`SCOPE_FCLK_HZ` 的 36,111,110 只是老位流的
+ *   兜底常量，见 scope_v1.h §3），本函数只在原本没开时兜底。
  * ★ 数值说明：任务书写的是 0x0100_0021，但按 UG585 位域解出来是
  *   DIVISOR1=0（bit8 没置），与同一句要求的 DIVISOR1=1 自相矛盾，而且会让
  *   "除数为 0 就修"的守卫每次调用都重写（破坏幂等）。这里取与文字描述一致
@@ -1230,7 +1306,8 @@ static int fn_plclk(int argc, char **argv);
  * （PLCHK 是 2026-11-29 加的自检命令：它不新增功能，只回答"PL 到底在不在、
  *   采集链是不是活的"——以前这个答案只能靠看 banner 猜。
  *  PLCLK 同一天加：它只读 PS 私有 SLCR，回答"FCLK0 到底有没有在跑"；
- *   因为不经过 PL 互连，MMIO 挂死时它仍然可用。）
+ *   因为不经过 PL 互连，MMIO 挂死时它仍然可用。2026-11-29 起还带
+ *   `PLCLK TICK <ms>` 时基标定（只等时间、不写任何寄存器）。）
  * argc = 参数个数（不含命令名）；-1 = 变长（由 fn 自己校验）。
  * help = 一行 ASCII（走串口，不用中文，免得 PC 端编码猜错）。
  * -------------------------------------------------------------------------- */
@@ -1246,7 +1323,7 @@ static const struct cmd CMDS[] = {
     { "VER",   0, "fw/bit/xdc version triple",                fn_ver  },
     { "STAT",  0, "all status in one line",                   fn_stat },
     { "PLCHK", 0, "PL alive: SYS_ID/SYS_VER + ADC chain",     fn_plchk },
-    { "PLCLK", 0, "FCLK0/SLCR: clk/act/div/sel + lvl/rst",    fn_plclk },
+    { "PLCLK", -1, "FCLK0/SLCR clk/act/div/sel [+ TICK <ms>]", fn_plclk },
     { "RATE",  1, "<1..256> sample-rate divider",             fn_rate },
     { "NS",    1, "<16..1024> samples per frame",             fn_ns   },
     { "ENV",   1, "<0|1> preview envelope (256 MIN-MAX)",     fn_env  },
@@ -1315,9 +1392,12 @@ static int fn_ver(int argc, char **argv)
 
 /* -------------------------------- 11.3 STAT ------------------------------
  * 必须出现：fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run（SPEC §3），**顺序不动**。
- *   fshw = **实测值**（§5b 的缓存）—— 不再是 SCOPE_FS_HW 那个常量；
- *   fs   = 理论值 fclk/312/rate，一律现算（换 BD 只改一个宏）；
- *   两者偏差 >2%（或还没测到 / 计数字段不可信）⇒ 追加 fsbad=1。
+ *   fclk = **实测值**（§5b 同一窗口的 idx42 差分）；只有老位流没有 idx42 时
+ *          才退回 SCOPE_FCLK_HZ 兜底常量；
+ *   fshw = **实测值**（§5b 的 idx40 差分）—— 不再是 SCOPE_FS_HW 那个常量；
+ *   fs   = fclk/312/rate，用**同一个实测 fclk** 现算（不一半实测一半常量）；
+ *   判据：每样本拍数（Δidx42/Δidx40）与 312 偏差 >2%，或老位流下 fshw 与
+ *   fclk/(312*rate) 偏差 >2%（还没测到 / 计数字段不可信）⇒ 追加 fsbad=1。
  * env/fmt 是本固件自己的档位（"全部状态"的一部分，S4 按名字取即可），位置不变。
  * 追加字段（fsbad / dbg）一律排在**最后**：PC 侧按名字取值，但顺序变了容易被误读。
  * dbg=<ADC_ST 十六进制>/<ADC_LVL 十进制>：一眼看出 FIFO 满/溢出/还有多少样本。 */
@@ -1332,11 +1412,16 @@ static int fn_stat(int argc, char **argv)
     lvl = mmio_rd(IDX_ADC_LVL);
 
     uart_puts("# STAT fclk=");
-    uart_put_u32((u32)SCOPE_FCLK_HZ);
+    /* ★ fclk 现在是**实测值**（idx42 自由运行拍数 / 同一窗口的时长），
+     *   不是 SCOPE_FCLK_HZ 那个常量 —— 常量只在新位流不可用时兜底。
+     *   这样 fclk/312 与 fshw 来自同一次测量，"相等"才是真的相等。 */
+    uart_put_u32((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ);
     uart_puts(" fshw=");
     uart_put_u32(g_fshw_meas);         /* ★ 实测（0 = 还没测到/不可信） */
     uart_puts(" fs=");
-    uart_put_u32((u32)SCOPE_FS_OF(g_rate));
+    /* fs 理论值也按**同一个实测 fclk** 算，别一半实测一半常量 */
+    uart_put_u32(((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ)
+                 / (SCOPE_FS_DEN * (u32)g_rate));
     uart_puts(" rate=");
     uart_put_u32(g_rate);
     uart_puts(" ns=");
@@ -1385,7 +1470,11 @@ static int fn_rate(int argc, char **argv)
     uart_puts("RATE ");
     uart_put_u32(v);
     uart_puts(" fs=");
-    uart_put_u32((u32)SCOPE_FS_OF(v));
+    /* 与 STAT 的 fs= 同源：有实测 fclk 就用实测（fclk/312/rate），
+     * 没有（老位流）才退回 SCOPE_FS_OF 那个兜底常量 —— 免得两条命令
+     * 对同一个量给出两个不同的数。 */
+    uart_put_u32(((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ)
+                 / (SCOPE_FS_DEN * v));
     uart_nl();
     return 0;
 }
@@ -1703,20 +1792,56 @@ static int fn_plchk(int argc, char **argv)
 }
 
 /* -------------------------------- 11.10 PLCLK ----------------------------
- * 一句话：**FCLK0 到底有没有在跑**。
+ * 一句话：**FCLK0 到底有没有在跑**（以及 PS 时基准不准，见下面 TICK）。
  * 为什么 PLCHK 不够：PLCHK 的第一次 mmio_rd 就可能永不返回（真板现状），
  * 而 FCLK0 / LVL_SHFTR / FPGA_RST 都是 PS 私有 SLCR 寄存器，**不经过 PL
  * 互连**，所以即使 0x4001_xxxx 挂死，这条命令照样能回。
- * 只读、绝不写 FCLK0：act=0 时追加 warn=clkoff 让 PC 侧一眼判定。
- * 打印格式（一行，便于 grep）：
+ * ★ **绝不写 SLCR**（含 FCLK0）：只读寄存器；`PLCLK TICK <ms>` 也只是等一段
+ *   时间再读 Global Timer，一个寄存器都不写。act=0 时追加 warn=clkoff，
+ *   让 PC 侧一眼判定。
+ * 打印格式（实际是**一行**，这里折行只为排版；2026-11-29 起追加
+ * arm / uartclk / pll_arm / pll_io / pll_ddr / fclk_m / fps100）：
  *   # PLCLK clk=0x........ act=<0|1> div0=<n> div1=<n> sel=<n> lvl=0x........ rst=0x........
+ *     arm=0x........ uartclk=0x........ pll_arm=0x........ pll_io=0x........ pll_ddr=0x........
+ *     fclk_m=<实测 Hz> fps100=<每样本拍数×100> [warn=clkoff]
+ * 带参数时先走时基标定分支（`PLCLK TICK <ms>`，默认 1000，限 50..8000）：
+ *   # PLCLK TICK begin ms=<g_ms>
+ *   # PLCLK TICK end dtms=<n> dgt=0x<counts>
  */
 static int fn_plclk(int argc, char **argv)
 {
     u32 clk, lvl, rst;
 
-    (void)argc;
-    (void)argv;
+    /* PLCLK TICK <ms>：时基标定。只做一件事 —— 把 Global Timer 的原生计数
+     * 和 g_ms 一起打出来，让 PC 端用**自己的墙钟**算出 GT 到底多少 Hz。
+     * 这是唯一能把 PS 时基对准外部绝对时间的办法（PL 侧计数器转一圈还是
+     * 自己的时基，循环论证）。格式（两行，便于抓时间戳）：
+     *   # PLCLK TICK begin ms=<g_ms>
+     *   # PLCLK TICK end dtms=<n> dgt=0x<counts>
+     * dgt 是 GT 原始计数差（u32：333 MHz 下 12.9 s 才溢出，窗口限 8 s）。 */
+    if ((argc >= 2) && (str_eq(argv[1], "TICK"))) {
+        u32 want = 1000U;
+        u32 ms0;
+        u64 gt0;
+
+        if (argc >= 3) { (void)parse_u32(argv[2], &want); }
+        if (want < 50U)    { want = 50U; }
+        if (want > 8000U)  { want = 8000U; }
+
+        ms0 = g_ms;
+        gt0 = gt_read();
+        uart_puts("# PLCLK TICK begin ms=");
+        uart_put_u32(ms0);
+        uart_nl();
+        while (elapsed_ms(ms0) < want) { tick_poll(); }
+        uart_puts("# PLCLK TICK end dtms=");
+        uart_put_u32(elapsed_ms(ms0));
+        uart_puts(" dgt=");
+        uart_put_hex((u32)(gt_read() - gt0));
+        uart_nl();
+        return 0;
+    }
+
     clk = slcr_rd(FPGA0_CLK_CTRL_OFST);
     lvl = slcr_rd(LVL_SHFTR_EN_OFST);
     rst = slcr_rd(FPGA_RST_CTRL_OFST);
@@ -1735,6 +1860,25 @@ static int fn_plclk(int argc, char **argv)
     uart_put_hex(lvl);
     uart_puts(" rst=");
     uart_put_hex(rst);
+    /* 源时钟反推用：CPU 分频 / UART 分频 / 三个 PLL 的 CTRL 原件。
+     * UART 这一项是**已知锚点**（BAUDGEN 校准过 ⇒ UART 参考时钟 86.4 MHz），
+     * 拿它就能验算 IO PLL 到底多少 MHz，再用同一套模型算 FCLK0。 */
+    uart_puts(" arm=");
+    uart_put_hex(slcr_rd(ARM_CLK_CTRL_OFST));
+    uart_puts(" uartclk=");
+    uart_put_hex(slcr_rd(UART_CLK_CTRL_OFST));
+    uart_puts(" pll_arm=");
+    uart_put_hex(slcr_rd(PLL_ARM_CTRL_OFST));
+    uart_puts(" pll_io=");
+    uart_put_hex(slcr_rd(PLL_IO_CTRL_OFST));
+    uart_puts(" pll_ddr=");
+    uart_put_hex(slcr_rd(PLL_DDR_CTRL_OFST));
+    /* 实测时钟（与 STAT 同源，来自 §5b 的窗口）：fclk_m = 实测 fclk，
+     * fps100 = 每样本拍数 ×100（31200 = 312.00，设计意图见 SPEC H1）。 */
+    uart_puts(" fclk_m=");
+    uart_put_u32(g_fclk_meas);
+    uart_puts(" fps100=");
+    uart_put_u32(g_cyc_per_smp);
     if (fclk_act(clk) == 0U) { uart_puts(" warn=clkoff"); }
     uart_nl();
     return 0;
@@ -1893,7 +2037,7 @@ static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
     uart_nl();
 
     /* fshw 打**实测值**（main 里 fs_meas_prime 已经量过一次），和 STAT 同源；
-     * 理论值 fclk/312 由 STAT 的 fs= 负责，别在这里重复。
+     * fs= 由 STAT 负责（也按同一个实测 fclk 现算），别在这里重复。
      * banner 提前之后 fs_meas_prime() 还没跑，所以这里只能先打 UNREAD，
      * 实测值由 banner_post() 补在启动流程末尾。 */
     uart_puts("# READY boot fshw=");
@@ -1904,10 +2048,10 @@ static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
     uart_nl();
 }
 
-/* 家务：实测 fshw、连续出帧、邮箱空提示、看门狗。全按毫秒节拍做，不忙等。 */
+/* 家务：实测 fshw/fclk、连续出帧、邮箱空提示、看门狗。全按毫秒节拍做，不忙等。 */
 static void housekeeping(void)
 {
-    fs_meas_poll();          /* 实测 fshw：≥200 ms 窗口 / 500 ms 节流 / 不阻塞 */
+    fs_meas_poll();          /* 实测 fshw/fclk：≥500 ms 窗口 / 600 ms 节流 / 不阻塞 */
 
     if (g_prod != 0U) {
         /* 限速：包络 40 ms（≈22 fps），全速档让 UART 的阻塞自然限速 */
@@ -1949,6 +2093,117 @@ void port_fault(u32 type, u32 dfsr, u32 dfar, u32 pc)
     for (;;) {                       /* 停住：让 JTAG 能看到现场 */
         PS_WR(A9_WDT_BASE + A9_WDT_LOAD_OFST, SCOPE_WDT_LOAD);
     }
+}
+
+/* =============================================================================
+ * 13b. 开机脚本通道（2026-11-29）
+ * -----------------------------------------------------------------------------
+ * 为什么需要：JTAG 无法 halt 运行中的 A9（`dow`/`mwr` 被
+ *   "Cannot halt processor core" 拒掉），而邮箱 g_jtag_* 又在 .bss、开机即被
+ *   清 0 —— 于是"一次上电跑一批命令"以前根本做不到。
+ * 做法：`dow` 之后、`con` 之前（核停在复位）由 xsdb 把脚本写进 OCM 固定地址
+ *   （scope_v1.h §4b），本函数在 banner 之后、轮询循环之前消费一次。
+ *
+ * 输出格式（**给 diag/accept.py --transport replay 吃的**）：
+ *     [<CMD>]            每条命令执行前的原样回显（replay 按这个分节）
+ *     ...
+ *     [SCRIPT END <n>]   n = 实际执行的命令条数
+ *
+ * 边界：len 越界 / 正文末尾没有 NUL / 条数 >64 / 单条 >= SCOPE_LINE_MAX，
+ *   一律当作"没有脚本"——只打一行 `# SCRIPT bad hdr`，一条命令都不跑。
+ *   半截脚本比不跑更难查，所以先整段校验，再执行。
+ * ============================================================================= */
+
+/* 从脚本窗口取一个字节：OCM 按字节可寻址，这里统一"按字读 + 移位"——
+ * host 假内存只有字数组，而 addr & ~3 在两边都天然对齐。 */
+static u8 script_rd8(u32 addr)
+{
+    u32 sh = (addr & 3U) * 8U;
+
+    return (u8)((script_rd32(addr & ~3U) >> sh) & 0xFFU);
+}
+
+/* 返回：无。没有脚本（magic 不匹配）时静默返回。
+ * ★ magic 无论好坏都清 0：脚本是"一次上电的消费品"，热重启不该重放；
+ *   坏头时已经留了一行提示，配合 tools/mb_script.py 打印的写入字数足够定位。 */
+static void boot_script_run(void)
+{
+    u32 magic, len, i, n = 0U;
+    char cmd[SCOPE_LINE_MAX];
+    int bad = 0;
+
+    magic = script_rd32(SCOPE_SCRIPT_ADDR);
+    if (magic != SCOPE_SCRIPT_MAGIC) { return; }          /* 没预置：静默 */
+
+    len = script_rd32(SCOPE_SCRIPT_LEN_ADDR);
+    if ((len == 0U) || (len > SCOPE_SCRIPT_MAX_LEN)) {
+        bad = 1;                                          /* 长度越界 */
+    } else if (script_rd8(SCOPE_SCRIPT_BODY_ADDR + len - 1U) != 0U) {
+        bad = 1;                                          /* 正文没有 NUL 结尾 */
+    }
+
+    /* 整段预校验：命令条数 / 单条长度。不通过就一条都不执行。 */
+    if (bad == 0) {
+        u32 cnt = 0U;
+
+        i = 0U;
+        while (i < len) {
+            u32 nbytes = 0U;
+
+            while ((i < len) && (script_rd8(SCOPE_SCRIPT_BODY_ADDR + i) != 0U)) {
+                i++;
+                nbytes++;
+            }
+            if (i >= len) { bad = 1; break; }             /* 理论走不到，防御 */
+            if (nbytes >= SCOPE_LINE_MAX) { bad = 1; break; }   /* 装不进一行 */
+            if (nbytes != 0U) {
+                cnt++;
+                if (cnt > SCOPE_SCRIPT_MAX_CMDS) { bad = 1; break; }
+            }
+            i++;                                          /* 跳过这一条的 NUL */
+        }
+    }
+
+    script_wr32(SCOPE_SCRIPT_ADDR, 0U);                   /* 消费掉，热重启不重跑 */
+
+    if (bad != 0) {
+        uart_puts("# SCRIPT bad hdr");
+        uart_nl();
+        return;
+    }
+
+    i = 0U;
+    while (i < len) {
+        u32 k = 0U;
+
+        while ((i < len) && (script_rd8(SCOPE_SCRIPT_BODY_ADDR + i) != 0U)) {
+            if (k < (SCOPE_LINE_MAX - 1U)) {
+                cmd[k++] = (char)script_rd8(SCOPE_SCRIPT_BODY_ADDR + i);
+            }
+            i++;
+        }
+        cmd[k] = '\0';
+        i++;                                              /* 跳过 NUL */
+        while ((k != 0U) && ((cmd[k - 1U] == '\r') || (cmd[k - 1U] == '\n'))) {
+            cmd[--k] = '\0';                              /* 行尾 CR/LF 不算正文 */
+        }
+        if (k == 0U) { continue; }                        /* 空条目：跳过 */
+
+        /* 原样回显：replay 传输就是按 [CMD] 分节的（见 diag/accept.py）。 */
+        uart_nl();
+        uart_putc('[');
+        uart_puts(cmd);
+        uart_putc(']');
+        uart_nl();
+        (void)scope_exec_line(cmd);                       /* 与 JTAG 邮箱同一入口 */
+        n++;
+    }
+
+    uart_nl();
+    uart_puts("[SCRIPT END ");
+    uart_put_u32(n);
+    uart_puts("]");
+    uart_nl();
 }
 
 #ifndef SCOPE_HOST_TEST
@@ -2007,13 +2262,18 @@ int main(void)
      *   放到测量窗口之后就等于把刚测到的速率清掉。 */
     acq_start_clean();
 
-    /* 先用一个 200 ms 窗口把 fshw 真的量出来（只此一次）：这样第一条 STAT
-     * 报的就是实测值，而不是 0 或"fclk/312 的常量"。硬件不可信时
+    /* 先用一个 500 ms 窗口把 fshw/fclk 真的量出来（只此一次）：这样第一条
+     * STAT 报的就是实测值，而不是 0 或"fclk/312 的常量"。硬件不可信时
      * fs_meas_poll 会立刻判坏并返回，不会为坏板子卡住开机。 */
     fs_meas_prime();
 
     magic = mmio_rd(IDX_MAGIC);
     banner_post(magic);
+
+    /* ★ 任务 C：开机脚本。位置就在 banner 之后、进轮询循环之前 —— 这样
+     * "一次上电跑一批命令"的输出紧跟在 banner 后面，且 [CMD] 分节完整，
+     * diag/accept.py --transport replay 可以直接吃这份日志。 */
+    boot_script_run();
 
     g_last_hint_ms  = g_ms;
     g_last_frame_ms = g_ms;
@@ -2053,6 +2313,20 @@ static int hcheck(const char *what, int cond)
     return 1;
 }
 
+/* host 自测专用：把字节写进假 OCM 的脚本窗口（假内存是字数组，这里做字节合并）。 */
+static void hscript_write(u32 off, const char *bytes, u32 n)
+{
+    u32 i;
+
+    for (i = 0U; i < n; i++) {
+        u32 addr = SCOPE_SCRIPT_BODY_ADDR + off + i;
+        u32 sh   = (addr & 3U) * 8U;
+        u32 w    = script_rd32(addr & ~3U);
+
+        script_wr32(addr & ~3U, (w & ~(0xFFU << sh)) | (((u32)(u8)bytes[i]) << sh));
+    }
+}
+
 int main(void)
 {
     int bad = 0;
@@ -2076,7 +2350,8 @@ int main(void)
     bad += hcheck("VER reply", strstr(g_out, "# VER fw=") != NULL);
     bad += hcheck("VER triple", strstr(g_out, "bit=") && strstr(g_out, "xdc="));
 
-    /* STAT：字段顺序不变；fshw 现在是**实测值**，刚上电还没量过 ⇒ 0 且 fsbad=1。
+    /* STAT：字段顺序不变；fshw 现在是**实测值**，host 上没有时间基 ⇒ prime 量不到
+     * ⇒ 0 且 fsbad=1，fclk 退回兜底常量 36,111,110（不是"新位流实测值"）。
      * "测出来是 115740"那一半在后面的「实测采样率」块里断言（那才是真判据）。 */
     hsend("STAT");
     bad += hcheck("STAT fields", strstr(g_out, "fclk=36111110")
@@ -2217,10 +2492,12 @@ int main(void)
     }
 
     /* =========================================================================
-     * 实测采样率（任务 A）：fshw= 必须**真的**从 idx40 差分算出来。
-     * 假 MMIO 的 idx40 是"每次转换 +1"（与 FIFO 满/POP 无关），但 host 上没有
-     * 时间基，转换由测试显式驱动 ⇒ 这里直接给计数器赋值来模拟"200 ms 内产生了
-     * 23148 个样本"，期望 23148 × 1000 / 200 = 115740（= fclk/312）。
+     * 实测采样率（任务 A）：fshw= 必须**真的**从 idx40 差分算出来，fclk= 必须
+     * **真的**从 idx42 差分算出来。假 MMIO 的 idx40 是"每次转换 +1"（与 FIFO
+     * 满/POP 无关），但 host 上没有时间基，转换由测试显式驱动 ⇒ 这里直接给
+     * 计数器赋值来模拟"500 ms 里进来 57,870 次转换、idx42 涨 57,870×312 拍"：
+     *   57,870 × 1000 / 500 = 115,740 Sa/s
+     *   57,870 × 312 / 500 = 36,110,880 Hz（每样本 312.00 拍）
      * ★ 窗口里**不再抽干 FIFO**（2026-11-29）：所以这里也不需要先把 FIFO 清空，
      *   清空只是让 STAT 的 dbg= 看起来干净。抽干/不抽干都不该影响 115740。
      * ====================================================================== */
@@ -2238,11 +2515,16 @@ int main(void)
 
         fs_meas_poll();                  /* 开窗口（起点 cnt=0，起点 g_ms） */
         for (i = 0U; i < (SCOPE_LOOPS_PER_MS * SCOPE_FS_WIN_MS); i++) {
-            tick_poll();                 /* 兜底时基：60 圈 = 1 ms ⇒ 正好推进 200 ms */
+            tick_poll();                 /* 兜底时基：60 圈 = 1 ms ⇒ 正好推进窗口 */
         }
-        g_mm[IDX_ADC_CNT] = 23148U;      /* 200 ms 里真的写进 FIFO 23148 个样本 */
+        /* 窗口（SCOPE_FS_WIN_MS）里真的进来 57,870 次转换 ⇒ 115,740 Sa/s；
+         * idx42 同步涨 57,870 × 312 拍 ⇒ 实测 fclk = 36,110,880、每样本 312.00 拍。 */
+        g_mm[IDX_ADC_CNT]   = 57870U;
+        g_mm[IDX_PL_CYCCNT] = 57870U * 312U;
         fs_meas_poll();                  /* 关窗口并算 fshw */
         bad += hcheck("fshw measured 115740", g_fshw_meas == 115740U);
+        bad += hcheck("fclk measured 36110880", g_fclk_meas == 36110880U);
+        bad += hcheck("cycles per sample 312.00", g_cyc_per_smp == 31200U);
 
         hsend("STAT");
         bad += hcheck("STAT fshw from measurement",
@@ -2250,8 +2532,13 @@ int main(void)
         bad += hcheck("STAT no fsbad when measured ok",
                       strstr(g_out, "fsbad=") == NULL);
 
-        /* 偏差 >2% ⇒ fsbad=1：把 rate 改成 2（实测仍 115740，理论 57870），
-         * 顺带证明"实测 vs 理论"比的是**当前 rate** 下的理论值。 */
+        hsend("PLCLK");
+        bad += hcheck("PLCLK prints measured fclk + fps",
+                      strstr(g_out, "fclk_m=36110880") != NULL
+                      && strstr(g_out, "fps100=31200") != NULL);
+
+        /* 偏差 >2% ⇒ fsbad=1：把 rate 改成 2（fshw 仍 115740，但比值判据的阈值
+         * 变成 312 × 2 = 624.00 拍/样本），顺带证明判据按**当前 rate** 缩放。 */
         hsend("RATE 2");
         hsend("STAT");
         bad += hcheck("STAT fsbad on 2% mismatch",
@@ -2259,13 +2546,37 @@ int main(void)
                       && strstr(g_out, "fs=57870") != NULL
                       && strstr(g_out, "fsbad=1") != NULL);
         hsend("RATE 1");
+
+        /* 每样本拍数不对（ADC 真的按 343 拍转、而 fclk 同时变高）⇒ 比值判据必须抓到。
+         * 这条是"fshw == fclk/312"的直接体检：窗口/时基误差被比值抵消，剩下的
+         * 只有"ADC 到底几拍一个样本"这一件事。 */
+        {
+            u32 i;
+
+            for (i = 0U; i < (SCOPE_LOOPS_PER_MS * SCOPE_FS_PERIOD_MS); i++) {
+                tick_poll();
+            }
+            g_mm[IDX_ADC_CNT]   = 0U;        /* 起点归零，免得窗口起点带上次的余数 */
+            g_mm[IDX_PL_CYCCNT] = 0U;
+            fs_meas_poll();                  /* 开窗口（起点 0/0） */
+            for (i = 0U; i < (SCOPE_LOOPS_PER_MS * SCOPE_FS_WIN_MS); i++) {
+                tick_poll();
+            }
+            g_mm[IDX_ADC_CNT]   = 57870U;
+            g_mm[IDX_PL_CYCCNT] = 57870U * 343U;
+            fs_meas_poll();                  /* 关窗口 */
+            bad += hcheck("343 cycles/sample detected", g_cyc_per_smp == 34300U);
+            hsend("STAT");
+            bad += hcheck("STAT fsbad on 343 cycles",
+                          strstr(g_out, "fsbad=1") != NULL);
+        }
     }
 
     /* 计数字段恒定（PL 没配好）⇒ fshw=0 且 fsbad=1，不许假装正常 */
     {
         u32 i;
 
-        /* 先把 500 ms 节流等过去，才能开新窗口 */
+        /* 先把 600 ms 节流等过去，才能开新窗口 */
         for (i = 0U; i < (SCOPE_LOOPS_PER_MS * SCOPE_FS_PERIOD_MS); i++) {
             tick_poll();
         }
@@ -2283,7 +2594,7 @@ int main(void)
                       && strstr(g_out, "fsbad=1") != NULL);
     }
 
-    /* idx40 读回 0xFFFFFFFF（AXI 没响应）⇒ 开窗口时立刻判坏，不等 200 ms */
+    /* idx40 读回 0xFFFFFFFF（AXI 没响应）⇒ 开窗口时立刻判坏，不等窗口满 */
     {
         u32 i;
 
@@ -2326,7 +2637,8 @@ int main(void)
     hsend("PLCLK");
     bad += hcheck("PLCLK clkoff line", strstr(g_out,
                   "# PLCLK clk=0x00003c01 act=0 div0=1 div1=60 sel=0"
-                  " lvl=0x00000000 rst=0x00000000 warn=clkoff") != NULL);
+                  " lvl=0x00000000 rst=0x00000000 arm=0x00000000") != NULL);
+    bad += hcheck("PLCLK clkoff warn", strstr(g_out, " warn=clkoff") != NULL);
     bad += hcheck("PLCLK rc 0", g_last_rc == 0U);
 
     g_slcr[FPGA0_CLK_CTRL_OFST >> 2] = 0x01000121UL;   /* act=1 div0=33 div1=1 */
@@ -2403,6 +2715,78 @@ int main(void)
     fs_meas_prime();
     magic = mmio_rd(IDX_MAGIC);
     bad += hcheck("magic readable after banner", magic == SCOPE_RTL_MAGIC);
+
+    /* =========================================================================
+     * 开机脚本通道（2026-11-29）：往假 OCM 0x1F000 预置 "STAT\0PLCHK\0"，
+     * 走固件 main() 里同一个 boot_script_run()，断言：
+     *   (a) 每条命令前有 [CMD] 回显（replay 靠它分节）；
+     *   (b) 末尾有 [SCRIPT END 2]（n = 实际执行条数）；
+     *   (c) magic 被清零（热重启不重跑）。
+     * ====================================================================== */
+    {
+        static const char body[] = "STAT\0PLCHK\0";   /* 末尾 NUL = 结束符 */
+        u32 nbytes = (u32)(sizeof(body) - 1U);
+        u32 i;
+
+        for (i = 0U; i < ARRAY_LEN(g_host_script); i++) { g_host_script[i] = 0U; }
+        hscript_write(0U, body, nbytes);
+        script_wr32(SCOPE_SCRIPT_LEN_ADDR, nbytes);
+        script_wr32(SCOPE_SCRIPT_ADDR, SCOPE_SCRIPT_MAGIC);
+
+        host_out_reset();
+        boot_script_run();
+        bad += hcheck("script echo [STAT]", strstr(g_out, "[STAT]") != NULL);
+        bad += hcheck("script echo [PLCHK]", strstr(g_out, "[PLCHK]") != NULL);
+        bad += hcheck("script STAT reply", strstr(g_out, "# STAT fclk=") != NULL);
+        bad += hcheck("script end marker", strstr(g_out, "[SCRIPT END 2]") != NULL);
+        bad += hcheck("script magic cleared", script_rd32(SCOPE_SCRIPT_ADDR) == 0U);
+
+        /* 没有脚本（magic 不匹配）必须完全静默：不能刷提示、不能执行 */
+        host_out_reset();
+        boot_script_run();
+        bad += hcheck("no script -> silent", g_out_len == 0U);
+
+        /* 坏头 1/4：len=0 越界 ⇒ 一条都不执行，只打一行提示；magic 照常消费 */
+        script_wr32(SCOPE_SCRIPT_LEN_ADDR, 0U);
+        script_wr32(SCOPE_SCRIPT_ADDR, SCOPE_SCRIPT_MAGIC);
+        host_out_reset();
+        boot_script_run();
+        bad += hcheck("script bad hdr: len=0", strstr(g_out, "# SCRIPT bad hdr") != NULL);
+        bad += hcheck("script bad hdr runs nothing", strstr(g_out, "[STAT]") == NULL);
+        bad += hcheck("script bad hdr magic cleared", script_rd32(SCOPE_SCRIPT_ADDR) == 0U);
+
+        /* 坏头 2/4：len 超上限（3001） */
+        script_wr32(SCOPE_SCRIPT_LEN_ADDR, SCOPE_SCRIPT_MAX_LEN + 1U);
+        script_wr32(SCOPE_SCRIPT_ADDR, SCOPE_SCRIPT_MAGIC);
+        host_out_reset();
+        boot_script_run();
+        bad += hcheck("script bad hdr: len > 3000",
+                      strstr(g_out, "# SCRIPT bad hdr") != NULL);
+
+        /* 坏头 3/4：正文最后一个字节不是 NUL（len=4 的 "STAT"） */
+        hscript_write(0U, "STAT", 4U);
+        script_wr32(SCOPE_SCRIPT_LEN_ADDR, 4U);
+        script_wr32(SCOPE_SCRIPT_ADDR, SCOPE_SCRIPT_MAGIC);
+        host_out_reset();
+        boot_script_run();
+        bad += hcheck("script bad hdr: no NUL tail",
+                      strstr(g_out, "# SCRIPT bad hdr") != NULL);
+
+        /* 坏头 4/4：65 条命令（上限 64） */
+        {
+            char many[2U * 65U];
+            u32 m;
+
+            for (m = 0U; m < 65U; m++) { many[2U * m] = 'A'; many[2U * m + 1U] = '\0'; }
+            hscript_write(0U, many, (u32)sizeof(many));
+        }
+        script_wr32(SCOPE_SCRIPT_LEN_ADDR, (u32)(2U * 65U));
+        script_wr32(SCOPE_SCRIPT_ADDR, SCOPE_SCRIPT_MAGIC);
+        host_out_reset();
+        boot_script_run();
+        bad += hcheck("script bad hdr: >64 cmds",
+                      strstr(g_out, "# SCRIPT bad hdr") != NULL);
+    }
 
     housekeeping();
 

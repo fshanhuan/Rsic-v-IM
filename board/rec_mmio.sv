@@ -384,6 +384,27 @@ module rec_mmio (
         end
     end
 
+    /* ---------------------- idx42 PL_CYCCNT（2026-11-29 新增）----------------------
+     * 一句话：**fclk 的绝对频率只能靠它量**。
+     * 为什么需要：固件里的 SCOPE_FCLK_HZ 一直是常量 36,111,110（来自丢失项目的
+     * 实测值），而"FCLK0 源 PLL ÷ 除数"反推并不唯一 —— 拿常量去除 312 再跟实测
+     * fshw 比，比的其实是"常量对不对"，不是"PL 到底在按什么时钟跑"。
+     * 这颗计数器是**自由运行**的 fclk 拍数：PS 读两次、用 Global Timer 卡时间，
+     * fclk = Δcyc/Δt 就是实测值；再拿 Δcyc/ΔADC_CNT 就是**每个样本的真实拍数**
+     * （设计意图 312，见 SPEC H1）。两者都是纯增量，读多少次都不改任何行为。
+     * 复位只跟 rst 走（GCTL.RESET 不清它 —— 那清的是采集状态，不是时钟域计数器），
+     * 32 位在 32.9 MHz 下 130 s 回绕，测量窗口远小于它。
+     * 11-22 的 idx42 是 disp_commit（显示层，v1 整体裁掉了），故本版可安全征用。
+     * ---------------------------------------------------------------------- */
+    logic [31:0] cyc_cnt;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cyc_cnt <= 32'd0;
+        end else begin
+            cyc_cnt <= cyc_cnt + 32'd1;
+        end
+    end
+
     /* --------------------- v1 裁剪：被删外设的输出全部钉 0 ---------------------
      * 端口为了"与 11-22 逐位一致"而保留（板级顶层不用改），但 v1 不再驱动：
      *   I2C         h_scl_oe h_sda_oe a_scl_oe a_sda_oe      （开漏 oe，钉 0 = 不驱动总线）
@@ -446,6 +467,9 @@ module rec_mmio (
             6'd37: rd_adc = {21'b0, adc_level};
             6'd40: rd_adc = adc_cnt;
             6'd41: rd_adc = {16'b0, adc_last};
+            /* idx42 PL_CYCCNT：自由运行的 fclk 拍数（纯增量读，无副作用）。
+             * 32 位在 32.9 MHz 下 130 s 回绕 —— 测量窗口别开到分钟级。 */
+            6'd42: rd_adc = cyc_cnt;
             6'd45: rd_adc = {30'b0, trig_above, trig_fired};
             6'd46: rd_adc = trig_cnt;
             /* v1 采集引擎（2026-11-29）。CSV 上 47/48/49 标 readback=N，
