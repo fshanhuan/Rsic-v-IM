@@ -4,7 +4,7 @@
 """`accept.py --transport raw` 的离线自检：造一份**合成**抓包，把传输和判据真跑一遍。
 
 为什么需要这个文件：`RawCaptureTransport`（accept.py 里的第五种传输）吃的是
-`tools/fl2.py` 抓下来的真实串口字节流——文本行与 FMT-1 二进制帧混在一起：
+`tools/capture.py` 抓下来的真实串口字节流——文本行与 FMT-1 二进制帧混在一起：
 
     cap_<stamp>.bin  = 串口上收到的原始字节
     cap_<stamp>.txt  = 首行 `# SCAP bytes= secs= tbin= cmds= com=`，后面是同一串字节按
@@ -121,7 +121,7 @@ def _sec(name, body=b""):
 
 
 def write_capture(root, stem, raw, secs=SECS, tbin=TBIN, bytes_field=None):
-    """写一对 fl2.py 形状的抓包文件（.bin 原始字节 + .txt 首行元数据/解码文本）。"""
+    """写一对 tools/capture.py 形状的抓包文件（.bin 原始字节 + .txt 首行元数据/解码文本）。"""
     bin_path = os.path.join(root, stem + ".bin")
     txt_path = os.path.join(root, stem + ".txt")
     with open(bin_path, "wb") as f:

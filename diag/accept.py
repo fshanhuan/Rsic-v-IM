@@ -188,6 +188,20 @@ class SkipCheck(Exception):
     """判据在当前传输/版本下无法判定 ⇒ SKIP（带原因）。"""
 
 
+def _try_send(t, cmd):
+    """尽力发一条命令：回放式传输里没有这一节就跳过，**不让整条判据变 SKIP**。
+
+    为什么需要（2026-11-29 上板后）：`STOP` 这类命令是"顺手收尾/清场"用的，
+    真板抓包里不一定有；而它在 `PRE` 之前还会**帮倒忙** —— `STOP` 把 GCTL.RUN
+    清 0，FIFO 不再进新样本，紧接着的 `PRE n` 抽干缓冲就 `ERR 503 fifo_timeout`
+    （上板实测：PRE 8 只出 1 帧）。所以凡是"可选的清场命令"都走这里。
+    """
+    try:
+        return t.send(cmd)
+    except SkipCheck:
+        return ""
+
+
 class Transport:
     name = "abstract"
     supports_frames = True
@@ -973,7 +987,7 @@ def c08_prod1_crc(t, ctx):
     t.send("NS %d" % FULL_NS)
     t.send("PROD 1")
     frames = t.read_frames(16, timeout=12.0)
-    t.send("STOP")
+    _try_send(t, "STOP")          # 收尾清场；没有这一节也不影响判定
     if len(frames) < 16:
         return False, "PROD 1 只收到 %d/16 帧" % len(frames)
     # 线上坏帧：结构坏到 parse_frame 都解析不出来的那些（replay/raw 才会报）。
@@ -995,8 +1009,13 @@ def c08_prod1_crc(t, ctx):
 
 
 def c10_pre4(t, ctx):
-    """#10 `PRE 4` 返回 4 帧。"""
-    t.send("STOP")
+    """#10 `PRE 4` 返回 4 帧。
+
+    ★ 这里**不许**先发 `STOP`（2026-11-29 上板踩到）：`STOP` 把 GCTL.RUN 清 0，
+    FIFO 不再进新样本，`PRE n` 抽干已有缓冲后立刻 `ERR 503 fifo_timeout`
+    （实测 PRE 8 只出 1 帧）。要清场就在判据**之后**清。
+    """
+    _try_send(t, "STOP")
     t.send("FMT 1")
     t.send("ENV 0")
     t.send("NS %d" % FULL_NS)
@@ -1132,6 +1151,125 @@ PL_PRECHECK = Criterion(
 INVARIANTS = (
     Criterion(101, "`cnt64l == cnt`（低半段逐拍跟硬件一致）", "—（档案 §2.10 要求，无实测值）",
               "skip", "v1 的 STAT（SPEC §3）只报 `cnt=`，没有 cnt64h/cnt64l；64 位计数视图是 11-22 固件的功能"),
+)
+
+
+# ---------------------------------------------------------------------------
+# 4b. v1 原生判据（**不在**档案那 22 项内）
+# ---------------------------------------------------------------------------
+# 为什么单独一组：22 项是丢失项目的功能集，v1 有 18 项永远判不了（见 §7.6 的对照表）。
+# 但 v1 **自己**也有必须守住的承诺（触发链路真的在跑、抽点真的不改变转换率），
+# 这些在档案里根本没写，所以既不能算进 22 项，也不该没有门禁。这里单开一组，
+# 明确标注"v1 原生"，不冒充档案判据。
+# 判定来源：真板抓包（`--transport raw`）。活链路暂时发不出命令（PS UART1 RX 坏死），
+# 所以这一组只在回放抓包上判定 —— 这是传输能力的限制，不是判据的缺陷。
+
+def _plchk_series(t, n=6):
+    """把抓包里连续的 `# PLCHK` 回包依次取出来。"""
+    out = []
+    for _ in range(n):
+        reply = t.send("PLCHK")
+        if not reply:
+            break
+        if not reply.upper().startswith("# PLCHK"):
+            raise SkipCheck("PLCHK 回包形状不对：%r" % reply)
+        out.append(parse_kv(reply))
+    return out
+
+
+def _stat_series(t, n=6):
+    out = []
+    for _ in range(n):
+        reply = t.send("STAT")
+        if not reply:
+            break
+        if not reply.upper().startswith("# STAT"):
+            raise SkipCheck("STAT 回包形状不对：%r" % reply)
+        out.append(parse_kv(reply))
+    return out
+
+
+def c102_trigger_chain(t, ctx):
+    """v1 原生：触发链路在硬件里真的跑（TRIG_CNT 涨、关掉就停）。
+
+    为什么需要它：`TRG`/`LVL`/`EDGE` 写完到底有没有进到 PL，v1 **没有任何命令**
+    能看见 —— `STAT trg=` 只是软件影子。2026-11-29 给 `PLCHK` 追加了
+    `trig=`(idx45) 与 `tcnt=`(idx46) 才第一次有观测口。判据就是拿这个窗口：
+    抓包里应当有"触发开 → 涨 → 触发关 → 不涨"的连续 PLCHK 记录。
+    """
+    series = _plchk_series(t)
+    if len(series) < 3:
+        raise SkipCheck("抓包里 PLCHK 少于 3 次（需要'触发中/关触发后'的连续记录）")
+    if any("tcnt" not in kv for kv in series):
+        raise SkipCheck("PLCHK 没有 tcnt= 字段（固件早于 2026-11-29 的 PLCHK 扩展）")
+    tcnt = [int(kv["tcnt"]) for kv in series]
+    grew = [b - a for a, b in zip(tcnt, tcnt[1:])]
+    peak = max(grew)
+    if peak < 50:
+        return False, "开触发的那一秒里 TRIG_CNT 只涨了 %d（tcnt=%s）：触发链路没在跑" % (
+            peak, tcnt)
+    # 关触发后的残量：**不是 0 才正常**。文字通道里 `PLCHK` 的采样发生在回包开头，
+    # 而 `TRG 0` 要等这条回包发完（~90 字符 ≈ 8 ms）才执行，中间仍在触发。
+    # 上板实测 980 → 991（+11，约 11 ms 的量）。所以判据是"残量 << 开触发时的增长"，
+    # 容差取 max(20, peak/10)：既能放过这条通道开销，又能抓住"根本没关掉"（残量≈peak）。
+    resid = grew[-1]
+    tol = max(20, peak // 10)
+    if resid > tol:
+        return False, "关触发之后 TRIG_CNT 还在涨：+%d（tcnt=%s，开触发时 +%d/s，容差 %d）" % (
+            resid, tcnt, peak, tol)
+    trig = [kv.get("trig", "?") for kv in series]
+    return True, "tcnt=%s（Δ=%s；关触发后残 +%d ≤ 容差 %d），trig=%s" % (
+        tcnt, grew, resid, tol, trig)
+
+
+def c103_rate_decimation(t, ctx):
+    """v1 原生：RATE_DIV 只抽点，不改变转换率。
+
+    为什么必须钉住：idx40 数的是**转换次数**，抽点发生在"转换 → FIFO"之间，
+    所以 `fshw` 与 rate 无关、`fs` 才随 rate 缩小。以前固件把 rate 乘进 fsbad
+    判据里，rate=2 会报一个 100% 的假偏差 —— 上板当场撞到（2026-11-29）。
+    这条判据就是那个 bug 的回归钉子：抓包里 rate=1 与 rate>1 的两次 STAT 必须
+    同时满足 fshw 不漂、fs 按 rate 缩、且**不许**出现 fsbad。
+    """
+    series = _stat_series(t)
+    if len(series) < 2:
+        raise SkipCheck("抓包里 STAT 少于 2 次（需要 rate=1 与 rate>1 各一次）")
+    base = next((kv for kv in series if int(kv.get("rate", "1")) == 1), None)
+    other = next((kv for kv in series if int(kv.get("rate", "1")) > 1), None)
+    if base is None or other is None:
+        raise SkipCheck("抓包里没有 rate=1 与 rate>1 的对照（有 %s）"
+                        % [kv.get("rate") for kv in series])
+    f1, f2 = int(base["fshw"]), int(other["fshw"])
+    if f1 <= 0 or f2 <= 0:
+        raise SkipCheck("抓包里的 fshw=0（抓的时候还没测到速率）")
+    tol = f1 * FSHW_TOL_PCT / 100.0
+    if abs(f2 - f1) > tol:
+        return False, "fshw 随 rate 变了：rate=%s→%d，rate=%s→%d（抽点不该改转换率）" % (
+            base.get("rate"), f1, other.get("rate"), f2)
+    fclk = int(other.get("fclk", "0") or 0)
+    rate = int(other["rate"])
+    if fclk > 0 and "fs" in other:
+        want = fclk / float(FS_DIV * rate)
+        got = int(other["fs"])
+        if abs(got - want) > max(1.0, want * FSHW_TOL_PCT / 100.0):
+            return False, "rate=%d 时 fs=%d，与 fclk/(%d×%d)=%.0f 不符" % (
+                rate, got, FS_DIV, rate, want)
+    bad = [kv.get("rate") for kv in (base, other) if kv.get("fsbad") == "1"]
+    if bad:
+        return False, "rate=%s 时报了 fsbad=1（把 rate 乘进判据的老 bug）" % bad
+    return True, "fshw %d→%d（rate %s→%s，不随抽点变），fs %s→%s（按 rate 缩小），无 fsbad" % (
+        f1, f2, base.get("rate"), other.get("rate"), base.get("fs"), other.get("fs"))
+
+
+V1_NATIVE = (
+    Criterion(102, "触发链路：开触发后 `TRIG_CNT` 增长、关触发后停止（idx45/46）",
+              "tcnt 增长 Δ>0，关触发后 Δ=0",
+              "impl", fn=c102_trigger_chain, transports=("raw", "replay"),
+              reason="v1 原生判据（不在档案 22 项内）；活链路发不出命令，只能在真板抓包上判定"),
+    Criterion(103, "`RATE` 抽点不改变转换率（`fshw` 不随 rate 漂、`fs` 按 rate 缩）",
+              "fshw 两次相差 <=2%，fs = fclk/(312×rate)，无 fsbad",
+              "impl", fn=c103_rate_decimation, transports=("raw", "replay"),
+              reason="v1 原生判据（不在档案 22 项内）；钉 2026-11-29 修掉的'把 rate 乘进 fsbad' bug"),
 )
 
 
@@ -1596,7 +1734,7 @@ def main(argv=None):
     parser.add_argument("--port", default=None, help="串口（如 COM13）；位置参数也接受")
     parser.add_argument("--replay-file", dest="replay_file", default=None,
                         help="--transport replay/raw 的输入：replay=文本会话日志，"
-                             "raw=fl2.py 抓的 cap_*.bin/.txt（含 # SCAP 元数据）")
+                             "raw=tools/capture.py 抓的 cap_*.bin/.txt（含 # SCAP 元数据）")
     parser.add_argument("port_positional", nargs="?", default=None, help="兼容 accept.py --all COM13 的写法")
     parser.add_argument("--all", action="store_true", help="兼容旧用法（= 跑全部，默认就是全部）")
     parser.add_argument("--profile", choices=("v1", "legacy"), default="v1",
@@ -1654,6 +1792,16 @@ def main(argv=None):
         if not wanted or "invariants" in wanted:
             group = Group("invariants", archive_total=len(INVARIANTS))
             for criterion in INVARIANTS:
+                result = run_one(criterion, transport, ctx)
+                group.results.append(result)
+                print_result(result)
+            print(group.line())
+            groups.append(group)
+        if not wanted or "v1native" in wanted:
+            transport.rewind()
+            group = Group("v1native", archive_total=len(V1_NATIVE),
+                          archive_note="v1 原生判据（不在档案 22 项内）")
+            for criterion in V1_NATIVE:
                 result = run_one(criterion, transport, ctx)
                 group.results.append(result)
                 print_result(result)

@@ -6,7 +6,7 @@
 
 ## real_20261129_150312.{bin,txt}
 
-- 抓取时间：2026-11-29 15:03:12（`D:\work\probe\fl2.py --cap 8`）
+- 抓取时间/命令：2026-11-29 15:03:12，`python tools/capture.py --cap 8 --cmds "VER,PLCHK,PLCLK,PLCLK TICK 3000,STAT,CAP,FMT 1,ENV 0,NS 1024,PRE 4,STOP,PROD 1"`
 - 位流：`artifacts/core_c4/.../soc_min_wrapper.bit`（含 `idx42 PL_CYCCNT`）
 - 固件：`sw/build/v1/scope_v1.elf`（fw 0.1.1 / bit b0 / xdc v1）
 - 下发的命令（boot-script 窗口 `0x1F000` 预置，PS UART RX 是坏的，见 SPEC H2）：
@@ -34,9 +34,35 @@
 
 18 项 SKIP 的原因见 `accept.py` 的 `INLINE` 表（v1 没有 FFT/BODE/MEAS/AWG/软核/报警）。
 
+## real_20261129_153907.{bin,txt}
+
+- 抓取时间：2026-11-29 15:39:07（`python tools/capture.py --cap 10 --cmds "..."`）
+- 位流/固件：同上面的 core_c4 + `sw/build/v1/scope_v1.elf`（含 `PLCHK` 的
+  `pair=/trig=/tcnt=` 扩展与 `PLCLK TICK` 结账修复）
+- 下发命令：`PLCHK, CAP, LVL 2560, TRG 1 R, PLCLK TICK 1000, PLCHK, TRG 0,
+  PLCLK TICK 1000, PLCHK, RATE 2, PLCLK TICK 1000, STAT, RATE 1,
+  PLCLK TICK 1000, STAT, FMT 1, ENV 0, NS 1024, PRE 4, PROD 1`
+- 它比夹具 A 多出来的东西：**触发开/关各一次停留**（`tcnt` 0→980→991）、
+  **rate 2 与 rate 1 各一条 `STAT`**、以及尾部的 4+24 帧二进制。
+
+复现（`10 PASS / 109 SKIP / 0 FAIL`，比夹具 A 多 #102/#103 两条 v1 原生判据）：
+
+```
+<python> diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_153907.txt
+```
+
+| 判据 | 结论 | 证据 |
+|---|---|---|
+| #102 触发链路 | PASS | `tcnt` 0→980（1 s，R 沿）→991（关触发后残 +11 ms 量级，≤ 容差） |
+| #103 RATE 抽点 | PASS | `fshw` 116424→116424（rate 1→2），`fs` 116425→58212，无 fsbad |
+
+> 夹具 A 里**没有**触发/RATE 段，所以那两条在 A 上是 SKIP —— CI 会对两份夹具
+> 分别断言（A: `8 PASS` + ids `0,3,7,8,10`；B: `10 PASS` + ids 追加 `102,103`），
+> 这样"新判据悄悄变成 FAIL"会红。
+
 ## 换一份抓包要注意
 
 1. `.bin` 与 `.txt` 必须**同名**（`accept.py` 用 `.txt` 找 `.bin`，或直接用 `.bin`）。
 2. 没有 `# SCAP` 首行的抓包仍然可以判 #0/#3/#8/#10，但 #7 会 SKIP（没有主机时基）。
-3. 串口抓包**会丢开头**：读取线程在 `con` 之前就开启（`fl2.py` 的做法），
+3. 串口抓包**会丢开头**：读取线程在 `con` 之前就开启（`tools/capture.py` 的做法），
    否则 banner 与最先几条命令会丢。
