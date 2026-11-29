@@ -140,3 +140,20 @@
   是错的 —— 那只是把越界方向从上翻到下，样本仍旧全部落在窗外。唯一的清法是
   `LVL` 重装（固件顺手写一次 ALM_CTL.clr）。#17 的判据形状因此是
   `alm=1 -> 一次 LVL 重装 -> 之后某行 alm=0`，而不是「清掉之后再也不能报警」。
+
+## real_20261129_235014.{bin,txt}
+
+- 位流：`artifacts/core_e4/soc_min_wrapper.bit`（软核桥）
+- 命令：`VER,PLCHK,PLCLK,STAT,FEATX,RVLOAD,STAT,FEATX,NS 1024,AWG 29106 128 128 tri,MEAS,PRE 4,STAT`
+- 结论：**12 PASS / 107 SKIP / 0 FAIL**，点亮 #1 #19 #20 #22。
+- 关键行：`STAT ... rv=0x53434f50 plseq=95 featver=0x46540000`，然后
+  `RVLOAD words=145 cnt=145 featver=0x46540001 magic=0x53434f50 hann=1`，
+  再 `STAT ... plseq=366 featver=0x46540001` —— 新程序真的在跑。
+
+## real_20261130_003117.{bin,txt}
+
+- 位流：同 `core_e4`；固件是**含陈旧帧修复**的那一版（commit `0e86f57`）。
+- 命令：三档 `AWG 29106 / 1000 / 2000`，每档 `PLCLK TICK 300` + `PRE 4`，**全程没有 `MEAS` 冲管**。
+- 结论：**11 PASS / 108 SKIP / 0 FAIL**，点亮 #10 #11 #12 #13 #101。
+- 它的意义：同样的脚本在修复前会有**一帧是上一种状态的平线**（10 PASS + 1 FAIL）；
+  现在 12 帧全是新状态 => 这是 `fifo_flush_stale()` 的**上板回归证据**，门禁第 22 项钉着它。
