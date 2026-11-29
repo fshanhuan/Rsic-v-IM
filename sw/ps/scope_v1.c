@@ -704,7 +704,7 @@ static void fs_meas_poll(void)
         g_cyc_per_smp = 0U;
         g_fs_bad    = 1U;
     } else {
-        /* 32 位计数 10.3 h 会回绕（docs 记着），回绕时按 2^32 补一圈 */
+        /* 32 位计数 ≈10.25 h 会回绕（@116,424 Sa/s；docs 记着），回绕时按 2^32 补一圈 */
         dcnt = (cnt > g_fs_win_cnt)
              ? ((u64)(cnt - g_fs_win_cnt))
              : (((u64)0x100000000ULL - (u64)g_fs_win_cnt) + (u64)cnt);
@@ -733,12 +733,16 @@ static void fs_meas_poll(void)
 
 /* 1 = fshw 不可信 ⇒ STAT 追加 `fsbad=1`。
  * 判据分两条，**优先用比值**：
- *   ① 有新位流（idx42 读得到、窗口里涨了）⇒ 比**每样本拍数** dcyc/dcnt 与 312。
+ *   ① 有新位流（idx42 读得到、窗口里涨了）⇒ 比**每转换拍数** dcyc/dcnt 与 312。
  *      这是 "fshw == fclk/312" 的比值形式：两个计数**同一个窗口**里采的，
  *      时基偏 5% 也一起偏，比值不受影响 —— 它只回答"ADC 到底按不按 312 拍转"。
- *   ② 老位流没有 idx42 ⇒ 退回绝对比较：fshw vs fclk/(312*rate)，fclk 用兜底常量。
- * 用**当前 rate**：idx48(RATE_DIV) 的抽点只改"哪些转换入 FIFO"、不改转换率，
- * 所以理论值是 fclk/312/rate（抽点生效时 fshw 也应落在 1/rate 上）。 */
+ *   ② 老位流没有 idx42 ⇒ 退回绝对比较：fshw vs fclk/312，fclk 用兜底常量。
+ * ★ **不许把 rate 乘进判据**（2026-11-29 上板后改）：idx40 数的是**转换次数**，
+ *   RATE_DIV 的抽点发生在"转换 → 入 FIFO"之间，只改每帧收几个样本，**不改转换率**。
+ *   所以 `fshw` 永远应该等于 `fclk/312`，与 rate 无关；把 rate 乘进去会在 rate>1
+ *   时报一个 100% 的假偏差（上板 RATE 2 就会看到 fsbad=1，其实一切正常）。
+ *   真正随 rate 变的是 `STAT fs=`（抽取后的**有效**采样率 = fclk/312/rate），
+ *   两者本来就该不同，这不是异常。 */
 static int fs_meas_bad(void)
 {
     u32 th;
@@ -747,13 +751,14 @@ static int fs_meas_bad(void)
     if ((g_fs_bad != 0U) || (g_fshw_meas == 0U)) { return 1; }
 
     if ((g_fclk_meas != 0U) && (g_cyc_per_smp != 0U)) {
-        u32 want = (u32)(SCOPE_FS_DEN * (u32)g_rate * 100ULL);   /* 31200 * rate */
+        u32 want = (u32)(SCOPE_FS_DEN * 100ULL);   /* 31200 = 312.00 拍/转换 */
         u64 d = (g_cyc_per_smp > want) ? (u64)(g_cyc_per_smp - want)
                                        : (u64)(want - g_cyc_per_smp);
         return ((d * 100ULL) > ((u64)want * (u64)SCOPE_FS_TOL_PCT)) ? 1 : 0;
     }
 
-    th = (u32)SCOPE_FS_OF(g_rate);
+    /* 老位流：没有 idx42，只能比绝对速率（同样不乘 rate，理由同上） */
+    th = (u32)SCOPE_FS_HW;
     if (th == 0U) { return 1; }
     diff = (u64)((g_fshw_meas > th) ? (g_fshw_meas - th) : (th - g_fshw_meas));
     return ((diff * 100ULL) > ((u64)th * (u64)SCOPE_FS_TOL_PCT)) ? 1 : 0;
@@ -1755,7 +1760,7 @@ static int fn_awg(int argc, char **argv)
  *   全是垃圾，打出来只会误导）。 */
 static int fn_plchk(int argc, char **argv)
 {
-    u32 id, ver, cnt, st, lvl;
+    u32 id, ver, cnt, st, lvl, pair, tst, tcnt;
 
     (void)argc;
     (void)argv;
@@ -1775,6 +1780,18 @@ static int fn_plchk(int argc, char **argv)
     cnt = mmio_rd(IDX_ADC_CNT);
     st  = mmio_rd(IDX_ADC_ST);
     lvl = mmio_rd(IDX_ADC_LVL);
+    /* idx58 ADC_PAIR = {8'b0, dac_byte_eff[7:0], adc_last[7:0]}：一次读同时拿到
+     * "DAC 侧硬件眼里的字节"和"最新一次转换的低 8 位"。加这条是因为**没有别的
+     * 读通路**能观测 DAC 写有没有真的到硬件 —— H6 说 PS 变体的 dac_byte_eff
+     * 硬接 0xFF、H4 说 REC_DDS≠0 时硬件接管，这两条以前只能靠读文档相信。
+     * 追加在行尾（前缀不变），PC 侧按名字取值，不会破坏既有判据。 */
+    pair = mmio_rd(IDX_ADC_PAIR);
+    /* 触发状态 (idx45 bit0=fired bit1=above) 与触发计数 (idx46)。
+     * 加这两项是因为**没有任何命令读得到它们** —— `STAT trg=` 打的是软件影子
+     * （"触发开没开"），不是硬件"到底触发过没有"。不读 idx45/46 就没法验收
+     * 触发链路（LVL/TRG/EDGE 写完到底有没有生效）。都追加在行尾。 */
+    tst  = mmio_rd(IDX_TRIG_ST);
+    tcnt = mmio_rd(IDX_TRIG_CNT);
 
     uart_puts("# PLCHK id=");
     uart_put_hex(id);
@@ -1787,6 +1804,12 @@ static int fn_plchk(int argc, char **argv)
     uart_put_hex(st);
     uart_puts(" lvl=");
     uart_put_u32(lvl);
+    uart_puts(" pair=");
+    uart_put_hex(pair);
+    uart_puts(" trig=");
+    uart_put_hex(tst);
+    uart_puts(" tcnt=");
+    uart_put_u32(tcnt);
     uart_nl();
     return 0;
 }
@@ -1828,6 +1851,12 @@ static int fn_plclk(int argc, char **argv)
         if (want < 50U)    { want = 50U; }
         if (want > 8000U)  { want = 8000U; }
 
+        /* ★ 先把攒下的账结平再取窗口起点：`g_ms` 只在 tick_poll() 里前进，
+         *   如果前一跳命令是 CAP/PRE（一起发几百毫秒的串口数据），这段时间
+         *   的账还挂着；不结算的话下面第一次 tick_poll 会把它们一次性加进
+         *   g_ms，窗口立刻"看起来已经过了 450 ms"—— 上板实测"等 1000 ms
+         *   只等了 553 ms"就是这么来的（docs/上板记录_v1.md §7.7）。 */
+        tick_poll();
         ms0 = g_ms;
         gt0 = gt_read();
         uart_puts("# PLCLK TICK begin ms=");
@@ -2195,6 +2224,13 @@ static void boot_script_run(void)
         uart_puts(cmd);
         uart_putc(']');
         uart_nl();
+        /* ★ 先喂一拍节拍再执行：`g_ms` 只在 `tick_poll()` 里前进，而长命令
+         *   （`CAP` 发 5 KB 要 ~450 ms、`PRE`/`PROD` 更久）期间没人喂它。
+         *   不补这一拍的话，下一个 `PLCLK TICK <ms>` 的**第一**次 tick_poll 会把
+         *   攒下的几百毫秒一次性补进 g_ms，于是"等 1000 ms"实际只等了 553 ms
+         *   （上板 2026-11-29 实测，见 docs/上板记录_v1.md §7.7）。
+         *   这里补一拍把账先结平，`TICK` 的窗口才是真窗口。 */
+        tick_poll();
         (void)scope_exec_line(cmd);                       /* 与 JTAG 邮箱同一入口 */
         n++;
     }
@@ -2537,14 +2573,15 @@ int main(void)
                       strstr(g_out, "fclk_m=36110880") != NULL
                       && strstr(g_out, "fps100=31200") != NULL);
 
-        /* 偏差 >2% ⇒ fsbad=1：把 rate 改成 2（fshw 仍 115740，但比值判据的阈值
-         * 变成 312 × 2 = 624.00 拍/样本），顺带证明判据按**当前 rate** 缩放。 */
+        /* RATE_DIV 只改"每帧收几个样本"，不改转换率 ⇒ `fshw` 必须原地不动、
+         * `fs` 按 rate 缩小、而且**不许**因此报 fsbad（2026-11-29 上板后改：
+         * 以前把 rate 乘进比值判据，rate=2 时报了一个 100% 的假偏差）。 */
         hsend("RATE 2");
         hsend("STAT");
-        bad += hcheck("STAT fsbad on 2% mismatch",
+        bad += hcheck("STAT rate 2: fs halves, fshw unchanged",
                       strstr(g_out, "fshw=115740") != NULL
-                      && strstr(g_out, "fs=57870") != NULL
-                      && strstr(g_out, "fsbad=1") != NULL);
+                      && strstr(g_out, "fs=57870") != NULL);
+        bad += hcheck("STAT no fsbad at rate 2", strstr(g_out, "fsbad=") == NULL);
         hsend("RATE 1");
 
         /* 每样本拍数不对（ADC 真的按 343 拍转、而 fclk 同时变高）⇒ 比值判据必须抓到。
@@ -2619,6 +2656,19 @@ int main(void)
                   strstr(g_out, "cnt=") != NULL
                   && strstr(g_out, "st=0x") != NULL
                   && strstr(g_out, "lvl=") != NULL);
+    /* idx58 的 pair= 是 H4/H6 唯一的观测口（DAC 字节 + 最新样本低 8 位）；
+     * idx45/46 的 trig=/tcnt= 是触发链路唯一的观测口。 */
+    g_mm[IDX_ADC_PAIR] = 0x00FF1234UL;
+    g_mm[IDX_TRIG_ST]  = 3U;
+    g_mm[IDX_TRIG_CNT] = 12345U;
+    hsend("PLCHK");
+    bad += hcheck("PLCHK pair field", strstr(g_out, " pair=0x00ff1234") != NULL);
+    bad += hcheck("PLCHK trig fields",
+                  strstr(g_out, " trig=0x00000003") != NULL
+                  && strstr(g_out, " tcnt=12345") != NULL);
+    g_mm[IDX_ADC_PAIR] = 0U;
+    g_mm[IDX_TRIG_ST]  = 0U;
+    g_mm[IDX_TRIG_CNT] = 0U;
     bad += hcheck("PLCHK rc 0", g_last_rc == 0U);
 
     g_mm[IDX_SYS_ID] = 0xDEADBEEFUL;     /* 魔术错 = PL 不是 v1 / 根本没起来 */

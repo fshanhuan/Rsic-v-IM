@@ -78,7 +78,7 @@ typedef signed int         s32;
  *   37 / 0x94  ADC_LVL    R    -           Y  [10:0] FIFO 现有样本数
  *   38 / 0x98  ADC_CTL    W    0x00000001  N  bit0 en bit1 clr_ovf bit2 pop；★H3
  *   39 / 0x9C  ADC_CH     W    0x0000161B  N  {ch1_en[15] ch1[14:8] ch0[6:0]}；★H5
- *   40 / 0xA0  ADC_CNT    R    -           Y  32 位累计样本数（10.3 h 回绕）
+ *   40 / 0xA0  ADC_CNT    R    -           Y  32 位累计转换数（≈10.25 h 回绕 @116,424 Sa/s）
  *   41 / 0xA4  ADC_LAST   R    -           Y  {16'h0, adc_last}（FIFO 满也更新）
  *   42 / 0xA8  PL_CYCCNT  R    -           Y  自由运行 FCLK0 拍数（32 位）：
  *                                             读两次测 fclk；Δcyc/Δidx40 = 每样本拍数
