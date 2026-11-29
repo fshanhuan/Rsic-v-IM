@@ -231,6 +231,16 @@ Invoke-Check -Name 'jtag_shell --dry-run' -Exe $python.Path -SkipReason $pythonS
                  '--mb-len', '0x681c', '--mb-req', '0x6818', '--dry-run') `
     -Expect '(?s)0x00006820 0x54415453.*0x0000681C 0x00000004.*0x00006818 0x00000001' `
     -ExpectWhat 'payload, then len=4, then req=1 (that order)'
+# live_capture.py drives the mailbox and writes a .bin/.txt pair that accept.py
+# can eat as --transport raw.  The marker it writes is HOST-generated ("[STAT]"
+# before each reply) -- the firmware only prints that in boot_script_run(), not
+# on the mailbox path -- and `src=mailbox` is what tells accept.py that criterion
+# #7 (console throughput) is not measurable on this capture.
+Invoke-Check -Name 'live_capture --dry-run' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\live_capture.py', '--cmds', 'STAT', '--mb-line', '0x6820',
+                 '--mb-len', '0x681c', '--mb-req', '0x6818', '--dry-run') `
+    -Expect '(?s)# SCAP bytes=0 secs=0\.000 tbin=0\.000 com=COM13 src=mailbox cmds=STAT' `
+    -ExpectWhat 'a parseable SCAP first line tagged src=mailbox'
 Invoke-Check -Name 'accept --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('diag\accept.py', '--selftest')
 Invoke-Check -Name 'accept --transport fake' -Exe $python.Path -SkipReason $pythonSkip `

@@ -8,6 +8,7 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 | `board_flash.py` | 上板：ps7_init + xsdb 烧 bit + dow elf + con，等 UART banner | xsdb（仅真烧）、pyserial（仅 banner） | `--selftest` |
 | `jtag_cmd.py` | 经 JTAG 邮箱下发**一条**命令（地址从 banner 抓） | xsdb、pyserial（仅 `--from-banner`） | `--dry` |
 | `jtag_shell.py` | 经 JTAG 邮箱**连续**下发（一个常驻 xsdb，串口常开；`--stdin` 即交互式）。实板验证：A9 不停、不重烧、不改固件 | xsdb、pyserial | `--dry-run` |
+| `live_capture.py` | 经 JTAG 邮箱跑一批命令，产出 `accept.py --transport raw` 能吃的 `.bin/.txt`（`src=mailbox` 标记让 #7 吞吐自动 SKIP） | xsdb、pyserial | `--dry-run` |
 | `protocol.py` | 三档协议编解码（纯标准库，被上面两个 import） | 无 | 无参数运行即自测 |
 | `README.md` | 本文件 | — | — |
 

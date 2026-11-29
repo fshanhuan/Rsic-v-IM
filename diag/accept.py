@@ -721,6 +721,10 @@ class RawCaptureTransport(Transport):
         # c08/c10 必须看它：只数好帧会把"线上夹着坏帧"判成 PASS。
         self.window_errors = 0
         self.window_error_msgs = []
+        # link_stats() 返回 None 时的**具体**理由（None = 没理由，即"没有元数据"）。
+        # 为什么单独一个字段：#7 的 SKIP 理由必须能区分"没记元数据"和"记了但这条
+        # 通道不该量速率"，否则读日志的人会以为抓包脚本又漏写了。
+        self.stats_skip_reason = None
 
     def _text(self, lo, hi):
         blob = self.raw[lo:hi]
@@ -797,7 +801,17 @@ class RawCaptureTransport(Transport):
             尾部的 `[STOP]`/`[PROD 1]` 回显是文本，混进来会把吞吐抬高）；
           · 时长 = `secs - tbin`（主机墙钟，抓包脚本记的），`tbin=0` 也合法
             （第一帧就在抓包起点）；只有 `secs<=0` 或与 `tbin` 矛盾时才判"没有元数据"。
+          · **`src=mailbox` 的抓包不算吞吐**：那条通道（`tools/live_capture.py`）
+            每条命令之间要等 300 ms 静默判定，墙钟里大部分是主机间隔而不是 UART
+            带宽，算出来的 KB/s 是主机的速度不是链路的。这类抓包让 #7 SKIP，并把
+            理由带出去（`stats_skip_reason`），而不是给一个虚低的数去判 FAIL。
         """
+        if (self.meta.get("src") or "").strip().lower() == "mailbox":
+            self.stats_skip_reason = (
+                "这份抓包是**邮箱通道**（src=mailbox）抓的：主机每 300 ms 静默判定才发下一条命令，"
+                "墙钟里大部分是主机间隔而不是 UART 带宽。吞吐要在 boot-script 连续出帧的抓包里量"
+                "（`tools/capture.py` 那种），邮箱抓包只判内容不判速率")
+            return None
         secs = float(self.meta.get("secs", "0") or 0)
         if secs <= 0:
             return None
@@ -1049,7 +1063,8 @@ def c07_throughput(t, ctx):
     if callable(stats):
         kbps = stats()
         if kbps is None:
-            raise SkipCheck("这份 raw 抓包没有 # SCAP 元数据（抓包脚本未记录 bytes/secs/tbin）")
+            raise SkipCheck(getattr(t, "stats_skip_reason", None)
+                            or "这份 raw 抓包没有 # SCAP 元数据（抓包脚本未记录 bytes/secs/tbin）")
         if kbps < THROUGHPUT_FLOOR_KBPS:
             return False, "%.2f KB/s，低于 %.1f KB/s" % (kbps, THROUGHPUT_FLOOR_KBPS)
         return True, "%.2f KB/s（原始抓包：二进制段字节数 ÷ 主机墙钟，下限 %.1f KB/s）" % (
