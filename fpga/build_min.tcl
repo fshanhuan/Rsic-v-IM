@@ -31,11 +31,17 @@
 #   # 真记录仪顶层（rtl/ 全 + board/ 依赖集，BD 里换成 board_top_ps_rec 的 IP）
 #   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset core
 #
+#   # ★ 对照实验（2026-11-29 加）：同 core 的源文件，但**不打包 IP**。
+#   #   BD 里只有 PS7 + 互连，两个 M 口用 make_bd_intf_pins_external 导出成顶层口；
+#   #   RTL 由 fpga/top_mod.sv 在 BD 之外直接例化，扁平 AXI 信号手工对连。
+#   #   用途：把"IP 打包/接口推断可能有问题"与"RTL/AXI 本身"分开。
+#   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset mod
+#
 #   # 诊断位流：PS7 + 互连 + **原厂 axi_gpio**（不加任何本仓 RTL，综合最快）
 #   vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset gpio -stage bit
 #
 # 参数（全部可选，`-tclargs` 后按顺序给）：
-#   -srcset axil|core|all|gpio   源文件集合（默认 axil；见 §1 的说明）
+#   -srcset axil|core|mod|all|gpio  源文件集合（默认 axil；见 §1 的说明）
 #   -stage  bd|synth|impl|bit   跑到哪一步（默认 bit）
 #   -top    <module>        被包成 IP 的 RTL 顶层（默认 board_top_ps_rec；
 #                           `-srcset axil` 时实际用的是 axil_slave，见 §1）
@@ -95,6 +101,8 @@ for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
             puts "                  \[-out <dir>\] \[-xdc <file>\] \[-bdname <name>\]"
             puts "  -srcset axil  只加 board/axil_slave.sv（默认，首次综合最快）"
             puts "  -srcset core  rtl/*.sv 全部 + board/*.sv 全部（排除 tb_*.sv / rec_mmio_11-22.sv / MDU.sv）"
+            puts "  -srcset mod   对照实验：源文件同 core，但**不打包 IP**；BD 导出 M00_AXI_0/M01_AXI_0，"
+            puts "                RTL 由 fpga/top_mod.sv 在 BD 外例化（验证\"IP 打包是否有问题\"）"
             puts "  -srcset all   rtl/ + board/ 全部（最慢，找东西时用）"
             puts "  -srcset gpio  纯诊断：BD 里只放 PS7 + axi_ic + 原厂 axi_gpio（无 RTL、不打包 IP）"
             puts "  -stage  bd    只建工程 + BD + validate（不综合）"
@@ -103,7 +111,7 @@ for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
         default { error "未知参数 '$_a'（-help 看用法）" }
     }
 }
-foreach {_n _v _ok} [list -srcset $SRCSET [expr {$SRCSET in {axil core all gpio}}] \
+foreach {_n _v _ok} [list -srcset $SRCSET [expr {$SRCSET in {axil core mod all gpio}}] \
                           -stage  $STAGE  [expr {$STAGE  in {bd synth impl bit}}]] {
     if {!$_ok} { error "参数 $_n 的值 '$_v' 不合法（见 -help）" }
 }
@@ -156,6 +164,11 @@ puts "================================================================"
 #          `para.sv` / `soc_map.sv` 是 include-only（带 `ifndef` 守卫），这里也照
 #          glob 一并加进去：守卫保证重复 `include` 是空操作，代价只是多解析一次。
 #   all  : rtl/ + board/ 全部 .sv（找东西/对照用；不是上板路径）。
+#   mod  : 与 core **同一份源文件**（同一段 glob/排除逻辑），差别只在
+#          §3/§5.5：**不打包 IP**。BD 只到 AXI 边界（PS7 + 互连 + 两个导出的
+#          M 口），RTL 由 `fpga/top_mod.sv` 在 BD 之外例化，扁平 AXI 信号手工对连。
+#          这是"IP 打包是否引入问题"的对照实验 —— 位流能出、时序能过，就说明
+#          core 分支若上板异常，嫌疑不在 RTL 的 AXI 端口本身。
 # =============================================================================
 set RTL_CORE [list \
     "$RTL_DIR/myCPU.sv" "$RTL_DIR/IFU.sv" "$RTL_DIR/ICache.sv" \
@@ -191,7 +204,8 @@ switch -- $SRCSET {
         set NO_IP_PACK 0
         set SLV_NAME   "slave_0"
     }
-    core {
+    core -
+    mod {
         # ★★ 2026-11-29 修正：**不再手工数清单**。
         #   上一版手工列了 13 个 board 文件，漏掉 board/reset_sync.sv，综合直接
         #   [Synth 8-439] module 'reset_sync' not found（board_top 例化了它），
@@ -229,6 +243,22 @@ switch -- $SRCSET {
         set N_AXI_SLV  2
         set NO_IP_PACK 0
         set SLV_NAME   "slave_0"
+        if {$SRCSET eq "mod"} {
+            # ★★ `mod` = core 的对照实验（2026-11-29 加）：**源文件完全相同**，
+            #   只把"§3 打包 IP + §5.5 例化 IP cell"换成"BD 不挂从口、两个 M 口导出成
+            #   顶层接口口，RTL 在 BD 外由 fpga/top_mod.sv 直接例化"。
+            #   为什么要这样分：`create_bd_cell -type module` 只能把 RTL 变成一堆离散
+            #   pin，而 BD 互连只认 interface；Tcl 里没有把离散 pin 打组成 AXI 接口的
+            #   官方途径（那是 GUI 的 Create Interface Pin，或 ipx::infer_bus_interfaces
+            #   —— 也就是 core 分支在做的 IP 打包）。所以"绕过 IP 打包"的正确做法是
+            #   **让 BD 在 AXI 边界上结束**：导出 M00_AXI_0/M01_AXI_0 两个 AXI4-Lite
+            #   接口口，wrapper 会把它们摊成扁平信号，top_mod.sv 再把同名信号接到
+            #   board_top_ps_rec 的 s_axil_* / s_axil_mmio_*。
+            set NO_IP_PACK 1
+            set N_AXI_SLV  0          ;# BD 里没有从口 cell
+            set SLV_NAME   "board_top_ps_rec"
+            set PACK_TOP   ""
+        }
     }
     all {
         set SRC_LIST   [concat $RTL_CORE [glob -nocomplain "$BRD_DIR/*.sv"]]
@@ -281,7 +311,7 @@ foreach _d [list $OUT $SRC_DIR] { file mkdir $_d }
 # prog.hex：core/all 模式下 board_top 的 IROM_INIT 默认要读它。
 #   抄 build_project_ila.tcl 的做法：拷到工程自己的源目录，让工程自包含、可搬走。
 #   ★ gpio 模式没有任何 RTL，也就没有 IROM，不需要它。
-if {$SRCSET in {core all}} {
+if {$SRCSET in {core all mod}} {
     set _hex [file join $ROOT prog.hex]
     if {[file exists $_hex]} {
         file copy -force $_hex [file join $SRC_DIR prog.hex]
@@ -399,7 +429,11 @@ foreach _bi [ipx::get_bus_interfaces * -of_objects $_core] {
 }
 close_project
 } else {
-    puts "==> \[3\] 跳过 IP 打包（-srcset $SRCSET：从口用原厂 axi_gpio，没有本仓 RTL 要打包）"
+    if {$SRCSET eq "mod"} {
+        puts "==> \[3\] 跳过 IP 打包（-srcset mod：BD 不挂从口，RTL 由 fpga/top_mod.sv 在 BD 外例化）"
+    } else {
+        puts "==> \[3\] 跳过 IP 打包（-srcset $SRCSET：从口用原厂 axi_gpio，没有本仓 RTL 要打包）"
+    }
 }
 
 # =============================================================================
@@ -432,6 +466,18 @@ if {[llength $SRC_LIST]} {
     }
 } else {
     puts "==> 源文件: 0 个（-srcset $SRCSET，工程里只有 BD）"
+}
+# 4.2b mod 模式：顶层 fpga/top_mod.sv（BD wrapper + BD 外直接例化的 RTL）
+#   ★ 它不在 rtl/ board/ 的 glob 里（只属于 mod 分支），所以单独加；`prog.hex`
+#     的 include_dirs/工程源照旧（与 core 完全同一条路径，变量不变）。
+if {$SRCSET eq "mod"} {
+    set MOD_TOP_FILE [file join $FPGA_DIR top_mod.sv]
+    if {![file exists $MOD_TOP_FILE]} {
+        error "mod 模式缺顶层文件：$MOD_TOP_FILE"
+    }
+    add_files -norecurse [list $MOD_TOP_FILE]
+    catch { set_property file_type SystemVerilog [get_files -quiet top_mod.sv] }
+    puts "==> mod 顶层源: $MOD_TOP_FILE"
 }
 set_property include_dirs [list $RTL_DIR $SRC_DIR] [current_fileset]
 if {[file exists [file join $SRC_DIR prog.hex]]} {
@@ -616,6 +662,13 @@ if {$SRCSET eq "gpio"} {
         puts "  GPIO $_k = $_got   (want $_v)"
     }
     puts "==> 从口 cell = $SLV_NAME   IP = [get_property VLNV $_slv]"
+} elseif {$SRCSET eq "mod"} {
+    # ---- 5.5 mod：BD 里**不放从口** ----
+    #   对照实验的全部差别就在这里 + §3：core 把 board_top_ps_rec 包成 IP 再例化，
+    #   mod 让 BD 停在 AXI 边界上，RTL 由 fpga/top_mod.sv 在 BD 外直接例化。
+    #   代价：BD 无法替我们做端口宽度/协议检查，连接错误要到综合/时序阶段才暴露；
+    #   收益：完全不经过 ipx::infer_bus_interfaces，能单独验证"IP 打包"这一环。
+    puts "==> 从口：BD 内不例化（mod 模式，AXI 口在 §5.7 导出给 top_mod.sv）"
 } else {
     # ---- 5.5 从口：把打包好的 IP 放进来 ----
     #   TODO(未验证)：VLNV 的 vendor/library/name/version 必须与 §3 打包时一致；
@@ -652,12 +705,15 @@ for {set _m 0} {$_m < $NUM_MI} {incr _m} {
 }
 #   3) 从口的时钟：打包时把 $CLK_PORT 认成了 clock 接口 ⇒ 在 BD 里是**pin**，
 #      用 get_bd_pins 连（不是 intf）。名字对不上时打印人话，别闷着报 "no objects matched"。
-if {[catch {
-    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
-                   [get_bd_pins $SLV_NAME/$CLK_PORT]
-} _msg]} {
-    puts "WARN: 从口时钟口 $SLV_NAME/$CLK_PORT 连不上：$_msg"
-    puts "      ↑ 说明 IP 打包时 \$CLK_PORT 没被认成 clock 接口，回 §3 的 IP 接口自检看日志"
+#      mod 模式没有从口 cell（$N_AXI_SLV=0），整段跳过；它的时钟由 §5.6b 导出到顶层。
+if {$N_AXI_SLV > 0} {
+    if {[catch {
+        connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] \
+                       [get_bd_pins $SLV_NAME/$CLK_PORT]
+    } _msg]} {
+        puts "WARN: 从口时钟口 $SLV_NAME/$CLK_PORT 连不上：$_msg"
+        puts "      ↑ 说明 IP 打包时 \$CLK_PORT 没被认成 clock 接口，回 §3 的 IP 接口自检看日志"
+    }
 }
 #   4) 复位：PS 的 FCLK_RESET0_N → 同步器；同步器两个输出都来自**同一个**源
 connect_bd_net [get_bd_pins processing_system7_0/FCLK_RESET0_N] \
@@ -669,11 +725,31 @@ for {set _m 0} {$_m < $NUM_MI} {incr _m} {
     connect_bd_net [get_bd_pins rst_ps7/interconnect_aresetn] \
                    [get_bd_pins axi_ic/M0${_m}_ARESETN]
 }
-if {[catch {
-    connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn] \
-                   [get_bd_pins $SLV_NAME/$RST_PORT]
-} _msg]} {
-    puts "WARN: 从口复位口 $SLV_NAME/$RST_PORT 连不上：$_msg"
+if {$N_AXI_SLV > 0} {
+    if {[catch {
+        connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn] \
+                       [get_bd_pins $SLV_NAME/$RST_PORT]
+    } _msg]} {
+        puts "WARN: 从口复位口 $SLV_NAME/$RST_PORT 连不上：$_msg"
+    }
+}
+
+# ---- 5.6b mod：把时钟/复位也导出成顶层口（top_mod.sv 要拿它们驱动 RTL）----
+#   ★ 为什么不能用 make_bd_pins_external：那两个 pin 已经连在 BD 内部网络上，
+#     该命令只处理**未连接**的 pin。这里用"建端口 + connect_bd_net 把端口接到
+#     已有网络"的写法（connect_bd_net 会把新对象并入同一个 net）。
+#   ★ AXI 接口口的时钟关联靠这两个口：M00_AXI_0/M01_AXI_0 的 FREQ_HZ 由互连
+#     ACLK 的网络推导，validate 时若报 freqs 不一致，改的是这里的 FREQ_HZ。
+if {$SRCSET eq "mod"} {
+    create_bd_port -dir O -type clk FCLK_CLK0
+    catch { set_property CONFIG.FREQ_HZ [expr {int($FCLK_MHZ * 1000000)}] \
+                [get_bd_ports FCLK_CLK0] }
+    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_ports FCLK_CLK0]
+
+    create_bd_port -dir O -type rst periph_resetn
+    catch { set_property CONFIG.POLARITY ACTIVE_LOW [get_bd_ports periph_resetn] }
+    connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn] [get_bd_ports periph_resetn]
+    puts "==> mod 导出：FCLK_CLK0（$FCLK_MHZ MHz）+ peripheral_aresetn → 顶层端口"
 }
 
 # ---- 5.7 AXI 连线：PS(M_AXI_GP0, AXI3) **直连** 互连 → 从口 ----
@@ -683,6 +759,70 @@ if {[catch {
 #     手工 axi_protocol_converter。
 connect_bd_intf_net [get_bd_intf_pins processing_system7_0/M_AXI_GP0] \
                     [get_bd_intf_pins axi_ic/S00_AXI]
+
+if {$SRCSET eq "mod"} {
+# ---- 5.7b mod：AXI4→AXI4-Lite 显式转换 + 导出顶层接口口 ----
+#   ★ 为什么必须多加两个 axi_protocol_converter（2025.2 实测后的结论）：
+#     互连的 MI 口在**没有从端**时是 **AXI4**（导出后 wrapper 里是
+#     araddr/arburst/arcache/arid/arlen/arlock/arqos/arregion/arsize + rlast/wlast
+#     一整套，共 40 根），而 board_top_ps_rec 的 s_axil_* 是 AXI4-Lite（19 根），
+#     逐根对不上。core 分支之所以能把 MI 直接连到 IP 的 s_axil，是因为互连发现
+#     从端是 AXI4-Lite 后**自己插了转换级**（PG059）；mod 把从端挪出了 BD，互连
+#     推不出 Lite，所以这里显式放两个 pc（SI=AXI4、MI=AXI4LITE），与互连内部
+#     会做的事等价，只是把位置写明了。
+#   ★ 这不是 §5.3 禁掉的那个手工转换器：那根在 **SI 侧**（PS↔互连，AXI3→AXI4），
+#     理由是"互连自己能推出来"；这里在 **MI 侧**、对端是 BD 外的 Lite 从口，
+#     互连推不出来，必须显式转换。
+#   ★ 导出后 wrapper 把接口摊成扁平信号（M00_AXI_0_awaddr / _awvalid / ...）；
+#     `fpga/top_mod.sv` 接的就是这些信号，RTL 的 s_axil_* 不经过任何 IP 封装。
+foreach {_cell _ic_port _want} {axi_pc_m00 M00_AXI M00_AXI_0 \
+                                axi_pc_m01 M01_AXI M01_AXI_0} {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:axi_protocol_converter:2.1 $_cell
+    set_property -dict [list \
+        CONFIG.SI_PROTOCOL      {AXI4} \
+        CONFIG.MI_PROTOCOL      {AXI4LITE} \
+        CONFIG.TRANSLATION_MODE {2} \
+    ] [get_bd_cells $_cell]
+    connect_bd_intf_net [get_bd_intf_pins axi_ic/$_ic_port] [get_bd_intf_pins $_cell/S_AXI]
+    # 时钟/复位与互连同源（同一根 FCLK_CLK0 / interconnect_aresetn）
+    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_pins $_cell/aclk]
+    connect_bd_net [get_bd_pins rst_ps7/interconnect_aresetn] [get_bd_pins $_cell/aresetn]
+
+    # 导出 M_AXI（已经是 AXI4-Lite），并把新出现的口改名成 top_mod.sv 约定的名字。
+    #   ★ 不猜默认名：pc 的 pin 也叫 M_AXI，两个 cell 会撞名（M_AXI / M_AXI_0），
+    #     `get_bd_intf_ports -of_objects` 在本版对 pin 不生效 ⇒ 用"导出前后差集"找。
+    set _before [list]
+    foreach _p [get_bd_intf_ports -quiet] { lappend _before [get_property NAME $_p] }
+    make_bd_intf_pins_external [get_bd_intf_pins $_cell/M_AXI]
+    set _newp ""
+    foreach _p [get_bd_intf_ports -quiet] {
+        if {[lsearch -exact $_before [get_property NAME $_p]] < 0} { set _newp $_p }
+    }
+    if {$_newp eq ""} { error "$_cell/M_AXI 导出后找不到新出现的外部接口口" }
+    set _old [get_property NAME $_newp]
+    if {$_old ne $_want} { set_property name $_want $_newp }
+    puts "==> $_cell：axi_ic/$_ic_port → S_AXI，M_AXI（Lite）→ 外部口 $_want（$_old）"
+}
+foreach _p [get_bd_intf_ports] {
+    set _pv ""
+    catch { set _pv [get_property VLNV $_p] }
+    puts "  外部接口口 [get_property NAME $_p]  mode=[get_property MODE $_p]  vlnv=$_pv"
+}
+#   ★ 外部 AXI 口必须声明时钟域，否则 validate 直接报错（2025.2 实测）：
+#     [BD 41-2559] 接口口没关联到任何时钟口；
+#     [BD 41-237]  外部口默认 FREQ_HZ=100000000，与 axi_ic 的 36363636 不一致。
+#   做法：把 §5.6b 导出的 FCLK_CLK0 口声明成这两个口的关联时钟（ASSOCIATED_BUSIF），
+#   并把两个外部口的 FREQ_HZ 改成与 PS 一致的 36363636。
+#   ★ 这里的 FREQ_HZ 是**元数据**（只影响 validate/文档，不进硬件）；真正的时钟
+#     还是同一根 FCLK_CLK0 网络 —— top_mod.sv 把它同时给了 BD 和 RTL。
+set _freq_hz [expr {int($FCLK_MHZ * 1000000)}]
+foreach _p {M00_AXI_0 M01_AXI_0} {
+    set_property CONFIG.FREQ_HZ $_freq_hz [get_bd_intf_ports $_p]
+}
+set_property CONFIG.ASSOCIATED_BUSIF "M00_AXI_0:M01_AXI_0" [get_bd_ports FCLK_CLK0]
+puts "==> 外部口时钟域：FREQ_HZ=$_freq_hz，ASSOCIATED_BUSIF=M00_AXI_0:M01_AXI_0 → FCLK_CLK0"
+puts "==> mod：axi_ic M00/M01 → pc → 外部接口口 M00_AXI_0 / M01_AXI_0（BD 到此为止）"
+} else {
 
 # 找从口的 AXI4-Lite 接口（打包后名字可能是 S_AXIL / S_AXI，不硬编码）
 #   ★ 这也是"从口端口是否匹配"的判据：axil_slave 的 s_axil_* 端口组
@@ -733,6 +873,7 @@ if {$N_AXI_SLV == 1} {
     connect_bd_intf_net [get_bd_intf_pins axi_ic/M01_AXI] $_mmio_intf
     puts "==> M00 → [get_property NAME $_m00_intf]，M01 → [get_property NAME $_mmio_intf]"
 }
+}  ;# end of: if {$SRCSET eq "mod"} { ... } else { ... }
 
 # ---- 5.8 空壳的"简单总线"侧：用常量把 m_* 钉成"当拍授权 + 读回 0xDEADBEEF" ----
 #   只有 axil 模式需要（core 模式下 m_* 在 IP 内部已经连好）。
@@ -773,8 +914,8 @@ if {$SRCSET eq "axil"} {
         puts "WARN: 找不到 $SLV_NAME/gpio_io_i|gpio_io_o 引脚（GPIO 被当成接口了？）"
         puts "      ⇒ 没有回环：读回前请先写 GPIO_TRI(0x40010004)=0x00000000（全输出）"
     }
-} else {
-    # core 模式：板级侧端口（uart_rx）在 BD 里不引出，显式拉 0 免得被当浮空输入
+} elseif {$SRCSET in {core all}} {
+    # core/all 模式：板级侧端口（uart_rx）在 BD 里不引出，显式拉 0 免得被当浮空输入
     # TODO(未验证)：uart_rx 这种端口在 BD 里未连接时是否已被自动钉 0。
     catch {
         create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 const_zero
@@ -794,6 +935,43 @@ if {$SRCSET eq "axil"} {
 #   TODO(未验证)：addr_seg 的名字（Reg/reg0）随工具版本变，所以不硬编码名字，
 #     而是**按接口**取它的 memory map 段（`-of_objects <intf_pin>`）；
 #     取不到才退回按 cell 取（多从口时那会拿到第一个，容易配错窗，所以只当兜底）。
+if {$SRCSET eq "mod"} {
+    # mod：BD 里没有从口 cell，地址段挂在 §5.7b 导出的**外部接口口**上。
+    #   外部 slave 口在 memory map 里自带一个从段（名字通常是 `<port>/Reg`，
+    #   `assign_bd_address` 的 help 例子就是按 `/M02_AXI_0/Reg` 取它的），
+    #   用 create_bd_addr_seg 把它映射进 PS7 的 Data 地址空间即可。
+    #   ★ 不写死段名：先按接口口对象取，取不到再试 `<port>/Reg`，都取不到才报错。
+    set _ps_data [get_bd_addr_spaces processing_system7_0/Data]
+    set _map [list \
+        [list 0x40000000 64K M00_AXI_0 SEG_DRAM] \
+        [list 0x40010000 4K  M01_AXI_0 SEG_MMIO] ]
+    foreach _e $_map {
+        lassign $_e _off _rng _port _segname
+        set _p [get_bd_intf_ports $_port]
+        set _segs [get_bd_addr_segs -quiet -of_objects $_p]
+        if {[llength $_segs] == 0} {
+            catch { set _segs [get_bd_addr_segs -quiet "${_port}/Reg"] }
+        }
+        if {[llength $_segs] == 0} {
+            puts "WARN: 外部口 $_port 上取不到从段，先 assign_bd_address 生成再取"
+            catch { assign_bd_address -target_address_space $_ps_data $_p }
+            set _segs [get_bd_addr_segs -quiet -of_objects $_p]
+        }
+        if {[llength $_segs] == 0} {
+            puts "---- 已有地址段 ----"
+            foreach _s [get_bd_addr_segs -quiet] { puts "  SEG [get_property NAME $_s]" }
+            error "外部接口 $_port 没有地址段（BD 的 memory map 没生成）"
+        }
+        set _seg [lindex $_segs 0]
+        if {[catch {
+            create_bd_addr_seg -range $_rng -offset $_off $_ps_data $_seg $_segname
+        } _m]} {
+            puts "WARN: 直接建段失败（$_m），改用 assign_bd_address 自动分配后再改范围"
+            assign_bd_address -target_address_space $_ps_data -offset $_off -range $_rng $_seg
+        }
+        puts "  地址: $_segname  $_off  $_rng  → $_seg"
+    }
+} else {
 set _map [list]
 if {$SRCSET in {axil gpio}} {
     # gpio 与 axil 都只有一个从口，给一个 4 KB 窗：
@@ -821,6 +999,7 @@ foreach _e $_map {
         [get_bd_addr_spaces processing_system7_0/Data] $_seg $_segname
     puts "  地址: $_segname  $_off  $_rng  → $_seg"
 }
+}  ;# end of: if {$SRCSET eq "mod"} { ... } else { ... }（§5.9 地址）
 
 # ---- 5.10 校验 + 生成 ----
 #   顺序不能反：先 validate（便宜、错误定位准），再 save，再（可选）generate_target。
@@ -850,7 +1029,17 @@ if {[catch {dict get $_mw wrapper} _w1]} {
 }
 if {$_wrap eq "" || ![file exists $_wrap]} { error "make_wrapper 没给出 wrapper 文件：$_mw" }
 add_files -norecurse $_wrap
-set_property top [file rootname [file tail $_wrap]] [current_fileset]
+if {$SRCSET eq "mod"} {
+    # ★ mod：顶层是手写的 `fpga/top_mod.sv`（它例化 BD wrapper + board_top_ps_rec）。
+    #   名字写死成 soc_min_wrapper ⇒ -bdname 必须保持默认，否则给出人话而不是
+    #   让综合报 "module not found"。
+    if {$BD_NAME ne "soc_min"} {
+        error "mod 分支的 fpga/top_mod.sv 例化的是 soc_min_wrapper，-bdname 必须是 soc_min（当前 $BD_NAME）"
+    }
+    set_property top top_mod [current_fileset]
+} else {
+    set_property top [file rootname [file tail $_wrap]] [current_fileset]
+}
 puts "==> 顶层 = [get_property top [current_fileset]]  （wrapper: $_wrap）"
 update_compile_order -fileset sources_1
 
@@ -949,6 +1138,11 @@ if {$SRCSET eq "gpio"} {
     puts "RESULT gpio  = axi_gpio @ 0x40010000（4K）  DATA=0x40010000  TRI=0x40010004"
     puts "RESULT clk   = FCLK_CLK0 → M_AXI_GP0_ACLK / axi_ic ACLK / gpio s_axi_aclk"
     puts "RESULT rst   = rst_ps7/peripheral_aresetn → gpio s_axi_aresetn（dcm_locked 钉 1）"
+}
+if {$SRCSET eq "mod"} {
+    puts "RESULT mod   = BD 无 IP 打包；M00_AXI_0(0x4000_0000/64K) + M01_AXI_0(0x4001_0000/4K)"
+    puts "RESULT mod   = 顶层 top_mod.sv：soc_min_wrapper ↔ board_top_ps_rec 扁平 AXI 直连"
+    puts "RESULT mod   = 对照 core：同一份 RTL，仅去掉 ipx::infer_bus_interfaces / IP 例化"
 }
 if {[file exists $_bit]} {
     puts "RESULT bit   = $_bit  ([expr {[file size $_bit]/1024}] KB)"

@@ -51,7 +51,9 @@
   `board_top.sv:307` 只把 `idx>=16` 转发给 `rec_mmio`。**新寄存器一律 ≥16**，否则写 GCTL 会把字节发到串口 TX、写 MAGIC 会触发重新引导。
 - ⚠ **`idx22` / `idx51` 在 11-22 版里分别是 `I2C_A_TX` / `TEXT_PUT`**（I2C 与文本层在 v1 已整体删除），
   v1 把它们**重新分配**为 `AWG_CFG` / `REC_DDS`；这两个功能在 v1 位流里没有硬件，命令必须回 `# ERR 501 not_impl`。
-- v1 新增寄存器（原版空闲号）：`47=PRE_DEPTH / 48=RATE_DIV / 49=FRAME_NS / 50=GCTL / 52=MAGIC(0x53434F50 "SCOP") / 53=VER / 54=FRAME_ST`。
+- v1 新增寄存器（原版空闲号）：`47=PRE_DEPTH / 48=RATE_DIV / 49=FRAME_NS / 50=GCTL / 52=MAGIC(0x53434F50 "SCOP") / 53=VER`；
+  `54=FRAME_ST` **留号未用**（分配口令里留的"帧状态"，CSV 没有这一行、固件不读不写，
+  协议**不依赖**它：`STAT ovf` 走 36、触发帧标记走 44/45）；诊断用的 `58=ADC_PAIR`。
 - 权威编号以 `docs/寄存器表_v1.csv` 为准（由 RTL 反推、逐行可指到 SV 行号）。
 - v1 必须保留的 16 个功能（具体 idx 以 `board/rec_mmio_11-22.sv` 反推为准，**但不得改号**）：
 
@@ -65,37 +67,51 @@
 | 波形发生器 | idx22 | W/R | 幅度/偏置/分频/占空比/形状 |
 | DAC 字节回读 | idx58 | R | PS 变体恒 `0xFF`（H6） |
 | IROM 写窗口 | idx60–63 | W | RV32 程序热加载 |
-| 触发 | 待定 | W/R | `trg_en/edge/lvl/width` |
-| 预触发深度 | 待定 | W | 0..1023 |
-| 采样率分频 | 待定 | W/R | 默认 1 → `fs=fclk/312` |
-| 帧长 | 待定 | W/R | ≤1024 |
-| 全局控制 | 待定 | W/R | `run/stop/reset/arm` |
-| 版本/魔术 | 待定 | R | 必须能读出 `fw_ver/bit_build/xdc_ver` 三件套 |
+| 触发 | 44 (ctl) / 45 (st) / 46 (cnt) | W/R | `trg_en/edge/lvl/width` |
+| 预触发深度 | idx47 | W/R | 0..1023（v1 RTL 未接 → 软件影子） |
+| 采样率分频 | idx48 | W/R | 默认 1 → `fs=fclk/312`（v1 RTL 未接 → 软件抽取） |
+| 帧长 | idx49 | W/R | ≤1024（v1 RTL 未接 → 影子） |
+| 全局控制 | idx50 | W/R | `run/stop/reset/arm`（v1 RTL 未接 → 影子） |
+| 版本/魔术 | idx52 / idx53 | R | 必须能读出 `fw_ver/bit_build/xdc_ver` 三件套（idx52 魔术被 `PLCHK` 复用） |
 
 寄存器表的每一行必须有：`idx / 偏移 / 读语义 / 写语义 / 复位值 / 是否有读回 / 副作用`。
 
 ---
 
-## 3. 命令集 v1（12–14 条，硬上限）
+## 3. 命令集 v1（15 条，硬上限）
 
 格式：`<CMD> [args]`，ASCII，`\n` 结尾，**≤64 字节**。回复以 `# ` 开头；出错 `# ERR <code> <msg>`。
 
 | 命令 | 语义 | 回复示例 |
 |---|---|---|
-| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条 |
+| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（15 条 + 3 别名） |
 | `VER` | 三件套配对 | `# VER fw=0.1.0 bit=b0 xdc=v1` |
-| `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1` |
+| `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1 env=0 fmt=0 dbg=0x.../...` |
+| `PLCHK` | PL 与采集链自检（2026-11-29 新增） | `# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=... st=0x... lvl=...`；失败 `# ERR 500 pl_not_ready id=0x...` |
 | `RATE <1..256>` | 采样率分频 | `# OK RATE 2 fs=57870` |
 | `NS <16..1024>` | 每帧点数 | `# OK NS 1024` |
-| `ENV <0\|1>` | 预览包络（256 点 MIN-MAX） | `# OK ENV 1` |
+| `ENV <0\|1>` | 预览包络（256 值 MIN-MAX） | `# OK ENV 1` |
 | `CH <0\|1\|2>` | 通道 | `# OK CH 1` |
 | `LVL <0..4095>` | 触发电平 | `# OK LVL 2048` |
-| `TRG <0\|1>` / `EDGE <R\|F>` | 触发开关/边沿 | `# OK TRG 1` |
+| `TRG <0\|1>`（别名 `EDGE <R\|F>`） | 触发开关/边沿 | `# OK TRG 1` / `# OK EDGE R` |
 | `CAP` | 取一帧（当前档） | 数据帧（见 §4） |
 | `PRE <n>` | 预触发 n 帧（n≤8） | 连续数据帧 |
-| `PROD <0\|1\|2>` / `STOP` | 连续出帧 / 停 | `# OK PROD 1` |
+| `PROD <0\|1\|2>`（别名 `STOP`） | 连续出帧 / 停 | `# OK PROD 1` / `# OK STOP` |
 | `DAC <0..255>` | 软件写 DAC（先清 idx51） | `# OK DAC 128` |
 | `AWG <hz> [amp] [off]` | 硬件波形发生器 | `# OK AWG 1000` |
+
+> 计数口径：命令表 **15 条**（= 固件 `CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
+> `STOP` / `EDGE` / `FMT` 是 `ALIASES[]` 里的**别名**（分派到 `PROD` / `TRG` / `ENV`），
+> 不占名额；`HELP` 会额外打 3 行 `# HELP STOP (alias of PROD)` 这样。
+>
+> ⚠ **在途（2026-11-29 同一批）**：固件在 `CMDS[]` 里还加了调试命令 `PLCLK`（只读 PS 私有
+> SLCR / FCLK0，不走 PL 互连，AXI 挂死时也能回），`HELP` 会多打一行、表长变 **16**。
+> 它算不算正式命令**待裁决**；本 SPEC 按 **15 条正式命令**记，裁决后只改这张表 + `docs/协议_v1.md` §2.4。
+>
+> `STAT`：前 11 个字段（`fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run`）顺序冻结；
+> **`fshw` 是实测值**（读 idx40 两次、200 ms 窗口，FIFO 满时计数会停所以先抽干），
+> `fs` 仍是理论值 `fclk/312/rate`；末尾追加固件档位 `env`/`fmt` 与可选的 `fsbad`（偏差 >2% 时出现）/`dbg`。
+> 字节级细节见 `docs/协议_v1.md` §2.5。
 
 **不允许**在 v1 出现：`BODE` `FFT` `THD` `CAL` `AUTOCAL` `WIFI` `SD*` `RVLOAD`（第二轮再加）。
 
@@ -115,9 +131,13 @@ crc16: CCITT-FALSE, init 0xFFFF, poly 0x1021，从 ver 到 payload 末尾
 ```
 
 - **包络档（预览）**：`ENV 1` 后**每帧固定 256 个值 = 128 对 (min,max) = 512 B payload**，
-  即帧头 `ns=256`、`flags.bit0=1`；抽取比 = `FRAME_NS / 256`（`FRAME_NS=1024` 时每 4 点取 1 对）。
-  512 B ≈ 44 ms @115200 → 约 22 fps，瓶颈在线路而不在采集。**包络点数与 `NS` 解耦**，`NS` 只决定抽取比。
-  （12 bit 值按 2 字节 LE 装：128 对 × 2 值 × 2 B = 512 B。上位机按 `ns//2` 解析，两条口径等价。）
+  即帧头 `ns=256`、`flags.bit0=1`；抽取比 = `FRAME_NS / 256`（每**值**覆盖多少原始点：
+  `FRAME_NS=1024` 时每 4 点出 1 个值、每 8 点出一对）。
+  512 B payload + 13 B 头尾 = **525 B ≈ 45.6 ms @115200 → 约 21.9 fps**（链路是天花板）。
+  **包络点数与 `NS` 解耦**，`NS` 只决定抽取比。
+  （**每值 2 字节 LE，12 位原值不压缩**：256 个 LE16 = 512 B；`flags.bit0=1` 只表示
+  "值是交错 (min,max) 对、对数 = `ns/2`"，**不改变宽度** —— payload 恒为 `ns*2` 字节。
+  旧文"bit0=1 ⇒ 每值 1 字节 / 256 B"的口径已作废。）
 - **全速档**：`ENV 0` + `NS 1024`（2048 B ≈ 200 ms/帧），只在导出/分析时用。
 
 ---
@@ -144,7 +164,7 @@ crc16: CCITT-FALSE, init 0xFFFF, poly 0x1021，从 ver 到 payload 末尾
 | `sw/ps/scope_v1.c` | `arm-none-eabi-gcc -fsyntax-only -I sw/ps ...` | 0 error、0 warning |
 | `tools/scope_serial.py` | `python tools/scope_serial.py --selftest` | 退出码 0 |
 | `tools/board_flash.py` | `python tools/board_flash.py --dry` | 打印完整命令序列、退出码 0 |
-| `diag/accept.py` | `python diag/accept.py --selftest` | 22 项判据全部可执行、退出码 0 |
+| `diag/accept.py` | `python diag/accept.py --selftest` | 22 项判据全部可执行 + PLCHK 前置，退出码 0 |
 | `diag/chk_timing.py` | `python diag/chk_timing.py --selftest` | 用假报表跑通、退出码 0 |
 | `fpga/build_min.tcl` | 语法走查（无 Vivado 时）+ `vivado -mode batch -source` 可跑 | 生成位流 |
 

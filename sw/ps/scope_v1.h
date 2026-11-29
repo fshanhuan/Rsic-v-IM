@@ -149,6 +149,9 @@ typedef signed int         s32;
 
 /* RTL 侧魔术：读 idx52 得到它就说明 AXI 通路活着（banner 用它做自检） */
 #define SCOPE_RTL_MAGIC   0x53434F50UL
+/* "还没读过 MMIO" 的哨兵：banner 现在挪到**任何** mmio_* 之前，所以它拿不到
+ * 真正的 magic，只能传这个值并打成 magic=UNREAD（读完后由 banner_post 补一行）。 */
+#define SCOPE_MAGIC_UNREAD 0xFFFFFFFFUL
 
 /* -----------------------------------------------------------------------------
  * 2. ADC 控制位的语义（H3 是**硬约束**，写错了会把 ADC 关掉还不报错）
@@ -353,8 +356,19 @@ typedef signed int         s32;
 #define SLCR_LOCK_KEY      0x767BU
 #define LVL_SHFTR_EN_OFST  0x900U   /* PS→PL 电平位移器；=0xF 全开，否则 PS-PL 不通 */
 #define FPGA_RST_CTRL_OFST 0x240U   /* PL 各 FCLK 域复位；=0 释放 */
-#define FPGA0_CLK_CTRL_OFST 0x128U  /* bit0 = CLKACT，只读检查，别乱写 */
-#define FPGA0_CLKACT       0x1U
+/* FCLK0 = FPGA0_CLK_CTRL @ 0xF8000140（UG585 §30.3.2）。
+ * ★ 旧值 0x128 是错的（0xF8000128 不是这个寄存器），所以以前 banner 的
+ *   "fclk0_act" 读的根本不是 FCLK0 —— 诊断一直不可信。真板实测的"半开"值是
+ *   FPGA0_CLK_CTRL = 0x00003C01（CLKACT=0，DIV0=1，DIV1=60）。
+ * 字段：DIVISOR0=[5:0]，DIVISOR1=[13:8]，SRCSEL=[19:16]，CLKACT=[24]。
+ * 平时只读；唯一的写路径是 scope_v1.c 的 pl_clk_ensure()（应急使能）。 */
+#define FPGA0_CLK_CTRL_OFST 0x140U
+#define FPGA0_DIV0_MASK     0x0000003FUL
+#define FPGA0_DIV1_MASK     0x00003F00UL
+#define FPGA0_DIV1_SHIFT    8U
+#define FPGA0_SRCSEL_MASK   0x000F0000UL
+#define FPGA0_SRCSEL_SHIFT  16U
+#define FPGA0_CLKACT        (1UL << 24)   /* bit24：1 = FCLK0 在跑 */
 
 /* Cortex-A9 私有：Global Timer（64 位向上计数，CPU/2 = 333.33 MHz） */
 #define A9_GT_BASE         0xF8F00200UL

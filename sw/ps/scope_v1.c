@@ -32,18 +32,18 @@
  * OCM 预算表（H7：链接区 188,416 B；数字来自 arm-none-eabi-size -A 实测）
  * -----------------------------------------------------------------------------
  *   区段                        改前 → 改后           说明
- *   .text                       7,504 → 8,512 B       代码（-Os）；+1,008
- *   .rodata                     2,496 → 2,620 B       常量/help 串（15 条命令 + 提示）
+ *   .text                       7,504 → 8,896 B       代码（-Os）；+1,392（含 v1c 的 PLCLK/FCLK0 守卫）
+ *   .rodata                     2,496 → 2,756 B       常量/help 串（16 条命令 + 提示）
  *   .data                          72 →    72 B       ★正好是 JTAG 邮箱三件套 64+4+4
  *   .bss                        2,760 → 2,784 B       样本/包络缓冲 + 影子状态 + 实测 fshw 状态
  *   .stack                          6,144 B           link_ps_v1.ld
  *   .irq_stack                      2,048 B           link_ps_v1.ld（_irq_stack_top）
- *   .sd_buf（NOLOAD 填充）      3,552 → 2,392 B       ld 把 .sd_buf 补到 0x6000 的余量
+ *   .sd_buf（NOLOAD 填充）      3,552 → 1,872 B       ld 把 .sd_buf 补到 0x6000 的余量
  *   开机标志 0x1FFF0                    8 B           不归任何段（H8）
  *   ------------------------------------------------------------------------
- *   链接区实际用到 0x6000 为止：**24,576 B，改前改后一样** —— 多出来的 1,156 B
- *   代码/常量只是从 .sd_buf 的填充里挪进来的，不占新地方。188,416 B 的链接区
- *   余量仍有 ≈ 160 KB。
+ *   链接区实际用到 0x6000 为止：**24,572 B，改前改后一样** —— v1c 新加的 520 B
+ *   代码/常量（banner 提前 + FCLK0 守卫 + PLCLK）只是从 .sd_buf 的填充里挪
+ *   进来的，不占新地方。188,416 B 的链接区余量仍有 ≈ 160 KB。
  *   历史版本是 490 KB / 余量 1,304 B。
  *   新加任何全局量，先在这张表上记一笔（`arm-none-eabi-size -A` 复核）。
  *
@@ -211,6 +211,10 @@ static u32 g_wave_phase;          /*   4 B 假波形相位 */
 static char g_out[4096];          /* 4 KB 自测输出捕获（只在 host 里用） */
 static u32 g_out_len;             /*   4 B */
 static u32 g_tx_bytes;            /*   4 B */
+/* 开机顺序断言用：记录"第一次 MMIO 访问"发生的那一刻已经打印了什么。 */
+static u32 g_mmio_ops;                  /*   4 B 假 MMIO 访问次数 */
+static u32 g_out_len_at_first_mmio;     /*   4 B 第一次 MMIO 时的 g_out_len */
+static char g_out_at_first_mmio[192];   /* 192 B 第一次 MMIO 之前的输出快照 */
 
 /* 方波 + 锯齿，12 位码，按 XADC 的**左对齐 16 位**摆放（[15:4] 是码） */
 static u32 host_wave(void)
@@ -221,13 +225,32 @@ static u32 host_wave(void)
     return (v & SCOPE_ADC_MASK) << SCOPE_ADC_SHIFT;
 }
 
+/* 第一次 MMIO 访问时把串口输出快照下来：banner 必须在它之前就打完
+ * （见 host 自测的 "banner before first MMIO"）。 */
+static void host_note_mmio(void)
+{
+    if (g_mmio_ops == 0U) {
+        u32 i, n = g_out_len;
+
+        if (n > (u32)(sizeof(g_out_at_first_mmio) - 1U)) {
+            n = (u32)(sizeof(g_out_at_first_mmio) - 1U);
+        }
+        g_out_len_at_first_mmio = g_out_len;
+        for (i = 0U; i < n; i++) { g_out_at_first_mmio[i] = g_out[i]; }
+        g_out_at_first_mmio[n] = '\0';
+    }
+    g_mmio_ops++;
+}
+
 static inline u32 mmio_rd(u32 idx)
 {
+    host_note_mmio();
     return g_mm[idx & 63U];
 }
 
 static inline void mmio_wr(u32 idx, u32 v)
 {
+    host_note_mmio();
     g_mm[idx & 63U] = v;
     if (idx == IDX_ADC_CTL) {
         if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
@@ -299,6 +322,41 @@ static void host_early_init(void) { }
 /* PS 私有寄存器（SLCR / A9 私有定时器与看门狗）的直接访问 */
 #define PS_RD(addr)      (*(volatile u32 *)(addr))
 #define PS_WR(addr, val) (*(volatile u32 *)(addr) = (u32)(val))
+
+/* SLCR 的读写闸门：真机直接落到 0xF800_xxxx；host 自测换成一张 4 KB 的假表，
+ * 这样 pl_reset_release() / pl_clk_ensure() / PLCLK 在没板子的机器上也能跑，
+ * 而且能数写次数（幂等性断言）。这些寄存器是 PS 私有的，**不经过 PL 互连**，
+ * 所以即使 0x4001_xxxx 挂死也照样读得到 —— 这是 FCLK0 诊断的立足点。 */
+#ifdef SCOPE_HOST_TEST
+#define SLCR_FAKE_WORDS (0x1000U / 4U)          /* 4 KB，覆盖 0x004..0x900 */
+static u32 g_slcr[SLCR_FAKE_WORDS];
+static u32 g_slcr_writes;                       /* 写次数（幂等性断言用） */
+
+static u32 slcr_rd(u32 ofst)
+{
+    return g_slcr[(ofst & 0xFFFU) >> 2];
+}
+
+static void slcr_wr(u32 ofst, u32 val)
+{
+    g_slcr[(ofst & 0xFFFU) >> 2] = val;
+    g_slcr_writes++;
+}
+
+/* host 上电默认 = 真板实测的 0x3C01（CLKACT=0、DIV0=1、DIV1=60）：
+ * 这正是"PL 互连没有时钟"的现场，banner / PLCLK / 守卫都拿它当输入。 */
+static void host_slcr_init(void)
+{
+    u32 i;
+
+    for (i = 0U; i < SLCR_FAKE_WORDS; i++) { g_slcr[i] = 0U; }
+    g_slcr_writes = 0U;
+    g_slcr[FPGA0_CLK_CTRL_OFST >> 2] = 0x00003C01UL;
+}
+#else
+#define slcr_rd(ofst)      PS_RD(SLCR_BASE + (ofst))
+#define slcr_wr(ofst, val) PS_WR(SLCR_BASE + (ofst), (u32)(val))
+#endif
 
 /* =============================================================================
  * 4. UART1 TX（只发不收，H2）
@@ -643,49 +701,85 @@ static void wdt_arm_if_healthy(void)
  * ============================================================================= */
 static void slcr_unlock(void)
 {
-#ifndef SCOPE_HOST_TEST
-    PS_WR(SLCR_BASE + SLCR_UNLOCK_OFST, SLCR_UNLOCK_KEY);
-#endif
+    slcr_wr(SLCR_UNLOCK_OFST, SLCR_UNLOCK_KEY);
 }
 
 static void slcr_lock(void)
 {
-#ifndef SCOPE_HOST_TEST
-    PS_WR(SLCR_BASE + SLCR_LOCK_OFST, SLCR_LOCK_KEY);
-#endif
+    slcr_wr(SLCR_LOCK_OFST, SLCR_LOCK_KEY);
 }
 
-/* 返回 0 = 成功；读回的 lvl/rst/fclk 由调用者通过 out 取（可为 NULL） */
+/* 返回 0 = 成功；读回的 lvl/rst/fclk 由调用者通过 out 取（可为 NULL）
+ * ★ 这里**不碰 FCLK0**（只读）：分频/源仍由 BD + ps7_init 决定。若 CLKACT=0，
+ *   由后面的 pl_clk_ensure() 单独决定要不要应急打开。 */
 static int pl_reset_release(u32 *out_lvl, u32 *out_rst, u32 *out_clk)
 {
-    u32 lvl = 0U, rst = 0U, clk = 0U;
+    u32 lvl, rst, clk;
 
-#ifndef SCOPE_HOST_TEST
     slcr_unlock();
     /* ① PS→PL 电平位移器全开。不开的话 PS 的 AXI 信号根本到不了 PL，
      *    表现是"读 MMIO 全 0 / 数据中止"，而 RTL 一点错都没有。 */
-    PS_WR(SLCR_BASE + LVL_SHFTR_EN_OFST, 0xFU);
+    slcr_wr(LVL_SHFTR_EN_OFST, 0xFU);
     /* ② 释放 PL 各 FCLK 域复位。写 0 = 全部解复位。 */
-    PS_WR(SLCR_BASE + FPGA_RST_CTRL_OFST, 0x0U);
+    slcr_wr(FPGA_RST_CTRL_OFST, 0x0U);
     slcr_lock();
 
-    /* ③ 只**读** FCLK0 的 CLKACT 做自检：FCLK 的分频/源由 BD + ps7_init 决定，
-     *    v1 绝不去改它（改了 fclk 就不是 H1 的 36,111,110 Hz，fs 全错）。 */
-    lvl = PS_RD(SLCR_BASE + LVL_SHFTR_EN_OFST);
-    rst = PS_RD(SLCR_BASE + FPGA_RST_CTRL_OFST);
-    clk = PS_RD(SLCR_BASE + FPGA0_CLK_CTRL_OFST);
-#else
-    slcr_unlock();
-    slcr_lock();
-    lvl = 0xFU;
-    clk = 0x1U;
-#endif
+    /* ③ 只**读** FCLK0 原始值做自检；写不写由 pl_clk_ensure() 决定。 */
+    lvl = slcr_rd(LVL_SHFTR_EN_OFST);
+    rst = slcr_rd(FPGA_RST_CTRL_OFST);
+    clk = slcr_rd(FPGA0_CLK_CTRL_OFST);
 
     if (out_lvl != NULL) { *out_lvl = lvl; }
     if (out_rst != NULL) { *out_rst = rst; }
     if (out_clk != NULL) { *out_clk = clk; }
     return ((lvl & 0xFU) == 0xFU) ? 0 : -1;
 }
+
+/* FCLK0 字段解析（0xF8000140）。raw 值在 banner / PLCLK 里都按这个口径打印。 */
+static u32 fclk_div0(u32 c) { return c & FPGA0_DIV0_MASK; }
+static u32 fclk_div1(u32 c) { return (c & FPGA0_DIV1_MASK) >> FPGA0_DIV1_SHIFT; }
+static u32 fclk_sel(u32 c)  { return (c & FPGA0_SRCSEL_MASK) >> FPGA0_SRCSEL_SHIFT; }
+static u32 fclk_act(u32 c)  { return ((c & FPGA0_CLKACT) != 0U) ? 1U : 0U; }
+
+/* 默认开：真板上 PS 对 0x4001_xxxx 的**第一次**读写永不返回（不是 data abort）。
+ * 第一嫌疑就是 FCLK0 没开 —— CLKACT=0 时 PL 侧互连没有时钟，AXI 事务不会
+ * 报错，只会永远等下去。而 pl_reset_release() 按设计不动 FCLK0，所以这里补
+ * 一道有守卫的应急使能：只在"CLKACT=0 或除数为 0"时写，原本合法就一个字节
+ * 都不写。想彻底关掉：-DSCOPE_AUTO_FCLK=0。 */
+#ifndef SCOPE_AUTO_FCLK
+#define SCOPE_AUTO_FCLK 1
+#endif
+
+#if SCOPE_AUTO_FCLK
+/* 应急值：CLKACT=1、DIVISOR0=33、DIVISOR1=1、SRCSEL=0（IO PLL）。
+ * IO PLL = 1000 MHz ⇒ 1000/(33*1) ≈ 30.30 MHz；= 1200 MHz ⇒ ≈ 36.36 MHz。
+ * 两者都在 AXI 与设计约束范围内，够让 MMIO 返回、让 banner/诊断落地。
+ * ★ 这只是**应急使能**，不是最终频率策略：正式频率仍由 BD/ps7_init 决定
+ *   （H1 的 36,111,110 Hz），本函数只在原本没开时兜底。
+ * ★ 数值说明：任务书写的是 0x0100_0021，但按 UG585 位域解出来是
+ *   DIVISOR1=0（bit8 没置），与同一句要求的 DIVISOR1=1 自相矛盾，而且会让
+ *   "除数为 0 就修"的守卫每次调用都重写（破坏幂等）。这里取与文字描述一致
+ *   的 0x0100_0121：div0=33、div1=1、sel=0、clkact=1。 */
+#define FCLK0_EMERG_VALUE 0x01000121UL
+
+/* 返回 1 = 这次真的动过；0 = 原本就合法（幂等，第二次不会重复写）。
+ * *out_clk 总是存**回读**值（不是写进去的常量）。 */
+static int pl_clk_ensure(u32 *out_clk)
+{
+    u32 clk = slcr_rd(FPGA0_CLK_CTRL_OFST);
+    int touched = 0;
+
+    if ((fclk_div0(clk) == 0U) || (fclk_div1(clk) == 0U) || (fclk_act(clk) == 0U)) {
+        slcr_unlock();
+        slcr_wr(FPGA0_CLK_CTRL_OFST, FCLK0_EMERG_VALUE);
+        slcr_lock();
+        touched = 1;
+    }
+    clk = slcr_rd(FPGA0_CLK_CTRL_OFST);
+    if (out_clk != NULL) { *out_clk = clk; }
+    return touched;
+}
+#endif /* SCOPE_AUTO_FCLK */
 
 /* 开机标志：0x1FFF0 的 8 字节。
  *   [0] = magic|flags（flags: bit0 热重入 bit1 上次异常 bit2 上次看门狗复位）
@@ -1009,6 +1103,12 @@ static void ok_begin(void)
 /* 把触发配置写下去（电平 + 控制）。H5：这两个寄存器都没有读回，只能影子。 */
 static void trig_flush(void)
 {
+    /* 预触发深度（idx47）v1 **不用**：硬件触发定位还没做（CSV 标 todo），
+     * PRE 命令的语义是"连发 n 帧"，跟这个寄存器无关。这里显式写 0，
+     * 免得上一颗位流/上次运行留下的值影响第二轮。
+     * （这条写从 state_defaults() 挪过来：state_defaults 必须保持"纯软件状态"，
+     *   因为 banner 提前之后它要在**碰 MMIO 之前**调用。） */
+    mmio_wr(IDX_TRIG_PRE, 0U);
     mmio_wr(IDX_TRIG_LVL, g_lvl & 0x0FFFU);
     mmio_wr(IDX_TRIG_CTL,
             (g_trg_en != 0U ? TRIG_EN : 0U)
@@ -1048,11 +1148,16 @@ static int fn_awg(int argc, char **argv);
 /* ---- 11.9 PLCHK（PL 活着没：SYS_ID/SYS_VER + 采集链三件套）-------------- */
 static int fn_plchk(int argc, char **argv);
 
+/* ---- 11.10 PLCLK（FCLK0/SLCR 原始值；不碰 MMIO，挂死现场也能查）-------- */
+static int fn_plclk(int argc, char **argv);
+
 /* -----------------------------------------------------------------------------
- * 命令表：**表驱动，15 条，硬上限**。不允许在 v1 出现 BODE/FFT/THD/CAL/
+ * 命令表：**表驱动，16 条，硬上限**。不允许在 v1 出现 BODE/FFT/THD/CAL/
  * AUTOCAL/WIFI/SDxxx/RVLOAD（SPEC §3）—— 第二轮再加，别在这里偷偷长。
  * （PLCHK 是 2026-11-29 加的自检命令：它不新增功能，只回答"PL 到底在不在、
- *   采集链是不是活的"——以前这个答案只能靠看 banner 猜。）
+ *   采集链是不是活的"——以前这个答案只能靠看 banner 猜。
+ *  PLCLK 同一天加：它只读 PS 私有 SLCR，回答"FCLK0 到底有没有在跑"；
+ *   因为不经过 PL 互连，MMIO 挂死时它仍然可用。）
  * argc = 参数个数（不含命令名）；-1 = 变长（由 fn 自己校验）。
  * help = 一行 ASCII（走串口，不用中文，免得 PC 端编码猜错）。
  * -------------------------------------------------------------------------- */
@@ -1068,6 +1173,7 @@ static const struct cmd CMDS[] = {
     { "VER",   0, "fw/bit/xdc version triple",                fn_ver  },
     { "STAT",  0, "all status in one line",                   fn_stat },
     { "PLCHK", 0, "PL alive: SYS_ID/SYS_VER + ADC chain",     fn_plchk },
+    { "PLCLK", 0, "FCLK0/SLCR: clk/act/div/sel + lvl/rst",    fn_plclk },
     { "RATE",  1, "<1..256> sample-rate divider",             fn_rate },
     { "NS",    1, "<16..1024> samples per frame",             fn_ns   },
     { "ENV",   1, "<0|1> preview envelope (256 MIN-MAX)",     fn_env  },
@@ -1081,7 +1187,7 @@ static const struct cmd CMDS[] = {
     { "AWG",  -1, "<hz> [amp] [off] -- not implemented in v1", fn_awg },
 };
 
-/* 别名：不占命令表位（v1 硬上限 15 条），但用户输入的这三个名字都要能用。
+/* 别名：不占命令表位（v1 硬上限 16 条），但用户输入的这三个名字都要能用。
  * 分派时 argv[0] 保持**用户输入的名字**，handler 靠它区分语义。 */
 struct alias {
     const char *name;
@@ -1471,7 +1577,7 @@ static int fn_awg(int argc, char **argv)
 
 /* -------------------------------- 11.9 PLCHK ----------------------------
  * 一句话：**PL 到底在不在**。
- *   以前这个问题只能靠 banner 里那条 mmio_magic 猜，而 banner 只在开机打一次：
+ *   以前这个问题只能靠 banner 里那条 magic 猜，而 banner 只在开机打一次：
  *   上板时 PL 掉了（或者烧的是旧位流）根本没机会重查。PLCHK 就是把这个判据
  *   做成一条随时能敲的命令。
  * 判据只有一条、而且是硬的：idx52(SYS_ID) == "SCOP"(0x53434F50)。
@@ -1519,6 +1625,44 @@ static int fn_plchk(int argc, char **argv)
     uart_put_hex(st);
     uart_puts(" lvl=");
     uart_put_u32(lvl);
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.10 PLCLK ----------------------------
+ * 一句话：**FCLK0 到底有没有在跑**。
+ * 为什么 PLCHK 不够：PLCHK 的第一次 mmio_rd 就可能永不返回（真板现状），
+ * 而 FCLK0 / LVL_SHFTR / FPGA_RST 都是 PS 私有 SLCR 寄存器，**不经过 PL
+ * 互连**，所以即使 0x4001_xxxx 挂死，这条命令照样能回。
+ * 只读、绝不写 FCLK0：act=0 时追加 warn=clkoff 让 PC 侧一眼判定。
+ * 打印格式（一行，便于 grep）：
+ *   # PLCLK clk=0x........ act=<0|1> div0=<n> div1=<n> sel=<n> lvl=0x........ rst=0x........
+ */
+static int fn_plclk(int argc, char **argv)
+{
+    u32 clk, lvl, rst;
+
+    (void)argc;
+    (void)argv;
+    clk = slcr_rd(FPGA0_CLK_CTRL_OFST);
+    lvl = slcr_rd(LVL_SHFTR_EN_OFST);
+    rst = slcr_rd(FPGA_RST_CTRL_OFST);
+
+    uart_puts("# PLCLK clk=");
+    uart_put_hex(clk);
+    uart_puts(" act=");
+    uart_put_u32(fclk_act(clk));
+    uart_puts(" div0=");
+    uart_put_u32(fclk_div0(clk));
+    uart_puts(" div1=");
+    uart_put_u32(fclk_div1(clk));
+    uart_puts(" sel=");
+    uart_put_u32(fclk_sel(clk));
+    uart_puts(" lvl=");
+    uart_put_hex(lvl);
+    uart_puts(" rst=");
+    uart_put_hex(rst);
+    if (fclk_act(clk) == 0U) { uart_puts(" warn=clkoff"); }
     uart_nl();
     return 0;
 }
@@ -1597,11 +1741,8 @@ static void state_defaults(void)
     g_env_on = 0U;
     g_fmt    = 0U;                 /* 默认 CSV 档：一上电 PC 端就能看懂 */
     g_prod   = 0U;
-
-    /* 预触发深度（idx47）v1 **不用**：硬件触发定位还没做（CSV 标 todo），
-     * PRE 命令的语义是"连发 n 帧"，跟这个寄存器无关。这里显式写 0，
-     * 免得上一颗位流/上次运行留下的值影响第二轮。 */
-    mmio_wr(IDX_TRIG_PRE, 0U);
+    /* ★ 这里只改软件状态、**不碰 MMIO**：banner 提前之后，本函数要在
+     *   第一次 PL 访问之前跑完（idx47 的那条零写在 trig_flush() 里）。 */
 }
 
 /* 符号地址 -> u32（32 位指针，等价；host 上截断也无所谓，只用来打印） */
@@ -1610,9 +1751,15 @@ static u32 sym_addr(const volatile void *p)
     return (u32)(unsigned long)p;
 }
 
-/* 开机横幅：一次把"我是谁、PL 通不通"讲清楚，省掉后面十次猜测 */
+/* 开机横幅：一次把"我是谁、PL 通不通"讲清楚，省掉后面十次猜测。
+ * ★ 这里**绝不调用 mmio_rd/mmio_wr**：真板上对 0x4001_xxxx 的第一次访问可能
+ *   永不返回，所以 banner 必须在它之前就把字打出去。magic 因此传
+ *   SCOPE_MAGIC_UNREAD，打成 magic=UNREAD；真正读到 idx52 之后由
+ *   banner_post() 再补一行。 */
 static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
 {
+    int unread = (magic == SCOPE_MAGIC_UNREAD) ? 1 : 0;
+
     uart_nl();
     uart_puts("# BOOT scope_v1 fw=");
     uart_puts(SCOPE_FW_VER);
@@ -1622,24 +1769,31 @@ static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
     uart_puts(SCOPE_XDC_VER);
     uart_nl();
 
+    /* 三个 SLCR 原始值 + FCLK0 解码：clkact/div0/div1/sel 一眼判"PL 有没有时钟" */
     uart_puts("# PL lvl=");
     uart_put_hex(lvl);
     uart_puts(" rst=");
     uart_put_hex(rst);
-    uart_puts(" fclk0_act=");
-    uart_put_u32((clk & FPGA0_CLKACT) != 0U ? 1U : 0U);
-    uart_puts(" mmio_magic=");
-    uart_put_hex(magic);
-    /* idx53 = {fw_major, fw_minor, bit_build, xdc_ver}：把 PL 的版本也打出来，
-     * 和 VER 的编译期三件套**配对**看，一眼就能发现"程序/位流不是同一批"。 */
-    uart_puts(" pl_ver=");
-    uart_put_hex(mmio_rd(IDX_SYS_VER));
+    uart_puts(" clk=");
+    uart_put_hex(clk);
+    uart_puts(" clkact=");
+    uart_put_u32(fclk_act(clk));
+    uart_puts(" div0=");
+    uart_put_u32(fclk_div0(clk));
+    uart_puts(" div1=");
+    uart_put_u32(fclk_div1(clk));
+    uart_puts(" sel=");
+    uart_put_u32(fclk_sel(clk));
     uart_nl();
 
-    if ((clk & FPGA0_CLKACT) == 0U) {
+    uart_puts("# PL magic=");
+    if (unread != 0) { uart_puts("UNREAD"); } else { uart_put_hex(magic); }
+    uart_nl();
+
+    if (fclk_act(clk) == 0U) {
         uart_puts("# WARN fclk0 off: PL 不会跑，检查 BD/ps7_init（别指望读 MMIO）");
         uart_nl();
-    } else if (magic != SCOPE_RTL_MAGIC) {
+    } else if ((unread == 0) && (magic != SCOPE_RTL_MAGIC)) {
         uart_puts("# WARN mmio magic mismatch: 位流不是 v1（或 idx5 还没实现）");
         uart_nl();
     }
@@ -1666,9 +1820,11 @@ static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
     uart_nl();
 
     /* fshw 打**实测值**（main 里 fs_meas_prime 已经量过一次），和 STAT 同源；
-     * 理论值 fclk/312 由 STAT 的 fs= 负责，别在这里重复。 */
-    uart_puts("# READY fshw=");
-    uart_put_u32(g_fshw_meas);
+     * 理论值 fclk/312 由 STAT 的 fs= 负责，别在这里重复。
+     * banner 提前之后 fs_meas_prime() 还没跑，所以这里只能先打 UNREAD，
+     * 实测值由 banner_post() 补在启动流程末尾。 */
+    uart_puts("# READY boot fshw=");
+    if (unread != 0) { uart_puts("UNREAD"); } else { uart_put_u32(g_fshw_meas); }
     uart_puts(" ns=");
     uart_put_u32(g_ns);
     uart_puts(" (cmd via JTAG mailbox g_jtag_line/len/req)");
@@ -1723,12 +1879,29 @@ void port_fault(u32 type, u32 dfsr, u32 dfar, u32 pc)
 }
 
 #ifndef SCOPE_HOST_TEST
+/* banner 之后的第一次 idx52 读取完成后补打：banner 里只能先写 UNREAD。
+ * 放在这里（固件 main 专用）是为了让 host 编译不产生"未使用函数"警告。 */
+static void banner_post(u32 magic)
+{
+    uart_puts("# PL post magic=");
+    uart_put_hex(magic);
+    uart_puts(" pl_ver=");
+    uart_put_hex(mmio_rd(IDX_SYS_VER));   /* idx53：和 VER 的编译期三件套配对看 */
+    uart_puts(" fshw=");
+    uart_put_u32(g_fshw_meas);
+    uart_nl();
+    if (magic != SCOPE_RTL_MAGIC) {
+        uart_puts("# WARN mmio magic mismatch: 位流不是 v1（或 idx5 还没实现）");
+        uart_nl();
+    }
+}
+
 /* =============================================================================
  * 14. 固件 main
  * ============================================================================= */
 int main(void)
 {
-    u32 br, lvl = 0U, rst = 0U, clk = 0U, magic = 0U;
+    u32 br, lvl = 0U, rst = 0U, clk = 0U, magic = SCOPE_MAGIC_UNREAD;
 
     host_early_init();
     uart_init();
@@ -1740,19 +1913,31 @@ int main(void)
      * 数据中止（11-22 的记录仪_上板操作手册 第 30 条）。 */
     (void)pl_reset_release(&lvl, &rst, &clk);
 
-    state_defaults();
+#if SCOPE_AUTO_FCLK
+    /* ★ 任务 B：FCLK0 守卫，同样在**碰 MMIO 之前**。CLKACT=0 时 PL 互连没有
+     * 时钟，第一次访问 0x4001_xxxx 会永不返回（不是 data abort）；先确保它
+     * 在跑。原本合法时本调用一个寄存器都不写（幂等）。 */
+    (void)pl_clk_ensure(&clk);
+#endif
+
+    /* ★ 任务 A：banner 提前 —— 到这里还没有调用过任何 mmio_*。
+     * 就算接下来开始的 MMIO 挂死，串口上也已经有"我是谁、FCLK0 什么状态"。 */
+    state_defaults();                 /* 纯软件状态，不碰 MMIO */
+    banner(br, lvl, rst, clk, SCOPE_MAGIC_UNREAD);
+
+    /* ↓ 以下保持原来的启动流程（顺序不变），只是全部挪到 banner 之后了。 */
     trig_flush();
     mmio_wr(IDX_FRAME_NS, g_ns);
     mmio_wr(IDX_RATE_DIV, g_rate);
     adc_prepare();                    /* 一上电就自由采样（安全值 0x3） */
 
-    /* 先用一个 200 ms 窗口把 fshw 真的量出来（只此一次）：这样 banner 和第一条
-     * STAT 报的就是实测值，而不是 0 或"fclk/312 的常量"。硬件不可信时
+    /* 先用一个 200 ms 窗口把 fshw 真的量出来（只此一次）：这样第一条 STAT
+     * 报的就是实测值，而不是 0 或"fclk/312 的常量"。硬件不可信时
      * fs_meas_poll 会立刻判坏并返回，不会为坏板子卡住开机。 */
     fs_meas_prime();
 
     magic = mmio_rd(IDX_MAGIC);
-    banner(br, lvl, rst, clk, magic);
+    banner_post(magic);
 
     g_last_hint_ms  = g_ms;
     g_last_frame_ms = g_ms;
@@ -1795,11 +1980,12 @@ static int hcheck(const char *what, int cond)
 int main(void)
 {
     int bad = 0;
-    u32 lvl = 0U, rst = 0U, clk = 0U;
+    u32 lvl = 0U, rst = 0U, clk = 0U, magic = 0U;
 
     host_early_init();
     uart_init();
     tick_init();
+    host_slcr_init();                 /* 假 SLCR：FCLK0=0x3C01（act=0） */
     state_defaults();
 
     /* 固件 main 开机第一件事就是 fs_meas_prime()（先量一次 fshw 再打 banner）：
@@ -1839,8 +2025,9 @@ int main(void)
 
     hsend("HELP");
     bad += hcheck("HELP lists table", strstr(g_out, "HELP") && strstr(g_out, "AWG")
-                                   && (ARRAY_LEN(CMDS) == 15U));
+                                   && (ARRAY_LEN(CMDS) == 16U));
     bad += hcheck("HELP lists PLCHK", strstr(g_out, "# HELP PLCHK ") != NULL);
+    bad += hcheck("HELP lists PLCLK", strstr(g_out, "# HELP PLCLK ") != NULL);
     bad += hcheck("HELP aliases", strstr(g_out, "alias of PROD") != NULL);
 
     hsend("RATE 2");
@@ -2052,17 +2239,90 @@ int main(void)
     bad += hcheck("PLCHK bad magic rc", g_last_rc == (u32)ERR_HW);
     g_mm[IDX_SYS_ID] = SCOPE_RTL_MAGIC;  /* 复原，后面的 banner 自检要用 */
 
-    /* 把"开机路径"也跑一遍（banner / PL 自检 / 看门狗 / 家务），保证它们
-     * 至少被编译到、被调用到、不会在 host 上崩（这些函数在 host 里是空实现）。*/
+    /* =========================================================================
+     * 任务 B：PLCLK —— 只读 SLCR；act=0 必须追加 warn=clkoff，act=1 不许 warn。
+     * ====================================================================== */
+    host_slcr_init();                    /* 假 SLCR 复位到真板实测的 0x3C01 */
+    hsend("PLCLK");
+    bad += hcheck("PLCLK clkoff line", strstr(g_out,
+                  "# PLCLK clk=0x00003c01 act=0 div0=1 div1=60 sel=0"
+                  " lvl=0x00000000 rst=0x00000000 warn=clkoff") != NULL);
+    bad += hcheck("PLCLK rc 0", g_last_rc == 0U);
+
+    g_slcr[FPGA0_CLK_CTRL_OFST >> 2] = 0x01000121UL;   /* act=1 div0=33 div1=1 */
+    hsend("PLCLK");
+    bad += hcheck("PLCLK act=1 line", strstr(g_out,
+                  "# PLCLK clk=0x01000121 act=1 div0=33 div1=1 sel=0") != NULL);
+    bad += hcheck("PLCLK no warn when running", strstr(g_out, "warn=") == NULL);
+
+#if SCOPE_AUTO_FCLK
+    /* ---- 任务 B：pl_clk_ensure 修 0x3C01 → 0x01000121，第二次不再写 ---- */
+    {
+        u32 wr;
+
+        host_slcr_init();                 /* 0x3C01：CLKACT=0，真板现场 */
+        clk = 0U;
+        bad += hcheck("pl_clk_ensure fixes clkoff", pl_clk_ensure(&clk) == 1);
+        bad += hcheck("pl_clk_ensure clk -> 0x01000121",
+                      (clk == 0x01000121UL)
+                      && (g_slcr[FPGA0_CLK_CTRL_OFST >> 2] == 0x01000121UL));
+        bad += hcheck("pl_clk_ensure fields act=1 div0=33 div1=1",
+                      (fclk_act(clk) == 1U) && (fclk_div0(clk) == 33U)
+                      && (fclk_div1(clk) == 1U));
+
+        wr = g_slcr_writes;
+        bad += hcheck("pl_clk_ensure 2nd call returns 0", pl_clk_ensure(&clk) == 0);
+        bad += hcheck("pl_clk_ensure idempotent (no 2nd write)",
+                      g_slcr_writes == wr);
+        bad += hcheck("pl_clk_ensure keeps clk", clk == 0x01000121UL);
+
+        /* 除数为 0 也算非法（act=1 但 DIVISOR0=0 根本跑不起来） */
+        host_slcr_init();
+        g_slcr[FPGA0_CLK_CTRL_OFST >> 2] = 0x01000000UL;
+        bad += hcheck("pl_clk_ensure div0=0 repaired", pl_clk_ensure(&clk) == 1);
+    }
+#endif
+
+    /* =========================================================================
+     * 任务 A：banner 必须在**第一次 MMIO 访问之前**就打完。
+     * 假 MMIO 在第一次访问时给串口输出拍快照：快照里必须已经有 banner。
+     * ====================================================================== */
     host_out_reset();
+    host_slcr_init();
+    g_mmio_ops = 0U;
+    g_out_at_first_mmio[0] = '\0';
     bad += hcheck("bootrec cold boot", bootrec_read_clear() == 0U);
     (void)pl_reset_release(&lvl, &rst, &clk);
-    bootrec_write(SCOPE_BR_WARM, 0U);
-    banner(0U, lvl, rst, clk, mmio_rd(IDX_MAGIC));
-    housekeeping();
+#if SCOPE_AUTO_FCLK
+    (void)pl_clk_ensure(&clk);
+#endif
+    state_defaults();                    /* 与固件 main 同序：纯软件，不碰 MMIO */
+    banner(0U, lvl, rst, clk, SCOPE_MAGIC_UNREAD);
     bad += hcheck("banner printed", strstr(g_out, "# BOOT scope_v1") != NULL);
-    bad += hcheck("banner PL line", strstr(g_out, "# PL lvl=") != NULL);
+    bad += hcheck("banner before first MMIO", g_mmio_ops == 0U);
+    bad += hcheck("banner PL decoded line",
+                  strstr(g_out, "# PL lvl=") != NULL
+                  && strstr(g_out, " clk=") != NULL
+                  && strstr(g_out, " clkact=") != NULL
+                  && strstr(g_out, " div0=") != NULL
+                  && strstr(g_out, " div1=") != NULL
+                  && strstr(g_out, " sel=") != NULL);
+    bad += hcheck("banner magic UNREAD", strstr(g_out, "magic=UNREAD") != NULL);
     bad += hcheck("banner MB addrs", strstr(g_out, "# MB line=0x") != NULL);
+
+    /* 真正第一次 PL 访问：快照必须已经包含 banner 的 PL 行 */
+    mmio_wr(IDX_FRAME_NS, g_ns);
+    bad += hcheck("first MMIO sees banner",
+                  (g_mmio_ops > 0U)
+                  && (g_out_len_at_first_mmio > 0U)
+                  && (strstr(g_out_at_first_mmio, "# BOOT scope_v1") != NULL)
+                  && (strstr(g_out_at_first_mmio, "# PL lvl=") != NULL));
+    adc_prepare();
+    fs_meas_prime();
+    magic = mmio_rd(IDX_MAGIC);
+    bad += hcheck("magic readable after banner", magic == SCOPE_RTL_MAGIC);
+
+    housekeeping();
 
     printf("== %s (%d failure(s)) ==\n", (bad == 0) ? "PASS" : "FAIL", bad);
     return (bad == 0) ? 0 : 1;

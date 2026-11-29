@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # diag/accept.py -- v1 gate: 9 regression suites + 22 inline criteria (data driven).
-"""v1 门禁：9 套回归 + 22 项内联判据（数据驱动，可离线自检）
+"""v1 门禁：1 条 PLCHK 前置 + 9 套回归 + 22 项内联判据（数据驱动，可离线自检）
 
 判据来源（逐条对应，不新造）：
   * 22 项内联判据：`D:\\FPGA_项目档案_20261128\\01_状态与决策\\03_验收清单_P0-P5_重建.md`
@@ -9,6 +9,8 @@
   * 9 套回归：同一文件 §「门禁」表的套件名与通过数（38/17/5/9/6/7/6/rc=0/4）。
   * 每套之前 8 条状态复位：`01_现状与不变量_重建.md` §1「★ 门禁自带状态复位」原文。
   * 附加不变量判据 `cnt64l == cnt`：同文件 §2.10。
+  * PLCHK 前置（2026-11-29 固件新增的第 15 条命令）：先把"PL 活着没"问清楚 ——
+    PL 未就绪时后续数据类判据一律 SKIP 并写明原因，不许 FAIL 成一片。
 
 诚实原则：v1 未实现 / 判据所需的量在 v1 回复里不存在 / 需要物理链路才有输入的项，
 一律 SKIP 并写明原因；本文件没有一条写死的 PASS。
@@ -40,9 +42,10 @@ from dataclasses import dataclass, field
 FCLK_JTAG_HZ = 36_111_110     # H1：JTAG 启动不跑 ps7_init，FCLK0 = 36,111,110 Hz
 FS_DIV = 312                  # H1：fs = fclk/312（4 DCLK→ADCCLK × 3 串行通道 × 26 ADCCLK/conv）
 FULL_NS = 1024                # SPEC §3：NS 上限 1024
-PREVIEW_NS = 256              # SPEC §4：ENV 1 后每帧 256 对 MIN/MAX
+PREVIEW_NS = 256              # SPEC §4：ENV 1 后每帧 256 个值 = 128 对 MIN/MAX（payload 512 B）
 ARCHIVE_PERIODS = 256         # 档案 #11 实测 periods=256,256,256,256（NS 1024 下）
-FSHW_TOL = 1.0                # 档案：fshw=115740，fclk/312=115740.74 ⇒ 允许 ±1 count
+FSHW_TOL_PCT = 2.0            # 与固件 STAT 的 fsbad 同口径：实测与理论偏差 >2% 才算不可信
+PL_SYS_ID_TEXT = "0x53434f50"  # PLCHK 的 id 期望值（"SCOP"）；比较时大小写不敏感
 THROUGHPUT_FLOOR_KBPS = 6.5   # 档案 #7 判据「≥6.5 KB/s」
 ARCHIVE_AWG_LINEARITY = 1.89  # 档案 #13 实测 F2000/F1000=1.89（v1 的 AWG 未实现，该判据当前 SKIP）
 
@@ -199,7 +202,8 @@ class FakeTransport(Transport):
 
     它的唯一用途是让判定逻辑、协议解析、复位流程能在没有板子的情况下跑起来；
     `--transport fake` 的 PASS **不是**上板结论（见 README）。
-    faults 供 --selftest 注入错误，证明"坏数据确实会被判 FAIL"。
+    faults 供 --selftest 注入错误，证明"坏数据确实会被判 FAIL"；
+    `pl_down` 让 PLCHK 回 `# ERR 500 pl_not_ready`，用来验证"PL 未就绪 ⇒ 数据类判据 SKIP"。
     """
 
     name = "fake"
@@ -263,14 +267,22 @@ class FakeTransport(Transport):
             return "# OK CH %d" % self.ch
         if op == "VER":
             return "# VER fw=0.1.0 bit=b0 xdc=v1"
+        if op == "PLCHK":
+            # 2026-11-29 固件形状：# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=.. st=0x.. lvl=..
+            if "pl_down" in self.faults:
+                return "# ERR 500 pl_not_ready id=0x00000000"
+            return ("# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=%d st=0x00000004 lvl=%d"
+                    % (self.cnt, max(self.ns // 4, 0)))
         if op == "STAT":
             fshw = 100_000 if "fshw" in self.faults else self.fclk // FS_DIV
-            return ("# STAT fclk=%d fshw=%d fs=%d rate=%d ns=%d ch=%d trg=%d lvl=%d cnt=%d ovf=0 run=%d"
+            return ("# STAT fclk=%d fshw=%d fs=%d rate=%d ns=%d ch=%d trg=%d lvl=%d cnt=%d ovf=0 "
+                    "run=%d env=%d fmt=%d dbg=0x00000004/%d"
                     % (self.fclk, fshw, fshw // max(self.rate, 1), self.rate, self.ns,
-                       self.ch, self.trg, self.lvl, self.cnt, 1 if self.prod else 0))
+                       self.ch, self.trg, self.lvl, self.cnt, 1 if self.prod else 0,
+                       self.env, 0, max(self.ns // 4, 0)))
         if op == "HELP":
-            return "# HELP STAT / RATE / NS / ENV / CH / LVL / TRG / EDGE / CAP / PRE / PROD / STOP / DAC / AWG / VER / HELP"
-        # v1 命令集之外（SPEC §3 硬上限 14 条）：DDS / DACW / CALFS / BODE / FFT / THD /
+            return "# HELP STAT / PLCHK / RATE / NS / ENV / CH / LVL / TRG / EDGE / CAP / PRE / PROD / STOP / DAC / AWG / VER / HELP"
+        # v1 命令集之外（SPEC §3 硬上限 15 条）：DDS / DACW / CALFS / BODE / FFT / THD /
         # CAL / AUTOCAL / WIFI / RVLOAD / FEATX / MEAS 全部不存在
         return "# ERR 2 unknown_cmd %s" % op
 
@@ -572,12 +584,46 @@ class Criterion:
     fn: object = None     # fn(transport, ctx) -> (ok, detail)
     transports: tuple = ()  # 允许的传输名；空 = 全部
     needs_frames: bool = False
+    needs_pl: bool = False  # 数据类判据：PLCHK 未 ok=1 时直接 SKIP（不 FAIL 成一片）
 
 
 # ---- 可实现项 -------------------------------------------------------------
 
+def c00_plchk(t, ctx):
+    """前言判据：`PLCHK` 回 `ok=1`（PL 活着、SYS_ID 是 "SCOP"）。
+
+    为什么放在所有数据类判据之前：PL 没配上 / 位流是旧的 / AXI 从口被复位按住时，
+    `STAT` 会报 fshw=0、`PROD`/`PRE` 一帧都出不来 —— 那些症状不是"数据判据失败"，
+    而是"板子还没到能判数据的状态"。所以这里判一次，失败就让下游 SKIP 并写原因，
+    避免一次上板看到七八条红色 FAIL 却不知道根因在哪。
+
+    成功形状（固件原文）：`# PLCHK id=0x53434f50 ver=0x00010001 ok=1 ...`
+    失败形状：`# ERR 500 pl_not_ready id=0x........`
+    """
+    reply = t.send("PLCHK")
+    if not reply.upper().startswith("# PLCHK"):
+        if "pl_not_ready" in reply:
+            return False, "PLCHK 回 %r ⇒ PL 未就绪：先查位流 / ps7_init / FCLK0，别急着看数据判据" % reply
+        return False, ("PLCHK 没有正常回复：%r（固件可能不是带 PLCHK 的 v1 版，"
+                       "或命令通道不通）" % reply)
+    kv = parse_kv(reply)
+    ident = kv.get("id", "?")
+    ver = kv.get("ver", "?")
+    if kv.get("ok") != "1":
+        return False, "PLCHK 回 ok=%s（id=%s ver=%s）：PL 侧自检没过" % (kv.get("ok"), ident, ver)
+    if ident.lower() != PL_SYS_ID_TEXT:
+        return False, "PLCHK ok=1 但 id=%s ≠ 0x53434F50（读到别的位流窗口了？）" % ident
+    return True, "PLCHK ok=1 id=%s ver=%s" % (ident, ver)
+
+
 def c03_stat_fshw(t, ctx):
-    """#3 STAT 报硬件采样率（fs = fclk/312，不用弹 FIFO）。"""
+    """#3 STAT 报硬件采样率（`fshw` 是**实测值**，与理论 fclk/312 偏差 ≤2%）。
+
+    2026-11-29 起固件的 `fshw=` 来自"两次读 idx40、200 ms 窗口"的真实测量，
+    不再是 fclk/312 那个常量；同时固件自己用 2% 判 `fsbad=1`。
+    所以判据也按 2% 判（旧的"±1 count"是拿理论值验理论值的循环论证，已作废），
+    这样门禁口径与固件自报口径一致，不会互相打脸。
+    """
     reply = t.send("STAT")
     if not reply.upper().startswith("# STAT"):
         return False, "STAT 回复不以 '# STAT' 开头：%r" % reply
@@ -586,15 +632,28 @@ def c03_stat_fshw(t, ctx):
         return False, "STAT 缺 fclk/fshw 字段（SPEC §3 要求）：%r" % reply
     fclk, fshw = int(kv["fclk"]), int(kv["fshw"])
     expect = fclk / float(FS_DIV)
-    if abs(fshw - expect) > FSHW_TOL:
-        return False, "fshw=%d 但 fclk/%d=%.2f（差 %.2f，判据 ±%.0f）" % (
-            fshw, FS_DIV, expect, abs(fshw - expect), FSHW_TOL)
+    tol = expect * FSHW_TOL_PCT / 100.0
+    if abs(fshw - expect) > tol:
+        return False, "fshw=%d 与 fclk/%d=%.2f 偏差 %.2f（%.2f%%），超 ±%.0f%%" % (
+            fshw, FS_DIV, expect, abs(fshw - expect),
+            abs(fshw - expect) * 100.0 / expect, FSHW_TOL_PCT)
     if "fs" in kv:
-        rate = int(kv.get("rate", "1") or 1)
+        # 固件的 fs= 是**理论值** fclk/(312*rate)（现算），不是 fshw/rate；
+        # 实测 fshw 允许偏 2%，所以这里也按 2% 比，不能再用 ±1 count。
+        rate = max(int(kv.get("rate", "1") or 1), 1)
         fs = int(kv["fs"])
-        if abs(fs - fshw / float(max(rate, 1))) > 1:
-            return False, "fs=%d 与 fshw/rate=%d 不一致" % (fs, fshw // max(rate, 1))
-    return True, "fshw=%d fclk=%d fclk/%d=%d" % (fshw, fclk, FS_DIV, int(expect))
+        fs_expect = fclk / float(FS_DIV * rate)
+        fs_tol = max(1.0, fs_expect * FSHW_TOL_PCT / 100.0)
+        if abs(fs - fs_expect) > fs_tol:
+            return False, "fs=%d 与理论 fclk/(312×%d)=%.2f 偏差 %.2f，超 ±%.0f%%" % (
+                fs, rate, fs_expect, abs(fs - fs_expect), FSHW_TOL_PCT)
+    detail = "fshw=%d fclk=%d fclk/%d=%.0f（偏 %.2f%%，容差 %.0f%%）" % (
+        fshw, fclk, FS_DIV, expect, abs(fshw - expect) * 100.0 / expect, FSHW_TOL_PCT)
+    if kv.get("fsbad") == "1":
+        detail += "；固件同时报 fsbad=1（它按 fclk/(312×rate) 判，rate≠1 时也会置位）"
+    if "dbg" in kv:
+        detail += " dbg=%s" % kv["dbg"]
+    return True, detail
 
 
 def c08_prod1_crc(t, ctx):
@@ -642,7 +701,7 @@ def c07_throughput(t, ctx):
     """#7 控制台吞吐 ≥6.5 KB/s（需要真实链路，fake 无时序意义 ⇒ 自动 SKIP）。"""
     t.send("STOP")
     t.send("FMT 1")   # v1 固件默认 0 = CSV 档；测吞吐必须走二进制档（SPEC §4）
-    t.send("ENV 1")   # 预览档：每帧 256 对 MIN/MAX（512 B），与档案 10.50 KB/s 同一档
+    t.send("ENV 1")   # 预览档：每帧 256 个值 = 128 对 MIN/MAX（512 B payload），与档案 10.50 KB/s 同一档
     t.send("PROD 1")
     t0 = time.time()
     total = 0
@@ -669,12 +728,12 @@ def c07_throughput(t, ctx):
 INLINE = (
     Criterion(1, "软核帧内特征与 ARM 完全一致（10 项，`t9_phase.py`）",
               "# FEATX mismatch=0 items=10 (min/max/sum/zc/zcf/zcl/above/almn/almf/trig)",
-              "skip", "v1 命令集（SPEC §3，硬上限 14 条）没有 FEATX；软核特征块与 t9_phase.py 都不在 v1 交付范围"),
+              "skip", "v1 命令集（SPEC §3，硬上限 15 条）没有 FEATX；软核特征块与 t9_phase.py 都不在 v1 交付范围"),
     Criterion(2, "`PROD 2` 自动打开 PL 块门控（软件影子）", "blk=1",
               "skip", "v1 没有寄存器读回命令，idx38 bit3 的软件影子无法观测；SPEC §3 的 STAT 字段集也不含 blk"),
     Criterion(3, "`STAT` 报硬件采样率（`fs = fclk/312`，不用弹 FIFO）",
               "fshw=115740 fclk=36111110 fclk/312=115740",
-              "impl", fn=c03_stat_fshw),
+              "impl", fn=c03_stat_fshw, needs_pl=True),
     Criterion(4, "`PROD 2` 下 `CALFS` 被拒绝（保护软核的帧）",
               "# WARN PROD 2 下 FIFO 归软核，CALFS 会破坏它；看 STAT 的 f…",
               "skip", "`CALFS` 不在 v1 命令集（SPEC §3 明确 CAL/AUTOCAL 第二轮再加）"),
@@ -683,14 +742,14 @@ INLINE = (
     Criterion(6, "`WIFI GAP 60` 生效", "gap=60",
               "skip", "`WIFI` 不在 v1（SPEC §3 禁止出现 WIFI），没有可写的 gap 入口"),
     Criterion(7, "控制台吞吐 ≥6.5 KB/s", "10.50 KB/s (5.18 fps), crc bad=0",
-              "impl", fn=c07_throughput, transports=("serial",), needs_frames=True,
+              "impl", fn=c07_throughput, transports=("serial",), needs_frames=True, needs_pl=True,
               reason="判据的输入是真实链路的字节流速率；fake 传输没有物理时序，测出来没有意义"),
     Criterion(8, "`PROD 1` 出帧 + CRC", "16 帧 5.32 fps",
-              "impl", fn=c08_prod1_crc, needs_frames=True),
+              "impl", fn=c08_prod1_crc, needs_frames=True, needs_pl=True),
     Criterion(9, "`PROD 1` 占空比 ≥50%", "duty=96.7",
               "skip", "duty 与 #5 同一口径（v1 无 duty= 字段，duty 是 console 发送占空比）"),
     Criterion(10, "`PRE 4` 返回 4 帧", "4 帧 bad=0",
-              "impl", fn=c10_pre4, needs_frames=True),
+              "impl", fn=c10_pre4, needs_frames=True, needs_pl=True),
     Criterion(11, "每帧是完整三角波", "periods=256,256,256,256",
               "skip", "periods=256 的输入前提是 11-22 的默认锯齿 DAC（`DACW 0` = saw/full/no-offset/no-div）；"
                       "v1 没有 DACW，`DAC 0..255` 只能出静态电平，256 周期无法复现。周期计数算法已在"
@@ -724,6 +783,13 @@ INLINE = (
 )
 
 INLINE_BY_ID = {c.cid: c for c in INLINE}
+
+# PLCHK 前置判据（不属于档案的 22 项；它是"能不能开始判数据"的闸门，单独一组）
+PL_PRECHECK = Criterion(
+    0, "PLCHK 前置：PL 就绪（`id=0x53434F50` 且 `ok=1`）",
+    "# PLCHK id=0x53434f50 ver=0x00010001 ok=1",
+    "impl", fn=c00_plchk,
+    reason="PLCHK 是 2026-11-29 固件新增的第 15 条命令；它是所有数据类判据的输入前提")
 
 # 附加不变量判据（来自 01_现状与不变量 §2.10，不属于那 22 项，单独一组更诚实）
 INVARIANTS = (
@@ -822,6 +888,11 @@ class Group:
 def run_one(criterion, transport, ctx):
     if criterion.impl != "impl":
         return Result(criterion.cid, SKIP, criterion.reason, criterion)
+    if criterion.needs_pl and not ctx.get("pl_ready", True):
+        # PL 未就绪时别把下游数据判据刷成一片 FAIL：根因在 PLCHK，SKIP 并写明。
+        return Result(criterion.cid, SKIP,
+                      "PL 未就绪 ⇒ 数据类判据 SKIP；%s"
+                      % ctx.get("pl_detail", "未执行 PLCHK"), criterion)
     if criterion.needs_frames and not transport.supports_frames:
         return Result(criterion.cid, SKIP, "jtag 传输不支持二进制帧抓取（帧走 UART1 TX，需第二条链路）", criterion)
     if criterion.transports and transport.name not in criterion.transports:
@@ -878,7 +949,7 @@ def run_suite(suite, transport, ctx, profile):
 
 def print_header(transport, profile, ctx):
     print("=" * 78)
-    print("EES331 v1 accept gate —— 9 套回归 + %d 项内联判据" % len(INLINE))
+    print("EES331 v1 accept gate —— 1 条 PLCHK 前置 + 9 套回归 + %d 项内联判据" % len(INLINE))
     print("传输  : %s" % transport.describe())
     print("复位  : profile=%s（%d 条）" % (profile, len(reset_state.RESET_COMMANDS)))
     print("fclk  : %d Hz（H1，JTAG 启动）；fs = fclk/%d = %d Sa/s"
@@ -968,6 +1039,14 @@ def selftest():
     check("套件覆盖数不超过档案通过数",
           all(len(s.checks) <= s.archive_total for s in SUITES))
     check("8 条复位动作齐全", len(reset_state.RESET_COMMANDS) == 8)
+    check("PLCHK 前置判据是可实现的（impl + fn）",
+          PL_PRECHECK.impl == "impl" and callable(PL_PRECHECK.fn))
+    check("数据类判据挂 needs_pl 的正好是 #3/#7/#8/#10",
+          sorted(c.cid for c in INLINE if c.needs_pl) == [3, 7, 8, 10],
+          str(sorted(c.cid for c in INLINE if c.needs_pl)))
+    check("数据类判据都要求帧（needs_pl ⊆ needs_frames ∪ {#3 STAT}）",
+          all(c.needs_frames or c.cid == 3 for c in INLINE if c.needs_pl),
+          str([c.cid for c in INLINE if c.needs_pl and not c.needs_frames]))
 
     # --- 7.3 周期计数算法自证 ---------------------------------------------
     saw = [(i % 4) * 1024 + 3 for i in range(FULL_NS)]
@@ -977,20 +1056,64 @@ def selftest():
     check("半周期噪声不会瞎数（差 <8 counts 视为平线）",
           count_periods([2048, 2050, 2049, 2051] * 16) == 0)
 
-    # --- 7.4 fshw 判据的两个方向 ------------------------------------------
-    ok_stat = "# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=0 ovf=0 run=1"
+    # --- 7.4 fshw 判据：±2%（与固件 `fsbad` 同口径，旧的 ±1 count 已作废）----
+    ok_stat = ("# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 "
+               "lvl=2048 cnt=0 ovf=0 run=1 env=0 fmt=0 dbg=0x00000004/256")
     good_ok, detail = c03_stat_fshw(_stub_transport(ok_stat), {})
     check("fshw == fclk/312 判 PASS", good_ok, detail)
-    bad_stat = ok_stat.replace("fshw=115740", "fshw=100000")
+    near_stat = ok_stat.replace("fshw=115740", "fshw=117000")          # +1.09%
+    near_ok, detail = c03_stat_fshw(_stub_transport(near_stat), {})
+    check("fshw 偏 1.1%（±2% 内）判 PASS（旧的 ±1 count 会误杀实测值）", near_ok, detail)
+    bad_stat = ok_stat.replace("fshw=115740", "fshw=100000")           # -13.6%
     bad_ok, detail = c03_stat_fshw(_stub_transport(bad_stat), {})
-    check("fshw 偏离 fclk/312 判 FAIL", not bad_ok, detail)
-    edge_stat = ok_stat.replace("fshw=115740", "fshw=115742")
-    edge_ok, detail = c03_stat_fshw(_stub_transport(edge_stat), {})
-    check("fshw 差 2 count（超 ±1）判 FAIL", not edge_ok, detail)
+    check("fshw 偏离 fclk/312 超 2% 判 FAIL", not bad_ok, detail)
+    over_stat = ok_stat.replace("fshw=115740", "fshw=118100")          # +2.04%
+    over_ok, detail = c03_stat_fshw(_stub_transport(over_stat), {})
+    check("fshw 偏 2.04%（刚超 ±2%）判 FAIL", not over_ok, detail)
+    fsbad_ok, detail = c03_stat_fshw(_stub_transport(ok_stat + " fsbad=1"), {})
+    check("STAT 带 fsbad=1 时不静默：detail 里点名（rate≠1 时固件也会置它）",
+          fsbad_ok and "fsbad=1" in detail, detail)
+
+    # --- 7.4b PLCHK 前置：ok=1 才算就绪；未就绪 ⇒ 数据类判据 SKIP ------------
+    pl_ok, detail = c00_plchk(
+        _stub_transport("# PLCHK id=0x53434f50 ver=0x00010001 ok=1 full=0 ovf=0 cnt=12"), {})
+    check("PLCHK ok=1 判 PASS", pl_ok, detail)
+    pl_notready, detail = c00_plchk(_stub_transport("# ERR 500 pl_not_ready id=0x00000000"), {})
+    check("PLCHK 回 pl_not_ready 判 FAIL 且 detail 指向 PL",
+          (not pl_notready) and "PL" in detail, detail)
+    pl_wrong_id, detail = c00_plchk(
+        _stub_transport("# PLCHK id=0x00000000 ver=0x00010001 ok=1"), {})
+    check("PLCHK ok=1 但 id ≠ 0x53434F50 判 FAIL", not pl_wrong_id, detail)
+    pl_404, detail = c00_plchk(_stub_transport("# ERR 2 unknown_cmd PLCHK"), {})
+    check("没有 PLCHK 命令（404）判 FAIL 且点名 PLCHK", (not pl_404) and "PLCHK" in detail, detail)
+    ctx_no_pl = {"fclk": FCLK_JTAG_HZ, "pl_ready": False,
+                 "pl_detail": "PLCHK 回 # ERR 500 pl_not_ready"}
+    gated = [run_one(INLINE_BY_ID[cid], FakeTransport(), ctx_no_pl) for cid in (3, 8, 10)]
+    check("PL 未就绪 ⇒ #3/#8/#10 判 SKIP（不 FAIL 成一片）",
+          all(r.status == SKIP for r in gated), str([(r.cid, r.status) for r in gated]))
+    check("这些 SKIP 的原因点名 PLCHK", all("PLCHK" in r.detail for r in gated),
+          "; ".join(r.detail[:40] for r in gated))
+    down = FakeTransport(faults=("pl_down",))
+    down_ctx = {"fclk": FCLK_JTAG_HZ}
+    down_pre = run_one(PL_PRECHECK, down, down_ctx)
+    down_ctx["pl_ready"] = (down_pre.status == PASS)
+    down_ctx["pl_detail"] = down_pre.detail
+    down_res = {c.cid: run_one(c, down, down_ctx) for c in INLINE}
+    check("PL 挂了（pl_down）的 fake：PLCHK FAIL、数据类 SKIP、没有 FAIL 雪崩",
+          down_pre.status == FAIL and down_res[3].status == SKIP
+          and down_res[8].status == SKIP and down_res[10].status == SKIP
+          and not any(r.status == FAIL for r in down_res.values()),
+          "PLCHK=%s #3=%s #8=%s #10=%s" % (down_pre.status, down_res[3].status,
+                                           down_res[8].status, down_res[10].status))
 
     # --- 7.5 好 fake 跑全量：可实现项必须 PASS ----------------------------
     ctx = {"fclk": FCLK_JTAG_HZ}
     transport = FakeTransport()
+    pre = run_one(PL_PRECHECK, transport, ctx)
+    ctx["pl_ready"] = (pre.status == PASS)
+    ctx["pl_detail"] = pre.detail
+    check("好 fake：PLCHK 前置判 PASS（数据类判据不因此被 SKIP）",
+          pre.status == PASS, "%s / %s" % (pre.status, pre.detail))
     results = {c.cid: run_one(c, transport, ctx) for c in INLINE}
     # 只有"在本次传输下真的有输入"的可实现项才该 PASS；需要真实链路的（#7/#13）必须 SKIP
     implemented = [c.cid for c in INLINE if c.impl == "impl"
@@ -1115,8 +1238,9 @@ def main(argv=None):
                         help="只跑指定分组，逗号分隔：t_batch1,inline,invariants")
     parser.add_argument("--selftest", action="store_true", help="无硬件、无板子：验证判定逻辑本身")
     parser.add_argument("--fault", action="append", default=[],
-                        choices=("crc", "fshw", "pre_short", "no_frames"),
-                        help="只对 fake 有效：注入故障，用来确认闸门真的会红（退出码 1）")
+                        choices=("crc", "fshw", "pre_short", "no_frames", "pl_down"),
+                        help="只对 fake 有效：注入故障，用来确认闸门真的会红（退出码 1）；"
+                             "pl_down = PLCHK 报未就绪")
     args = parser.parse_args(argv)
 
     if args.selftest:
@@ -1141,6 +1265,17 @@ def main(argv=None):
     print_header(transport, args.profile, ctx)
     groups = []
     try:
+        pre = run_one(PL_PRECHECK, transport, ctx)
+        ctx["pl_ready"] = (pre.status == PASS)
+        ctx["pl_detail"] = pre.detail
+        print("== plchk: %s ==" % pre.status)
+        print_result(pre)
+        if pre.status != PASS:
+            print("!! PL 未就绪 ⇒ 数据类判据（#3/#7/#8/#10）将判 SKIP 并写明原因，"
+                  "不再逐条 FAIL；先修 PL（位流 / ps7_init / FCLK0）。")
+        if not wanted or "plchk" in wanted:
+            groups.append(Group("plchk", results=[pre], archive_total=1,
+                                archive_note="PLCHK 前置（第 15 条命令）"))
         for suite in SUITES:
             if wanted and suite.name not in wanted:
                 continue

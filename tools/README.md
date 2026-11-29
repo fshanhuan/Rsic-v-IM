@@ -5,7 +5,8 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 | 文件 | 作用 | 需要 | 自检 |
 |---|---|---|---|
 | `scope_serial.py` | 示波器上位机：波形/游标/包络/FFT/CSV 导出 | pyqtgraph + PyQt5（可选）、pyserial（仅 `--port`） | `--selftest` |
-| `board_flash.py` | 上板：xsdb 烧 bit + dow elf + con，等 UART banner | xsdb（仅真烧）、pyserial（仅 banner） | `--selftest` |
+| `board_flash.py` | 上板：ps7_init + xsdb 烧 bit + dow elf + con，等 UART banner | xsdb（仅真烧）、pyserial（仅 banner） | `--selftest` |
+| `jtag_cmd.py` | 经 JTAG 邮箱下发**一条**命令（地址从 banner 抓） | xsdb、pyserial（仅 `--from-banner`） | `--dry` |
 | `protocol.py` | 三档协议编解码（纯标准库，被上面两个 import） | 无 | 无参数运行即自测 |
 | `README.md` | 本文件 | — | — |
 
@@ -84,7 +85,7 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 |---|---|---|
 | `dry`（默认） | 只 `[dry-run] CMD` 打印 | 接板前验证命令拼装 |
 | `serial` | 写 `CMD\n` 到同一个串口 TX | 调试 PL UART 路径 |
-| `mailbox` | 占位：打印"未实现"，返回 False | 真机正式路径 |
+| `mailbox` | 占位：打印"未实现"，返回 False（**单条命令请用 `tools\jtag_cmd.py`，见 §2.4**） | 真机正式路径 |
 
 **注意 H2**：PS UART1 收方向坏死（空跑 71,000 假字节/秒），所以板上收不到串口命令。
 正式命令走 **JTAG 邮箱** `g_jtag_line[64]/len/req`（xsdb 写内存）。邮箱 transport 需要
@@ -196,6 +197,43 @@ puts "board_flash: done (bit+elf downloaded, waiting for UART banner)"
 - 超时会打印最近收到的 200 字节内容，方便判断板子到底跑到哪。
 - xsdb 输出里出现 `ERROR` 但退出码是 0 时只告警（xsdb 有这种坏习惯）。
 
+### 2.4 jtag_cmd.py —— 经 JTAG 邮箱下发一条命令
+
+**为什么需要它**：H2 —— PS UART1 的**收方向坏死**，命令只能从 JTAG 邮箱进
+（固件轮询 `g_jtag_line[64] / g_jtag_len / g_jtag_req`，写 `req=1` 才算提交）。
+`board_flash.py` 只负责"把程序放上去"，`jtag_cmd.py` 负责"放上去之后发命令"。
+
+**邮箱地址每次编译都会变**（`.data.mailbox` 里的三个符号），所以**不许写死**：
+从固件 banner 的 `# MB line=0x.. len=0x.. req=0x..` 那一行抓。抓法有两种：
+
+```powershell
+# ① 自动：先复位板子让固件重打 banner，脚本自己抓三个地址
+& $py tools\jtag_cmd.py --cmd "STAT" --from-banner COM13
+
+# ② 手动：banner 已经打过了（或从串口日志里抄的地址），直接给
+& $py tools\jtag_cmd.py --cmd "VER" --mb-line 0x2718 --mb-len 0x2714 --mb-req 0x2710
+
+# 只看看会生成什么 Tcl（不开 xsdb、不碰板子；CI 用这个）
+& $py tools\jtag_cmd.py --cmd "CAP" --mb-line 0x2718 --mb-len 0x2714 --mb-req 0x2710 --dry
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--cmd` | 必填 | 命令字符串（≤63 B，不含 `\n`），如 `STAT` / `VER` / `PLCHK` |
+| `--from-banner COM` | — | 从该串口读 banner，正则抓 `# MB line=... len=... req=...` |
+| `--mb-line` / `--mb-len` / `--mb-req` | — | 三个符号地址（十进制或 `0x..`）；给了就不再读 banner |
+| `--banner-timeout` | 25 s | 等 banner 的最长时间 |
+| `--xsdb` | `D:\vivado\2025.2\Vivado\bin\xsdb.bat` | xsdb 路径 |
+| `--dry` | off | 只打印 Tcl，退出码 0 |
+
+- **写成三步、顺序不能换**：先写 `line[]`（按 32 位小端打包，最多 16 个 word），
+  再写 `len`，**最后**写 `req=1`。先写 `req` 会让固件读到半截命令。
+- 用 `targets -set -filter {name =~ "APU*"}`（APU 层）而不是 A9 核：CPU 在跑的时候
+  xsdb 的 `mrd` 会被拒绝，但 APU 层的 `mwr -force` 写通路可用；读回校验交给固件
+  （它会回 `# OK` / `# ERR`），回复从 UART1 TX 出来 —— 所以 `--from-banner` 那条链路
+  同时也是看回复的那条。
+- **别在 halted 状态用 `mrd` 读 `0x4001_xxxx`**（见 `docs/上板记录_v1.md` §3：会把 DAP 打进粘滞态）。
+
 ---
 
 ## 3. 协议（SPEC §4 的实现口径）
@@ -219,20 +257,21 @@ puts "board_flash: done (bit+elf downloaded, waiting for UART banner)"
 CRC16-CCITT-FALSE：`init=0xFFFF, poly=0x1021`，MSB first、不反转、xorout=0。
 已知向量：`crc16(b"123456789") == 0x29B1`（自测里断言）。
 
-### 3.2 两处 SPEC 数字对不上，工具的选择
+### 3.2 包络帧已定稿：`ns=256` / payload 512 B / 128 对
 
-SPEC §4 写"ENV 1 后每帧 256 对 MIN/MAX（512 字节）"，但 12 bit 采样下 256 对 =
-512 个 uint16 = **1024 字节**，两个数字不能同时成立。
+以前 SPEC §4 同时写"256 对 MIN/MAX"和"512 字节"，12 bit 下这两个数不能同时成立
+（256 对 = 1024 B）。**2026-11-29 固件定稿**：`ns=256` → **128 对** → **payload 512 B**
+（整帧 525 B，`flags.bit0=1`）。
 
-工具不猜、按帧头驱动：payload 恒为 `ns` 个 LE16，`flags.bit0=1` 时解释成交错 (min,max) 对，
-所以 **对数 = ns//2**。于是：
+工具的口径和它一致、而且不猜：payload 恒为 `ns` 个 LE16，`flags.bit0=1` 时解释成交错
+(min,max) 对，所以 **对数 = ns//2**、**值个数 = ns**。于是：
 
-| 固件发 | ns 字段 | payload | 对数 |
-|---|---|---|---|
-| 对齐"512 字节" | 256 | 512 B | 128 对 |
-| 对齐"256 对" | 512 | 1024 B | 256 对 |
+| 固件发 | ns 字段 | payload | 对数 | 帧长 |
+|---|---|---|---|---|
+| **v1 定稿（现状）** | 256 | 512 B | 128 对 | 525 B |
+| 若改发 256 对 | 512 | 1024 B | 256 对 | 1037 B |
 
-仿真源默认走第一种（ns=256），解析器两种都能吃。**固件定稿后如果换另一种，工具不用改。**
+解析器两种都能吃（长度全由帧头 `ns` 驱动），**不需要按 `flags.bit0` 切宽度**。
 
 ### 3.3 触发位置
 
@@ -289,6 +328,9 @@ H2：PS UART1 收方向坏死。串口命令只在 PL UART 路径下有意义，
 & $py tools\board_flash.py --selftest      # 24 项，退出码 0
 & $py tools\board_flash.py --dry --bit artifacts\fake.bit --elf artifacts\fake.elf
 & $py tools\protocol.py                    # 20 项，退出码 0
+
+# jtag_cmd.py 没有 --selftest（它只需 xsdb + 板子），离线验证用 --dry：
+& $py tools\jtag_cmd.py --cmd "STAT" --mb-line 0x2718 --mb-len 0x2714 --mb-req 0x2710 --dry   # 印出 Tcl，退出码 0
 ```
 
 `scope_serial.py --selftest` 的关键断言：sim 200 帧全解出、**坏帧 = 0**、
@@ -300,14 +342,15 @@ H2：PS UART1 收方向坏死。串口命令只在 PL UART 路径下有意义，
 
 ## 6. 已知未完成项
 
-1. **JTAG 邮箱 transport 未实现**（`MailboxTransport` 只是占位）。需要 S3 的
-   `g_jtag_line/g_jtag_len/g_jtag_req` 地址，以及"写串->置 len->置 req->等应答"的时序。
+1. **JTAG 邮箱 transport 只在 `jtag_cmd.py` 里落地了**：`scope_serial.py` 的
+   `MailboxTransport` 仍是占位（它要在 GUI 进程里每发一条命令都开一次 xsdb，
+   不如先把单条命令的路径跑通）。地址从 banner 抓，见 §2.4。
 2. **真板全链路未验证**：本机没有板子，`--dry` 只证明命令序列/Tcl 正确；
    banner 等待只对假 reader 做过单测（匹配/超时/分片/大小写）。
 3. **触发偏移**是占位（`--trig-pos`），等固件给真值。
 4. **界面只在 offscreen 下截图验证**过（波形/游标/包络/网格/状态栏都渲染正确），
    没在真人桌面上点过按钮；按钮回调逻辑靠 dry-run transport 单测覆盖。
-5. `ENV` 的 256 对 vs 512 字节二义性（§3.2）需要固件定稿后回填一句结论。
+5. ~~`ENV` 的 256 对 vs 512 字节二义性~~ **已定稿**（§3.2）：`ns=256` / 128 对 / 512 B payload。
 
 ---
 
