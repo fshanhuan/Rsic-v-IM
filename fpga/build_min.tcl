@@ -49,6 +49,7 @@
 #   -jobs   <n>             并行 job 数，默认 4（综合/实现都用它）
 #   -out    <dir>           产物目录，默认 <repo>/fpga/build
 #   -xdc    <file>          额外约束（可选；不给就不加，理由见 §4）
+#                           ★ v2：`-srcset core` 会**默认**再加 fpga/dac_pins.xdc
 #   -bdname <name>          BD 名，默认 soc_min
 #   -help                   打印这段用法
 # =============================================================================
@@ -494,12 +495,72 @@ if {[file exists [file join $SRC_DIR prog.hex]]} {
 #     ⇒ 默认不加 XDC 也能出位流，而且不会有 NSTD-1/UCIO-1（"端口没引脚"）。
 #   ★ 一旦你把 led/uart 引到引脚（`make_bd_pins_external`），就**必须**给 -xdc，
 #     否则 write_bitstream 会卡在 DRC NSTD-1/UCIO-1。
+# =============================================================================
+# ★★★ 2026-11-29 core_e2 状态：**模拟前端未打通，`-srcset core` 的 ADC 不可信** ★★★
+# -----------------------------------------------------------------------------
+# 已查死的事实（三个最小工程 + 一次真板，证据见 artifacts/core_e2/logs_*.log 与
+# D:\work\probe_xadc*\）：
+#   1) XADC 在 IP/BD 里时：综合给顶层端口插 IBUF，`VAUXP[11]` 被 IBUF 的**数字输出**
+#      驱动 ⇒ 模拟开关断开 ⇒ 真板 MEAS 恒 0（这就是 core_e1 的死因）。
+#   2) 想压掉 IBUF（综合属性 `IO_BUFFER_TYPE NONE`，fpga/adc_no_ibuf.xdc）：综合确实
+#      0 个 IBUF，但 `opt_design` 报 `DRC RPBF-1 IO port is missing a buffer`；把
+#      RPBF-1 降成 Warning 后，`place_design` 又报
+#      `ERROR: [Place 30-188] UnBuffered IOs: adc_p11 ... u_xadc(XADC)`。
+#   3) 端口上显式 IBUF、VAUXP 接 pad 侧网线：`ERROR: [Synth 8-5535] port ... has
+#      illegal connections`（不允许端口同时接 buffer 和其它东西）。
+#   ⇒ 2025.2 里"自己打包的 RTL + 顶层端口"接 bank-35 模拟脚**没有合法路径**。
+#
+# 当前树里的 `-srcset core` 是**中间态**（fpga/scope_top.sv 把 VAUXP 钉 0、不留模拟
+# 端口）—— 能过 opt/place，但**模拟输入没有意义**，不要把它的 ADC 当数据源。
+# **可用的位流仍是 artifacts/core_e1**（DAC/AWG/块门控全对，只有 AD11 是死的）。
+#
+# 下一步（Plan D，lead 定的方向）：BD 里换成 Xilinx 自己的 `xadc_wiz:3.3`
+#   `create_bd_cell -type ip -vlnv xilinx.com:ip:xadc_wiz:3.3 xadc_0`
+#   配置（已从 IP 里 dump 出来的真实属性名）：
+#     CONFIG.CHANNEL_ENABLE_VAUXP11_VAUXN11 {true}
+#     CONFIG.SEQUENCER_MODE {Continuous}   CONFIG.TIMING_MODE {Continuous}
+#     CONFIG.INTERFACE_SELECTION {ENABLE_DRP}   CONFIG.DCLK_FREQUENCY {36}
+#   它的模拟端口是 `vauxp11` / `vauxn11`（标量，名字不带 [11]），IP-XACT 里标成
+#   `diff_analog_io` —— 这是它可能过 DRC 的唯一理由。
+#   切过去时要改三处：① BD 里加 xadc_0、把 §5.6c 导出的 drp_* 接到它的 DRP 口、
+#   ② `set_property top` 回到 BD wrapper（scope_top 退休）、
+#   ③ vauxp11/vauxn11 导出成顶层端口名 `adc_p11/adc_n11`（dac_pins.xdc 正好能匹配）。
+# =============================================================================
+#   ★★ 2026-11-29（v2，RTL-A）：`-srcset core` **默认**加 `fpga/dac_pins.xdc`。
+#     为什么必须加：core 的顶层是 BD wrapper，而 §5.6c 已经把 DAC0832 的 13 根脚
+#     从被打包的 IP 导出成**顶层端口**。没有这份 xdc，write_bitstream 会在
+#     DRC NSTD-1/UCIO-1 上被挡下（"端口没引脚"），或者这些端口被当成无人使用。
+#     其它 srcset（axil / mod / gpio）一个 PL 引脚都不引出，**默认不加**，行为不变；
+#     同时 `-xdc` 仍然照旧生效（core 下两份都加，互不覆盖）。
+set DAC_XDC [file join $FPGA_DIR dac_pins.xdc]
 if {$EXTRA_XDC ne ""} {
     if {![file exists $EXTRA_XDC]} { error "找不到 -xdc 指定的约束: $EXTRA_XDC" }
     add_files -fileset constrs_1 -norecurse $EXTRA_XDC
     puts "==> 约束: $EXTRA_XDC"
 } else {
-    puts "==> 约束: 未加（B1' 无 PL 引脚，见本段注释；要加引脚请给 -xdc）"
+    puts "==> 约束: 未给 -xdc（B1' 无 PL 引脚，见本段注释）"
+}
+if {$SRCSET eq "core"} {
+    if {![file exists $DAC_XDC]} {
+        error "core 模式缺 DAC 引脚约束：$DAC_XDC（§5.6c 会导出 dac_* 顶层端口，没它出不了位流）"
+    }
+    add_files -fileset constrs_1 -norecurse $DAC_XDC
+    puts "==> 约束（-srcset core 默认）: $DAC_XDC（DAC0832 13 根脚，bank 35 / LVCMOS33）"
+
+    # ★★ v2 core_e2：**模拟输入不许有 IBUF**，而且这条必须在**综合**阶段生效。
+    #   背景（真板 + 网表实证）：`adc_p11/adc_n11` 被综合当普通数字输入，自动插了
+    #   `adc_p11_IBUF_inst`，于是 XADC 的 VAUXP[11] 被数字缓冲驱动 ⇒ 模拟开关没接上、
+    #   MEAS 恒 0。RTL 端口上已经写了 `(* io_buffer_type = "none" *)`，但 core 的顶层
+    #   是 BD wrapper，IBUF 是给 **wrapper 的端口**插的，IP 内部的属性管不到。
+    #   而 dac_pins.xdc 里不能放这条：synth 会把它当"实现专用"丢掉（日志原话：
+    #   "Implementation specific constraints ... ignored for synthesis"）。
+    #   ⇒ 单独一个文件 + `used_in_synthesis true`，综合阶段真的读它。
+    #   效果（core_e2 synth 实测）：`get_cells -hier -filter {REF_NAME == IBUF}`
+    #   从 2 个（adc_p11/adc_n11）变成 **0 个**。
+    # ★ core_e3（Plan D）：**不再需要** adc_no_ibuf.xdc —— 模拟脚由 BD 里的
+    #   xadc_wiz 以 diff_analog_io 接口提供，顶层根本没有 adc_p11/adc_n11 端口，
+    #   所以既不会有 IBUF 插进模拟通路，也不会撞 RPBF-1 / Place 30-188。
+    #   （文件 fpga/adc_no_ibuf.xdc 留在仓库里当历史记录，不再参与 core。）
 }
 # 顶层此时还没定（要等 BD 的 wrapper），先不 set_property top。
 
@@ -756,6 +817,131 @@ if {$SRCSET eq "mod"} {
     connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn] [get_bd_ports periph_resetn]
     puts "==> mod 导出：FCLK_CLK0（$FCLK_MHZ MHz）+ peripheral_aresetn → 顶层端口"
 }
+
+# ---- 5.6c core：DAC 13 脚导出 + **BD 内的 xadc_wiz**（core_e3 / Plan D）----
+#   ★ DAC 那 13 根还是老规矩：IP 的输出必须导出成顶层端口，否则 xdc 匹配不到、
+#     综合还会把它们当"没人用"优化掉。
+#   ★★ 模拟前端改用 Xilinx 自己的 `xadc_wiz` **放在 BD 里**（Plan D）：
+#     - 我们自己写的 RTL + 顶层端口接 bank-35 模拟脚，在 2025.2 上三条路全撞死
+#       （IBUF 串进模拟通路 / RPBF-1 / Place 30-188 / Synth 8-5535，证据见
+#        artifacts/core_e2/logs_*）；
+#     - xadc_wiz 的模拟脚在 IP-XACT 里挂的是 **diff_analog_io 接口**
+#       （component.xml: busInterface Vaux11 → portMaps V_P->vauxp11, V_N->vauxn11），
+#       所以必须用 `get_bd_intf_pins` / `make_bd_intf_pins_external` 处理，
+#       **不要** create_bd_port + connect_bd_net（那是给离散 pin 用的）。
+#   ★ DRP 六根现在全部**在 BD 内部**连接（slave_0.drp_* ↔ xadc_0.*），不再导出顶层。
+if {$SRCSET eq "core"} {
+    create_bd_port -dir O -from 7 -to 0 dac_d
+    set _dac_one [list dac_cs_n dac_wr1_n dac_wr2_n dac_xfer_n dac_ile]
+    foreach _n $_dac_one { create_bd_port -dir O $_n }
+    foreach _n [concat [list dac_d] $_dac_one] {
+        set _pin [get_bd_pins -quiet "$SLV_NAME/$_n"]
+        if {[llength $_pin] == 0} {
+            set _pin [get_bd_pins -quiet -of_objects [get_bd_cells $SLV_NAME] \
+                                 -filter "NAME == $_n"]
+        }
+        if {[llength $_pin] != 1} {
+            error "在 $SLV_NAME 上找不到唯一的引脚 '$_n'（找到 [llength $_pin] 个）"
+        }
+        set _l "?"; set _r "?"
+        catch { set _l [get_property LEFT  $_pin] }
+        catch { set _r [get_property RIGHT $_pin] }
+        connect_bd_net $_pin [get_bd_ports $_n]
+        puts "==> BD 端口：$SLV_NAME/$_n \[$_l:$_r\] ↔ 顶层 $_n"
+    }
+
+    # ---------------- xadc_wiz：模拟前端（Plan D）----------------
+    create_bd_cell -type ip -vlnv xilinx.com:ip:xadc_wiz:3.3 xadc_0
+    set _xadc [get_bd_cells xadc_0]
+    # ★★★ 2026-11-29 21:30：**这一行是模拟通路能不能活的关键**。
+    #   向导的 `SEQUENCER_MODE` 在本版本里是**禁用参数**（`[IP_Flow 19-3374] disabled
+    #   parameter ... ignored`），所以它实际跑在 **single-channel 模式**，而单通道模式
+    #   转换**哪一路**由 `CONFIG.SINGLE_CHANNEL_SELECTION` 决定 —— 默认是 `TEMPERATURE`！
+    #   于是 IP 生成的 HDL 里**根本不出现 vauxp11/vauxn11 端口**（只有 24 个端口），
+    #   synth 报 `[Synth 8-11365] named port connection 'vauxp11' does not exist`。
+    #   把它改成 VAUXP11_VAUXN11 ⇒ 端口出现、单通道连续转换 0x1B（正好是 DRP 读的地址，
+    #   也是 `rec_mmio` idx39 的 ch0 复位值），不需要序列器。
+    set _xcfg [list \
+        CONFIG.CHANNEL_ENABLE_VAUXP11_VAUXN11 {true} \
+        CONFIG.SINGLE_CHANNEL_SELECTION {VAUXP11_VAUXN11} \
+        CONFIG.TIMING_MODE      {Continuous} \
+        CONFIG.INTERFACE_SELECTION {ENABLE_DRP} \
+        CONFIG.DCLK_FREQUENCY   {36} \
+    ]
+    foreach {_k _v} $_xcfg {
+        if {[catch { set_property $_k $_v $_xadc } _m]} {
+            puts "WARN: xadc_0 设置 $_k=$_v 失败：$_m"
+        }
+    }
+    puts "==> xadc_0 配置：VAUXP11=[get_property CONFIG.CHANNEL_ENABLE_VAUXP11_VAUXN11 $_xadc] SINGLE_CH=[get_property CONFIG.SINGLE_CHANNEL_SELECTION $_xadc] TIMING=[get_property CONFIG.TIMING_MODE $_xadc]"
+    # ★★ 这里**不做** `reset_target/generate_target`：BD 里嵌套的 IP 只能由父设计
+    #   （也就是 `soc_min.bd`）重新生成，单独对一个 BD IP 调会报
+    #   `[Vivado 12-3564] The Nested sub-design ... can only be reset by its parent sub-design`。
+    #   而且真正让 `vauxp11` 不出现的原因是上面那个 `SINGLE_CHANNEL_SELECTION=TEMPERATURE`，
+    #   不是"产物没重新生成"—— 参数在**建 IP 时**就设对了，后面的正常流程（BD 生成 +
+    #   `soc_min_xadc_0_0_synth_1` OOC 综合）自然会用对的端口表。
+    #   下面这行只是把端口表打出来，跑完一眼能看出 vauxp11/vauxn11 在不在。
+    puts "==> xadc_0 pins:"
+    foreach _p [get_bd_pins -of_objects $_xadc] { puts "   PIN  [get_property NAME $_p]" }
+    puts "==> xadc_0 interface pins:"
+    foreach _p [get_bd_intf_pins -of_objects $_xadc] {
+        puts "   INTF [get_property NAME $_p]  vlnv=[get_property VLNV $_p]"
+    }
+
+    # DRP 六根：IP ↔ IP，全在 BD 内部
+    foreach {_x _s} [list daddr_in drp_daddr den_in drp_den dwe_in drp_dwe di_in drp_di] {
+        connect_bd_net [get_bd_pins xadc_0/$_x] [get_bd_pins $SLV_NAME/$_s]
+        puts "==> DRP: xadc_0/$_x ↔ $SLV_NAME/$_s"
+    }
+    foreach {_x _s} [list do_out drp_do drdy_out drp_drdy] {
+        connect_bd_net [get_bd_pins xadc_0/$_x] [get_bd_pins $SLV_NAME/$_s]
+        puts "==> DRP: xadc_0/$_x ↔ $SLV_NAME/$_s"
+    }
+    # 时钟/复位：与录音仪 IP 同源（BD 内部网络，不导出端口）
+    connect_bd_net [get_bd_pins processing_system7_0/FCLK_CLK0] [get_bd_pins xadc_0/dclk_in]
+    # ★ xadc_wiz 的 reset_in 是 **ACTIVE_HIGH**，而 periph_resetn 是 ACTIVE_LOW
+    #   ⇒ BD 直接连会报 [BD 41-238] POLARITY mismatch，必须插一个反相器。
+    create_bd_cell -type ip -vlnv xilinx.com:ip:util_vector_logic:2.0 xadc_rst_inv
+    set_property -dict [list CONFIG.C_OPERATION {not} CONFIG.C_SIZE {1}] [get_bd_cells xadc_rst_inv]
+    connect_bd_net [get_bd_pins rst_ps7/peripheral_aresetn]  [get_bd_pins xadc_rst_inv/Op1]
+    connect_bd_net [get_bd_pins xadc_rst_inv/Res]            [get_bd_pins xadc_0/reset_in]
+    puts "==> xadc_0/reset_in ← NOT(peripheral_aresetn)（极性 ACTIVE_HIGH）"
+    # 没用的端口钉常量（不引出）
+    catch {
+        create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 xadc_gnd
+        set_property -dict [list CONFIG.CONST_WIDTH {1} CONFIG.CONST_VAL {0}] [get_bd_cells xadc_gnd]
+        foreach _n {vp_in vn_in} {
+            catch { connect_bd_net [get_bd_pins xadc_gnd/dout] [get_bd_pins xadc_0/$_n] }
+        }
+    }
+
+    # ---- 模拟脚：**接口**（diff_analog_io），必须用 make_bd_intf_pins_external ----
+    set _vaux ""
+    foreach _p [get_bd_intf_pins -of_objects $_xadc] {
+        set _n [get_property NAME $_p]
+        if {[string match -nocase "*vaux*11*" $_n]} { set _vaux $_p }
+    }
+    if {$_vaux eq ""} {
+        error "xadc_0 上找不到 VAUX11 的接口脚（配置没落到 .xci？先看上面 INTF 列表）"
+    }
+    puts "==> VAUX11 接口脚 = [get_property NAME $_vaux]  vlnv=[get_property VLNV $_vaux]"
+    set _before [list]
+    foreach _p [get_bd_intf_ports -quiet] { lappend _before [get_property NAME $_p] }
+    make_bd_intf_pins_external $_vaux
+    foreach _p [get_bd_intf_ports -quiet] {
+        if {[lsearch -exact $_before [get_property NAME $_p]] < 0} {
+            puts "==> 新顶层接口端口: [get_property NAME $_p]  VLNV=[get_property VLNV $_p]"
+        }
+    }
+    puts "==> 现有全部顶层接口端口："
+    foreach _p [get_bd_intf_ports -quiet] {
+        set _v ""; catch { set _v [get_property VLNV $_p] }
+        puts "   INTFPORT [get_property NAME $_p]  vlnv=$_v"
+    }
+} else {
+    puts "==> DAC/模拟端口：-srcset $SRCSET 不导出（只有 core 需要）"
+}
+
 
 # ---- 5.7 AXI 连线：PS(M_AXI_GP0, AXI3) **直连** 互连 → 从口 ----
 #   ★ 不在中间放任何手工转换器（理由见 §5.3）。PS7 的 M_AXI_GP0 是 AXI3（带 WID、
@@ -1042,6 +1228,13 @@ if {$SRCSET eq "mod"} {
         error "mod 分支的 fpga/top_mod.sv 例化的是 soc_min_wrapper，-bdname 必须是 soc_min（当前 $BD_NAME）"
     }
     set_property top top_mod [current_fileset]
+} elseif {$SRCSET eq "core"} {
+    # ★★ core_e3（Plan D）：顶层回到 **BD wrapper**。
+    #   XADC 现在是 BD 里的 `xadc_wiz`（§5.6c），模拟脚以 `diff_analog_io` **接口**导出，
+    #   所以不需要 scope_top 那一层（它已经被证明走不通：见 §4.3 上方的 long note）。
+    #   这里显式设顶层，只是为了让日志里能看见"core 用 wrapper"这件事。
+    set_property top [file rootname [file tail $_wrap]] [current_fileset]
+    puts "==> core 顶层 = BD wrapper（XADC 在 BD 内，模拟脚走 diff_analog_io 接口）"
 } else {
     set_property top [file rootname [file tail $_wrap]] [current_fileset]
 }
@@ -1081,6 +1274,27 @@ if {[get_property PROGRESS [get_runs synth_1]] != "100%"} {
 puts "==> 综合完成"
 open_run synth_1 -name synth_1
 report_utilization -file "$OUT/util_post_synth.rpt"
+
+# ---- IBUF 观测（**只报警、不拦截**，2026-11-29 21:45 改）----
+#   ★ 为什么从 error 降成 WARN：原先的假设是"顶层的 IBUF 会让 XADC 采不到引脚，
+#     所以出现 IBUF 必须失败"。但**这条假设没有控制实验支持**：
+#       · Xilinx 自己的 XADC 参考设计（`xadc_wiz` 的 exdes）就是把 `VAUXP/VAUXN`
+#         接到普通顶层端口 —— 必然插 IBUF；
+#       · `xadc_wiz` 的模拟脚走 `diff_analog_io` 接口，可 wrapper 摊平后
+#         `Vaux11_0_v_p/_n` 仍然是普通 `input`，综合照样插 IBUF；
+#       · 我们在真板上读到的"恒 0"同时还有一个未排除的解释：**外部那根线当时就是 0 V**
+#         （用户量 J5-9 侧 ≈0 V、不随 DAC 变）。
+#   ⇒ 结论必须由**真板数据**裁决，不能由名字过滤裁决。所以这里只把计数和实例名打出来，
+#     让上板实验去判：若 `MEAS` 随 DAC 码值变化 ⇒ 模拟通路是通的，IBUF 只是"陪跑"；
+#     若仍然恒 0 且外部电压确认 0.9 V ⇒ 才是真的被 IBUF 掐断，那时再回头看这条。
+if {$SRCSET eq "core"} {
+    set _bad_ibuf [get_cells -hier -quiet -filter {REF_NAME == IBUF && (NAME =~ "*adc_*" || NAME =~ "*Vaux*")}]
+    puts "RESULT adc_ibuf = [llength $_bad_ibuf]"
+    foreach _c $_bad_ibuf { puts "   OBS_IBUF $_c" }
+    if {[llength $_bad_ibuf] > 0} {
+        puts "WARN: 模拟端口上出现 IBUF（$(_bad_ibuf)）。不拦截 —— 见本段注释：Xilinx 参考设计同样如此，必须由真板数据裁决。"
+    }
+}
 # BD 里的 IP 有没有真的进设计，综合这一步就能确认
 puts "RESULT synth cells = [llength [get_cells -hier]]"
 close_design
