@@ -53,13 +53,14 @@ SOF = b"\xA5\x5A"             # SPEC §4 二进制档帧头
 FRAME_VER = 0x01              # SPEC §4 ver(1)=0x01
 MAX_CMD_BYTES = 64            # SPEC §3：命令 ≤64 字节
 
-# SPEC §3 / docs/协议_v1.md §2.4：16 条正式命令（顺序 = 固件 `CMDS[]` 顺序，`HELP` 逐条打一行）
-# + 3 个别名（`ALIASES[]`，不占 16 条的名额）。PLCHK/PLCLK 都是 2026-11-29 新增；
+# SPEC §3 / docs/协议_v1.md §2.4：19 条正式命令（顺序 = 固件 `CMDS[]` 顺序，`HELP` 逐条打一行）
+# + 3 个别名（`ALIASES[]`，不占正式命令的名额）。PLCHK/PLCLK 都是 2026-11-29 新增；
 # `PLCLK` 已裁定为**第 16 条正式命令**（只读 PS 私有 SLCR，不碰 MMIO/AXI）。
+# v2.1（2026-11-29）：16 → 19 = v1 的 16 条 + MEAS + FFT + BODE（RVLOAD/FEATX 仍未做）。
 CMD_NAMES = ("HELP", "VER", "STAT", "PLCHK", "PLCLK", "RATE", "NS", "ENV", "CH",
-             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "PROD", "DAC", "AWG")
+             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "PROD", "DAC", "AWG", "BODE")
 ALIAS_NAMES = (("STOP", "PROD"), ("EDGE", "TRG"), ("FMT", "ENV"))
-CMD_COUNT = len(CMD_NAMES)    # == 18（v2.0：docs/SPEC_v2_增量.md；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
+CMD_COUNT = len(CMD_NAMES)    # == 19（v2.1：docs/协议_v1.md §2.4；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
 
 PASS, SKIP, FAIL = "PASS", "SKIP", "FAIL"
 
@@ -1194,6 +1195,518 @@ def _kv_brief(kv):
     return " ".join("%s=%s" % (k, kv[k]) for k in keys if k in kv)
 
 
+# ---------------------------------------------------------------------------
+# 4d. 波形 / 扫频类判据的输入解析（#2 / #11 / #12 / #13 / #14 / #15 / #21）
+# ---------------------------------------------------------------------------
+# 这一组的输入不是 STAT 的几个标量：
+#   #2       PROD 2 前后的 STAT 尾部 blk=；
+#   #11/#12  PRE 4 的 4 帧（周期数 / 首点历史）；
+#   #13      每条 AWG 设置之后紧跟的那段帧；
+#   #14/#15  BODE 的三行回包（n=/f=/a= 与 re=/im=/done=）；
+#   #21      PROD 2 之后流出来的帧。
+# 先把两件最容易做错的事抽成工具：按抓包字节顺序切小节、从字节范围里扫帧。
+# 为什么不用 read_frames 的全局游标：#8/#10 能忍「整份抓包的前 16 帧」，但 #11 要的是
+# PRE 4 出的那 4 帧、#21 要的是 PROD 2 出的帧 —— 拿到别人的帧就是拿错证据。
+# raw 抓包里 [名字] 标记是真的字节顺序，所以这里按节切；replay 只有命令级顺序。
+
+WAVE_VPP_MIN = 200        # 帧峰峰 < 200 码 = 帧里没有波形（只有噪声/温度），波形类判据 SKIP
+PERIOD_TOL = 1            # 档案 periods=256 的边界容差：abs(p-256) <= 1
+BODE_MIN_PTS = 8          # #14 的档案档位是 8 点（固件 BODE 4..16，默认 12）
+BODE_ROLLOFF_MIN = 1.5    # 首/末 >= 1.5 才算真的在滚降（档案 14 倍）
+BODE_RISE_MAX = 1.1       # 后半段允许的抖动：a[i+1] <= a[i] * 1.1
+
+
+def _sec_name(name):
+    """段名归一化：与 RawCaptureTransport.send() 同一口径（空白压成一个、转大写）。"""
+    return " ".join((name or "").split()).upper()
+
+
+def _hash_lines(raw, lo, hi):
+    """raw[lo:hi] 里以 # 开头的文本行；二进制段解出来的乱码行直接丢。"""
+    blob = bytes(raw[lo:hi]).decode("ascii", "replace")
+    out = []
+    for line in blob.split("\n"):
+        line = line.strip("\r").strip()
+        if line.startswith("#"):
+            out.append(line)
+    return out
+
+
+def _iter_sections(t):
+    """按抓包顺序给出 [(段名, 以 # 开头的行, lo, hi)]。
+
+    raw    : 按字节里的 [名字] 标记切，同一名字出现多次就出现多次（顺序是真的），
+             lo/hi 是该节正文的字节范围（给「这一节里有没有帧」用）。
+    replay : 只有 dict 的插入顺序，lo/hi = -1（顺序是真的，但没有字节范围）。
+    其它传输（fake/serial/jtag）返回 None —— 那上面没有抓包，判不了「哪条命令之后」。
+    """
+    raw = getattr(t, "raw", None)
+    hdr = getattr(t, "HDR", None)
+    if isinstance(raw, (bytes, bytearray)) and hdr is not None:
+        marks = [(m.start(), m.end(), m.group(1).decode("ascii", "replace"))
+                 for m in hdr.finditer(raw)]
+        out = []
+        for i, (_s, end, name) in enumerate(marks):
+            hi = marks[i + 1][0] if i + 1 < len(marks) else len(raw)
+            out.append((_sec_name(name), _hash_lines(raw, end, hi), end, hi))
+        return out
+    secs = getattr(t, "sections", None)
+    if isinstance(secs, dict):
+        return [(_sec_name(name),
+                 [ln.strip() for ln in lines if ln.strip().startswith("#")], -1, -1)
+                for name, lines in secs.items()]
+    return None
+
+
+def _has_section(t, name):
+    """抓包里有这一节吗？True/False；传输本身没有小节概念时给 None（不知道）。"""
+    secs = _iter_sections(t)
+    if secs is None:
+        return None
+    key = _sec_name(name)
+    return any(n == key for n, _l, _lo, _hi in secs)
+
+
+def _frames_between(t, lo, hi):
+    """在 raw[lo:hi] 里扫合法帧；跨出右边界的半帧不要。"""
+    raw = t.raw
+    hi = min(hi, len(raw))
+    out = []
+    off = max(lo, 0)
+    while off < hi:
+        idx = raw.find(SOF, off, hi)
+        if idx < 0:
+            break
+        try:
+            frame, nxt = parse_frame(raw, idx)
+        except FrameError:
+            off = idx + 1
+            continue
+        if nxt > hi:
+            break
+        out.append(frame)
+        off = nxt
+    return out
+
+
+def _frames_from_cmd(t, cmd, want):
+    """取 cmd 这条命令之后的那段帧（最多 want 帧）。
+
+    raw    : 按 [cmd] 小节的字节范围取（同名的多段按出现顺序累加）—— 拿到的是
+             这条命令真的出的帧，不是整份抓包里前 N 帧。
+    其它   : rewind + 发命令 + read_frames（与 #8/#10 的老口径一致）。
+    """
+    secs = _iter_sections(t)
+    if secs is not None:
+        key = _sec_name(cmd)
+        ranges = [(lo, hi) for name, _l, lo, hi in secs if name == key and lo >= 0]
+        if ranges:
+            out = []
+            for lo, hi in ranges:
+                out.extend(_frames_between(t, lo, hi))
+                if len(out) >= want:
+                    break
+            return out[:want]
+        if any(lo >= 0 for _n, _l, lo, _hi in secs):
+            return []                      # raw 抓包里没有这一节
+        t.rewind()                         # replay：只有文本行，退回全局读帧
+        try:
+            t.send(cmd)
+        except SkipCheck:
+            return []
+        return t.read_frames(want)
+    t.rewind()
+    t.send(cmd)
+    return t.read_frames(want)
+
+
+def _vpp(values):
+    """峰峰值（码）；空列表给 0。"""
+    return (max(values) - min(values)) if values else 0
+
+
+def _to_int(tok):
+    """抓包里的整数（十进制为主；BODE 的 re/im 可以是负数）。"""
+    tok = (tok or "").strip()
+    if not tok:
+        return None
+    try:
+        return int(tok, 10)
+    except ValueError:
+        try:
+            return int(tok, 0)
+        except ValueError:
+            return None
+
+
+def _num_list(text):
+    """逗号分隔的整数列表；有解析不了的就返回 None（缺口不猜）。"""
+    out = []
+    for tok in (text or "").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        value = _to_int(tok)
+        if value is None:
+            return None
+        out.append(value)
+    return out
+
+
+def _bode_runs(t):
+    """把抓包里以 # BODE 开头的行按三行一组解析出来。
+
+    固件形状（sw/ps/scope_v1.c 的 fn_bode，每行一次 uart_puts）：
+      # BODE n=12 f=100,162,... a=<mag>,...
+      # BODE re=<s32>,... im=<s32>,...
+      # BODE done=<0|1>
+    返回 [{'n','f','a','re','im','done','raw'}]；行不完整时对应键缺省（判据自己判缺不缺）。
+    """
+    secs = _iter_sections(t)
+    if secs is None:
+        return []
+    lines = []
+    for _name, hash_lines, _lo, _hi in secs:
+        for ln in hash_lines:
+            if ln.upper().startswith("# BODE"):
+                lines.append(ln)
+    runs = []
+    cur = None
+    for ln in lines:
+        kv = parse_kv(ln)
+        if "n" in kv:
+            cur = {"n": _to_int(kv["n"]), "f": _num_list(kv.get("f")),
+                   "a": _num_list(kv.get("a")), "raw": [ln]}
+            runs.append(cur)
+            continue
+        if cur is None:
+            continue
+        if ("re" in kv) or ("im" in kv):
+            cur["re"] = _num_list(kv.get("re"))
+            cur["im"] = _num_list(kv.get("im"))
+        if "done" in kv:
+            cur["done"] = _to_int(kv["done"])
+        cur["raw"].append(ln)
+    return runs
+
+
+def _bode_mags(run):
+    """幅度序列：优先用 a=；没有 a= 就用 re/im 的模长（固件两行都会打）。"""
+    a = run.get("a") or []
+    if a:
+        return a
+    re = run.get("re") or []
+    im = run.get("im") or []
+    if len(re) == len(im) and re:
+        return [int((x * x + y * y) ** 0.5) for x, y in zip(re, im)]
+    return []
+
+
+def c02_prod2_blk(t, ctx):
+    """#2 `PROD 2` 自动打开 PL 块门控（软件影子 `blk=1`）。
+
+    判什么：抓包里 PROD 2 回显**之后**的 STAT 行尾部应出现 blk=1，再往后的 STAT
+    应回到 blk=0（证明门控开得起来也关得掉）。v2.2 固件把 idx38.bit3 读回或
+    软件影子 `blk=` 追加在 STAT 最后（sw/ps/scope_v1.c 的 fn_stat，只追加不改顺序）。
+
+    前置不足一律 SKIP（不 FAIL）：
+      * 一行 STAT 都没有 / 所有 STAT 都没有 blk= ⇒ 旧固件，块门控影子不可观测；
+      * 有 blk= 但抓包里没有 PROD 2 的记录 ⇒ 抓的时候没下发过这条命令；
+      * PROD 2 之后没有 STAT，或 blk=1 之后没有 STAT 再报 blk=0 ⇒ 证据没覆盖到。
+    """
+    secs = _iter_sections(t)
+    if secs is None:
+        raise SkipCheck("当前传输没有可切分的抓包小节（活链路上没有抓包），判不了 PROD 2 前后的 blk= 变化")
+    stat_rows = []
+    for idx, (_name, lines, _lo, _hi) in enumerate(secs):
+        for ln in lines:
+            if ln.upper().startswith("# STAT"):
+                stat_rows.append((idx, ln, parse_kv(ln)))
+    if not stat_rows:
+        raise SkipCheck("抓包里没有任何 STAT 回包，判不了 blk=（先抓一段带 STAT 的会话）")
+    if not any("blk" in kv for _i, _ln, kv in stat_rows):
+        raise SkipCheck("STAT 没有 blk= 字段，块门控影子不可观测"
+                        "（旧固件；SPEC §3 的 STAT 字段集里也没有它）")
+    prod2 = [i for i, (name, _l, _lo, _hi) in enumerate(secs) if name == "PROD 2"]
+    if not prod2:
+        raise SkipCheck("抓包里有 STAT 的 blk=，但没有 PROD 2 的记录（抓的时候没下发过这条命令）")
+    first2 = prod2[0]
+    echoes = [ln for ln in secs[first2][1] if ln.upper().startswith("# OK PROD")]
+    if not echoes:
+        # 段在、但没有成功回显：命令没被接受或回复丢了 —— 这不能算「门控没打开」的证据
+        seen = (secs[first2][1] or ["（这一节里没有任何回包行）"])[0]
+        raise SkipCheck("抓包里有 PROD 2 的段，但没有 # OK PROD 2 的成功回显（首个回包行：%s）" % seen)
+    after = [kv for i, _ln, kv in stat_rows if i >= first2]
+    before = [kv.get("blk") for i, _ln, kv in stat_rows if i < first2]
+    if not after:
+        raise SkipCheck("PROD 2 之后没有 STAT 回包，判不了块门控有没有开")
+    blks = [kv.get("blk") for kv in after]
+    opened = next((k for k, b in enumerate(blks) if b == "1"), None)
+    if opened is None:
+        return False, ("PROD 2 之后 STAT 的 blk= 一直是 0（序列=%s）：块门控没打开" % blks)
+    if not [b for b in blks[opened + 1:] if b == "0"]:
+        raise SkipCheck("PROD 2 之后 blk=1 出现了，但再没有 STAT 报 blk=0"
+                        "（抓包没覆盖到关块门控 / 停帧那一刻）")
+    return True, ("PROD 2 之后 STAT 的 blk= 序列=%s：先 1 后 0，门控开得起来也关得掉"
+                  "（PROD 2 之前的 blk=%s）" % (blks, before))
+
+
+def c11_frame_periods(t, ctx):
+    """#11 每帧是完整三角波（`periods=256,256,256,256`）。
+
+    输入：PRE 4 的 4 帧（firmware 配方 NS 1024 + `AWG <fs/4> 128 128 tri`：
+    每周期 4 点 ⇒ 每帧 256 个完整周期）。周期数用 count_periods 从帧内自己数。
+
+    前置不足 SKIP（不 FAIL）：帧数 < 4；或 4 帧里最大峰峰 < 200 码 —— 那说明 DAC
+    没接/没开，帧里只有噪声或温度（老夹具就是 17 码的温度噪声），波形类判据的
+    输入前提不成立。
+    """
+    frames = _frames_from_cmd(t, "PRE 4", 4)
+    if len(frames) < 4:
+        raise SkipCheck("PRE 4 只拿到 %d/4 帧，判不了每帧的周期数" % len(frames))
+    vpps = [_vpp(f.values) for f in frames]
+    if max(vpps) < WAVE_VPP_MIN:
+        raise SkipCheck("帧内没有波形（峰峰 %d..%d 码 < %d）：波形类判据的输入前提不成立"
+                        "（DAC 没接/没开，帧里只有噪声或温度）"
+                        % (min(vpps), max(vpps), WAVE_VPP_MIN))
+    periods = [count_periods(f.values) for f in frames]
+    off = [p for p in periods if abs(p - ARCHIVE_PERIODS) > PERIOD_TOL]
+    if off:
+        return False, ("4 帧周期数=%s（vpp=%s），与档案 periods=%d 相差超过 %d"
+                       % (periods, vpps, ARCHIVE_PERIODS, PERIOD_TOL))
+    return True, ("periods=%s（PRE 4 的 4 帧，每帧 %d 点，vpp=%s；容差 %d 个周期）"
+                  % (periods, frames[0].ns, vpps, PERIOD_TOL))
+
+
+def c12_frame_history(t, ctx):
+    """#12 四帧内容不同（连续历史），档案首点 =[3186, 3184, 3185, 3186]。
+
+    判什么：PRE 4 的 4 帧首点不全相等，且至少 3 个两两不同的值 —— 那说明它们是
+    硬件 FIFO 连续给出的不同时刻，不是同一块内容重复发 4 遍。
+
+    前置不足 SKIP：帧数 < 4；或峰峰 < 200 码（没有波形，见 #11 同一门槛）。
+    FAIL 时点名「逐字节相同」这种画面通常是 AWG 频率与帧率锁相（4 点/周期），
+    提示换一个不与帧率锁相的频率（如 AWG 1000）再抓。
+    """
+    frames = _frames_from_cmd(t, "PRE 4", 4)
+    if len(frames) < 4:
+        raise SkipCheck("PRE 4 只拿到 %d/4 帧，判不了连续历史" % len(frames))
+    vpps = [_vpp(f.values) for f in frames]
+    if max(vpps) < WAVE_VPP_MIN:
+        raise SkipCheck("帧内没有波形（峰峰 %d..%d 码 < %d）：波形类判据的输入前提不成立"
+                        "（DAC 没接/没开，帧里只有噪声或温度）"
+                        % (min(vpps), max(vpps), WAVE_VPP_MIN))
+    firsts = [f.values[0] for f in frames if f.values]
+    if len(firsts) < 4:
+        raise SkipCheck("有帧一个采样点都没有，判不了首点")
+    distinct = len(set(firsts))
+    if distinct >= 3:
+        return True, "首点=%s（%d 个不同值）：4 帧不是同一块内容，连续历史成立" % (
+            firsts, distinct)
+    if len({bytes(f.payload) for f in frames}) == 1:
+        return False, ("首点=%s，且 4 帧逐字节相同：这是同一块内容重复发（4 点/周期的"
+                       "频率与帧率锁相时会这样）。换一个不与帧率锁相的频率、如 AWG 1000，再抓"
+                       % firsts)
+    return False, "首点=%s 只有 %d 个不同值（要 >=3 个）：4 帧太像了" % (firsts, distinct)
+
+
+def c13_awg_linearity(t, ctx):
+    """#13 AWG 线性度 `F2000/F1000 ≈ 2.0`（档案 1017 Hz / 1920 Hz -> 1.89）。
+
+    输入：抓包里每条 AWG 成功回显（`# OK AWG hz=.. f=.. div=.. inc=.. shape=..`），
+    以及它之后、下一条 AWG 之前的那段帧。实测频率用 measure_hz/count_periods 从
+    帧内自己数 —— **不用**回包里的 f=：那是固件按频率字算出来的理论值，拿它比
+    等于自己证自己（这条判据的价值就在这个区别上）。
+
+    取最低的两个不同频率 f1 < f2，实测比 f2/f1 落在 [1.6, 2.2] 判 PASS。
+    前置不足 SKIP：不同频率少于 2 个；或这些频点后面没有跟可测的波形帧（峰峰
+    < 200 码 / 数不出周期）；replay 抓包没有字节范围 ⇒ 判不了帧属于哪一档。
+    """
+    secs = _iter_sections(t)
+    if secs is None:
+        raise SkipCheck("当前传输没有可切分的抓包小节，判不了 AWG 设置与帧之间的先后关系")
+    settings = []
+    for idx, (_name, lines, _lo, _hi) in enumerate(secs):
+        for ln in lines:
+            if not ln.upper().startswith("# OK AWG"):
+                continue
+            kv = parse_kv(ln)
+            hz = _as_int(kv, "hz")
+            f = _as_int(kv, "f")
+            freq = hz if hz is not None else f
+            if freq is None:
+                continue                   # `# OK AWG off`：不是频点
+            settings.append((idx, freq, f if f is not None else freq))
+    freqs = sorted({s[1] for s in settings})
+    if len(freqs) < 2:
+        raise SkipCheck("抓包里 AWG 回显少于 2 个不同频率（有 %d 个）：判不了 F2000/F1000 的线性度"
+                        % len(freqs))
+    if any(lo < 0 for _n, _l, lo, _hi in secs):
+        raise SkipCheck("replay 抓包没有字节范围：帧和 AWG 设置之间的先后关系不可知"
+                        "（请用 raw 抓包判线性度）")
+    fclk = ctx.get("fclk") or FCLK_JTAG_HZ
+    measured = {}                      # 理论频率 -> [每次的实测频率]
+    for k, (idx, hz, _f) in enumerate(settings):
+        lo = secs[idx][3]
+        hi = secs[settings[k + 1][0]][2] if k + 1 < len(settings) else len(t.raw)
+        frames = _frames_between(t, lo, hi)
+        if not frames:
+            continue
+        if max(_vpp(f.values) for f in frames) < WAVE_VPP_MIN:
+            continue                   # 这一段没有波形，不能拿它算频率
+        hz_meas = [h for h in measure_hz(frames, fclk) if h > 0]
+        if not hz_meas:
+            continue
+        measured.setdefault(hz, []).append(sum(hz_meas) / len(hz_meas))
+    usable = sorted(hz for hz, vals in measured.items() if vals)
+    if len(usable) < 2:
+        raise SkipCheck("AWG 回显有 %d 个不同频率，但只有 %d 个频点后面跟着可测的波形帧"
+                        "（峰峰 < %d 码或数不出完整周期）"
+                        % (len(freqs), len(usable), WAVE_VPP_MIN))
+    f1, f2 = usable[0], usable[1]
+    m1 = sum(measured[f1]) / float(len(measured[f1]))
+    m2 = sum(measured[f2]) / float(len(measured[f2]))
+    if m1 <= 0:
+        raise SkipCheck("f=%d 那一档的实测频率是 0，比值无意义" % f1)
+    ratio = m2 / m1
+    detail = ("AWG 设置 f1=%d f2=%d -> 帧内实测 %.0f Hz / %.0f Hz = %.2f"
+              "（判据要 [1.6, 2.2]，档案 1.89）" % (f1, f2, m1, m2, ratio))
+    if not (1.6 <= ratio <= 2.2):
+        return False, detail + "：两档设置差 %d 倍，输出却没跟上" % (f2 // f1 if f1 else 0)
+    return True, detail
+
+
+def c14_bode_points(t, ctx):
+    """#14 `BODE` 返回 8 个频点（档案 8 点；固件默认 12 点，BODE 8 也合法）。
+
+    解析固件 fn_bode 的三行回包：
+      # BODE n=<点数> f=<升序频点> a=<每点幅度>
+      # BODE re=<s32> im=<s32>          （每个频点的复数分量）
+      # BODE done=<0|1>
+    判 n >= 8、f 严格递增、且每个频点都有幅度与复数分量（列表长度都等于 n）。
+    抓包里没有 # BODE ⇒ SKIP（抓的时候没跑 BODE）。
+    """
+    runs = _bode_runs(t)
+    if not runs:
+        secs = _iter_sections(t) or []
+        errs = [ln for name, lines, _lo, _hi in secs if name.startswith("BODE")
+                for ln in lines if ln.upper().startswith("# ERR")]
+        if errs:
+            return False, "BODE 跑了但报错：%s" % errs[0]
+        raise SkipCheck("抓包里没有 # BODE 回包（抓的时候没跑 BODE）")
+    run = runs[0]
+    n = run.get("n") or 0
+    freqs = run.get("f") or []
+    mags = _bode_mags(run)
+    res = run.get("re") or []
+    ims = run.get("im") or []
+    problems = []
+    if n < BODE_MIN_PTS:
+        problems.append("点数 n=%d < %d" % (n, BODE_MIN_PTS))
+    if len(freqs) != n:
+        problems.append("f= 列表 %d 个，与 n=%d 不符" % (len(freqs), n))
+    if len(mags) != n:
+        problems.append("幅度 a= %d 个，与 n=%d 不符" % (len(mags), n))
+    if len(res) != n or len(ims) != n:
+        problems.append("复数分量 re/im=%d/%d 个，与 n=%d 不符" % (len(res), len(ims), n))
+    if len(freqs) == n and len(freqs) > 1:
+        bad = [(freqs[i], freqs[i + 1]) for i in range(len(freqs) - 1)
+               if freqs[i + 1] <= freqs[i]]
+        if bad:
+            problems.append("频率不是严格递增（首例 %d -> %d）" % bad[0])
+    if problems:
+        return False, "BODE 回包不合格：" + "；".join(problems)
+    return True, ("n=%d 点，f=%d..%d Hz 严格递增，每点都有 a=/re=/im=；done=%s"
+                  % (n, freqs[0], freqs[-1], run.get("done", "?")))
+
+
+def c15_bode_rolloff(t, ctx):
+    """#15 幅频单调滚降（档案首点=80528 末点=5718，14 倍）。
+
+    用 #14 的 a= 序列。判定口径按我们的硬件现实（lead 2026-11-29 订正）：
+      * 首/末 >= 1.5（真有明显滚降）且后半段单调非增（容差 10%）⇒ PASS；
+      * 响应是平的（0.67 <= 首/末 < 1.5）⇒ SKIP：我们的环路是 DAC -> 分压 ->
+        XADC 直连、没有模拟低通，理论上只剩 DAC 零阶保持的 sinc 滚降（20 kHz 处
+        约 -0.4 dB），档案那 14 倍来自丢失项目那套带抗混叠的前端；
+      * 末点 > 首点 * 1.5（高频反而涨）⇒ FAIL：那是真坏了。
+    数据不足（没 BODE / 点太少 / 频率表与幅度表对不上）⇒ SKIP。
+    """
+    runs = _bode_runs(t)
+    if not runs:
+        raise SkipCheck("#14 的数据不足：抓包里没有 # BODE 回包（抓的时候没跑 BODE）")
+    run = runs[0]
+    mags = _bode_mags(run)
+    freqs = run.get("f") or []
+    if len(mags) < 4:
+        raise SkipCheck("#14 的数据不足：BODE 只有 %d 个幅度点（判滚降至少要 4 点）" % len(mags))
+    if len(freqs) != len(mags):
+        raise SkipCheck("#14 的数据不足：频率 %d 个、幅度 %d 个，对不上"
+                        % (len(freqs), len(mags)))
+    first, last = mags[0], mags[-1]
+    if first <= 0:
+        raise SkipCheck("BODE 首点幅度 = 0，首末比无意义")
+    ratio = (first / float(last)) if last > 0 else float("inf")
+    k = max(2, (len(mags) + 2) // 3)           # 后 1/3 点（至少 2 点）
+    tail = mags[-k:]
+    rises = [(i, tail[i], tail[i + 1]) for i in range(len(tail) - 1)
+             if tail[i + 1] > tail[i] * BODE_RISE_MAX]
+    shown = ("首点=%d 末点=%d 首/末=%.2f（后半段 %d 点：%s）"
+             % (first, last, ratio, len(tail), tail))
+    if ratio < (1.0 / BODE_ROLLOFF_MIN):
+        return False, shown + "：末点 > 首点*1.5，高频反而涨，这是真坏了"
+    if ratio < BODE_ROLLOFF_MIN:
+        raise SkipCheck(
+            "响应是平的：" + shown + "。我们的环路是 DAC -> 100Ω/330Ω 分压 -> XADC 直连、"
+            "没有模拟低通，理论上只剩 DAC 零阶保持的 sinc 滚降（20 kHz 处约 -0.4 dB），"
+            "所以档案那 14 倍滚降（80528 -> 5718）来自丢失项目那套带抗混叠的模拟前端，"
+            "在我们的硬件上前提不存在；BODE 数据本身合格与否由 #14 判定")
+    if rises:
+        return False, shown + "：后半段明显回升（tail[%d]=%d -> tail[%d]=%d，容差 %.0f%%）" % (
+            rises[0][0], rises[0][1], rises[0][0] + 1, rises[0][2],
+            (BODE_RISE_MAX - 1.0) * 100.0)
+    return True, shown + "：首点远大于末点且后半段单调非增（容差 %.0f%%）" % (
+        (BODE_RISE_MAX - 1.0) * 100.0)
+
+
+def c21_prod2_frames(t, ctx):
+    """#21 `PROD 2` 帧里有真实数据（非 0 平线，档案 22 帧 峰峰=3178 均值=1839 period=40.0）。
+
+    PROD 2 在块门控下每帧 RESET 重新武装一块、帧真的从 UART 出来（v2.2 固件）。
+    判 PASS 要同时满足：帧数 >= 4、每帧峰峰 >= 200 码、每帧均值落在 (200, 3900)
+    （不贴地也不贴顶）、且至少一帧能数出完整周期。
+
+    前置不足 SKIP：抓包里没有 PROD 2；帧数 < 4；所有帧峰峰 < 200（平线/只有噪声）。
+    """
+    present = _has_section(t, "PROD 2")
+    if present is False:
+        raise SkipCheck("抓包里没有 PROD 2 段（抓的时候没下发过这条命令）：判不了块模式的帧")
+    frames = _frames_from_cmd(t, "PROD 2", 22)
+    if len(frames) < 4:
+        raise SkipCheck("PROD 2 只出 %d 帧（< 4）：判不了帧里的内容" % len(frames))
+    vpps, means, periods = [], [], []
+    for f in frames:
+        vals = f.values
+        vpps.append(_vpp(vals))
+        means.append((sum(vals) / float(len(vals))) if vals else 0.0)
+        periods.append(count_periods(vals))
+    if max(vpps) < WAVE_VPP_MIN:
+        raise SkipCheck("帧是平线/只有噪声（峰峰 %d..%d 码 < %d）：PROD 2 的输入没有波形"
+                        % (min(vpps), max(vpps), WAVE_VPP_MIN))
+    flat = [i for i, v in enumerate(vpps) if v < WAVE_VPP_MIN]
+    if flat:
+        return False, "%d/%d 帧是平线（第 %s 帧峰峰=%s）" % (
+            len(flat), len(frames), [i + 1 for i in flat], [vpps[i] for i in flat])
+    out = [i for i, m in enumerate(means) if not (200.0 < m < 3900.0)]
+    if out:
+        return False, "%d/%d 帧均值越界（第 %s 帧 mean=%s；要落在 (200, 3900)）" % (
+            len(out), len(frames), [i + 1 for i in out], ["%.0f" % means[i] for i in out])
+    if max(periods) <= 0:
+        return False, ("帧有幅度但一个完整周期都数不出来（count_periods=%s）："
+                       "要么不是周期信号，要么 AWG 频率太低、一帧装不下一个周期" % periods)
+    return True, ("%d 帧 峰峰=%d..%d 均值=%.0f period=%s（每帧 vpp >= %d、均值居中、有完整周期）"
+                  % (len(frames), min(vpps), max(vpps), sum(means) / len(means),
+                     periods, WAVE_VPP_MIN))
+
 
 # ---- 22 项总表 ------------------------------------------------------------
 # 每条的 title/expect 是档案原文（照抄），impl/reason 是本框架对 v1 的诚实判定。
@@ -1203,7 +1716,10 @@ INLINE = (
               "# FEATX mismatch=0 items=10 (min/max/sum/zc/zcf/zcl/above/almn/almf/trig)",
               "skip", "v1 命令集（SPEC §3，硬上限 16 条）没有 FEATX；软核特征块与 t9_phase.py 都不在 v1 交付范围"),
     Criterion(2, "`PROD 2` 自动打开 PL 块门控（软件影子）", "blk=1",
-              "skip", "v1 没有寄存器读回命令，idx38 bit3 的软件影子无法观测；SPEC §3 的 STAT 字段集也不含 blk"),
+              "impl", fn=c02_prod2_blk, transports=("raw", "replay"),
+              reason="v2.2 固件把 blk=（idx38.bit3 读回 OR 软件影子）追加在 STAT 最后一行，"
+                     "所以「PROD 2 之后 STAT 报 blk=1、再往后回 blk=0」就是块门控真的在开、也关得掉的直接证据；"
+                     "旧固件的 STAT 没有 blk= -> SKIP（不可观测，不是门控坏了）"),
     Criterion(3, "`STAT` 报硬件采样率（`fs = fclk/312`，不用弹 FIFO）",
               "fshw=115740 fclk=36111110 fclk/312=115740",
               "impl", fn=c03_stat_fshw, needs_pl=True),
@@ -1229,20 +1745,29 @@ INLINE = (
     Criterion(10, "`PRE 4` 返回 4 帧", "4 帧 bad=0",
               "impl", fn=c10_pre4, needs_frames=True, needs_pl=True),
     Criterion(11, "每帧是完整三角波", "periods=256,256,256,256",
-              "skip", "periods=256 的输入前提是 11-22 的默认锯齿 DAC（`DACW 0` = saw/full/no-offset/no-div）；"
-                      "v1 没有 DACW，`DAC 0..255` 只能出静态电平，256 周期无法复现。周期计数算法已在"
-                      "--selftest 里用合成 4 点/周期波形自证（能数出 256），等 v1 有波形发生器后再启用"),
+              "impl", fn=c11_frame_periods, transports=("raw", "replay"), needs_frames=True,
+              reason="v2.1 的 AWG 有硬件（board/awg_dds.sv，shape=1 三角），PRE 4 的 4 帧真的从 UART 出来；"
+                     "配方 NS 1024 + AWG 29106（= 实测 fs/4）-> 每周期 4 点、每帧 256 周期，"
+                     "周期数用 count_periods 从帧内自己数。帧峰峰 < 200 码（老夹具里的温度噪声）-> 没有波形，SKIP 不 FAIL"),
     Criterion(12, "四帧内容不同（连续历史）", "首点 =[3186, 3184, 3185, 3186]",
-              "skip", "v1 的 `AWG` 未实现（sw/ps/scope_v1.c:fn_awg 直接返回 ERR_NOT_IMPL，"
-                      "编码待 docs/寄存器表_v1），DAC 只能写静态电平 ⇒ 四帧内容必然相同，"
-                      "判据的输入前提不成立；`PRE 4` 的帧数与 seq 递增由 #10 判"),
+              "impl", fn=c12_frame_history, transports=("raw", "replay"), needs_frames=True,
+              reason="PRE 4 的 4 帧由硬件 FIFO 连续给出，首点至少有 3 个不同值就证明它们是不同时刻的采集、"
+                     "不是同一块内容重复发；4 帧逐字节相同是配方问题（频率与帧率锁相），FAIL 时提示换 AWG 1000"),
     Criterion(13, "AWG 线性度 `F2000/F1000 ≈ 2.0`", "1017 Hz / 1920 Hz → 1.89",
-              "skip", "v1 的 `AWG` 未实现（fn_awg → ERR_NOT_IMPL），给不出 F1000/F2000 两档输出；"
-                      "等寄存器表定下 idx22 编码再启用（届时用 `count_periods` 从帧内自己算频率）"),
+              "impl", fn=c13_awg_linearity, transports=("raw", "replay"), needs_frames=True,
+              reason="v2.1 的 AWG 真的写 idx22/idx51 并回 hz=/f=/div=/inc=/shape=，两档设置后面各跟一段帧；"
+                     "实测频率从帧内 count_periods 自己算（回包的 f= 是频率字算出的理论值，用它判等于自己证自己）"),
     Criterion(14, "`BODE` 返回 8 个频点", "8 点",
-              "skip", "`BODE` 不在 v1（SPEC §3 禁止出现 BODE，第二轮再加）"),
+              "impl", fn=c14_bode_points, transports=("raw", "replay"),
+              reason="v2.1 的 BODE 先扫 AWG 再做 FFT，回三行（n=/f=/a=、re=/im=、done=）；"
+                     "n >= 8 且频率严格递增、每点都有幅度与复数分量就能判。固件默认 12 点、BODE 8 也合法，"
+                     "所以口径是「至少 8 点」而不是「正好 8 点」"),
     Criterion(15, "幅频单调滚降", "首点=80528 末点=5718",
-              "skip", "依赖 `BODE`（#14），v1 没有"),
+              "impl", fn=c15_bode_rolloff, transports=("raw", "replay"),
+              reason="BODE 的 a= 序列就是幅频响应，但档案的 14 倍滚降来自丢失项目那套模拟前端"
+                     "（DAC 后带低通/抗混叠）；我们这条路是 DAC0832 -> 100Ω/330Ω 分压 -> XADC 直连、"
+                     "没有模拟低通，理论只剩 DAC 零阶保持的 sinc 滚降（20 kHz 处约 -0.4 dB），"
+                     "所以实测多半是平的 -> SKIP 并写明原因（真滚降 1.5 倍以上且后半段不回升才 PASS，高频反而涨才 FAIL）"),
     Criterion(16, "越界触发报警", "alm=1 almn=133",
               "impl", fn=c16_alarm_triggered, transports=("raw", "replay"),
               reason="v2.0 固件在 STAT 尾部给 alm=/almn=（越界判定在固件侧，SPEC_v2_增量 §1）"),
@@ -1257,8 +1782,10 @@ INLINE = (
     Criterion(20, "软核在发布帧（`plseq` 增长）", "plseq 5722 -> 6115（+393）",
               "skip", "plseq 是软核发布帧的序号，v1 没有软核发布通路，也没有该字段"),
     Criterion(21, "`PROD 2` 帧里有真实数据（非 0 平线）", "22 帧 峰峰=3178 均值=1839 period=40.0",
-              "skip", "同 #12：v1 的 `AWG` 未实现、DAC 只能写静态电平 ⇒ 帧是平线，"
-                      "`PROD 2` 的帧数与 CRC 由 #8/#10 同一套收发通路覆盖；峰峰/周期要等波形发生器落地"),
+              "impl", fn=c21_prod2_frames, transports=("raw", "replay"), needs_frames=True,
+              reason="v2.2 的 PROD 2 在块门控下每帧 RESET 重新武装一块、帧真的从 UART 出来；"
+                     "帧峰峰 >= 200 码、均值不贴地不贴顶、且能数出完整周期，就说明帧里是波形不是平线；"
+                     "帧数 < 4 或全部帧峰峰 < 200（DAC 没接/没开）-> SKIP"),
     Criterion(22, "`RVLOAD` 写 IROM 后新程序在跑（`FEATVER`）", "featver=0x46540001",
               "skip", "`RVLOAD` 不在 v1（SPEC §3 明确 RVLOAD 第二轮再加），没有热加载通路"),
 )
@@ -1426,7 +1953,8 @@ SUITES = (
           (3, 8, 10),
           "档案只留了套件汇总（38 PASS），逐项判据原文随原文件丢失；"
           "本框架只复用内联表里与之同源的 3 条，其余 35 项无法复现"
-          "（其中 #12/#21 这一类的输入前提要 v1 有波形发生器）"),
+          "（#12/#21 这一类需要「帧里有波形」，v2.1 起 `AWG` 已有、"
+          "但原套件的逐项文本仍然缺失，所以只算 3 条而不是按波形重建）"),
     Suite("t_batch2", 17, "== t_batch2: 17 PASS / 0 FAIL ==",
           (),
           "逐项判据原文缺失，且 t_batch2 的历史判据依赖 `PROD 2` 真实数据 / MEAS / WIFI："
@@ -1652,16 +2180,16 @@ def selftest():
           all(len(s.checks) <= s.archive_total for s in SUITES))
     check("8 条复位动作齐全", len(reset_state.RESET_COMMANDS) == 8)
 
-    # --- 7.2b HELP 与命令表条数：18 条正式命令 + 3 个别名 ---------------
-    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 18U、
+    # --- 7.2b HELP 与命令表条数：19 条正式命令 + 3 个别名 ---------------
+    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 19U、
     # 输出里有 `# HELP PLCHK ` / `# HELP PLCLK ` / `alias of PROD`），两边口径必须同值。
-    # v2.0：16 → 18（加 MEAS/FFT，见 docs/SPEC_v2_增量.md §2），只动这个计数，判据逻辑不变。
+    # v2.1：16 → 19（加 MEAS/FFT/BODE，见 docs/协议_v1.md §2.4），只动这个计数，判据逻辑不变。
     help_reply = FakeTransport().send("HELP")
     help_lines = help_reply.splitlines()
     cmd_lines = [ln for ln in help_lines if ln.startswith("# HELP ") and "(alias of" not in ln]
     alias_lines = [ln for ln in help_lines if "(alias of" in ln]
-    check("HELP 列出 18 条正式命令（= 固件 ARRAY_LEN(CMDS) == 18）",
-          len(cmd_lines) == CMD_COUNT == 18, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
+    check("HELP 列出 19 条正式命令（= 固件 ARRAY_LEN(CMDS) == 19）",
+          len(cmd_lines) == CMD_COUNT == 19, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
     check("HELP 输出里有 '# HELP PLCHK ' 与 '# HELP PLCLK ' 两行（PLCLK 是第 16 条正式命令）",
           "# HELP PLCHK " in help_reply and "# HELP PLCLK " in help_reply)
     check("HELP 另有 3 行别名，不占 16 条的名额",
@@ -1692,6 +2220,150 @@ def selftest():
     check("全 DC 帧 periods=0", count_periods([2048] * FULL_NS) == 0)
     check("半周期噪声不会瞎数（差 <8 counts 视为平线）",
           count_periods([2048, 2050, 2049, 2051] * 16) == 0)
+
+    # --- 7.3b 波形/扫频类判据：#2/#11/#12/#13/#14/#15/#21 ------------------
+    # 造最小的 raw 抓包（只有 [名字] 段标记 + 帧字节），让 _iter_sections/_frames_between
+    # 走和真板抓包**完全同一条**代码路径；帧的 CRC 用 crc16_ccitt 现算，是合法帧。
+    class _Cap(object):
+        HDR = RawCaptureTransport.HDR
+
+        def __init__(self, sections):
+            raw = b"# BOOT synthetic\r\n"
+            for name, body in sections:
+                raw += ("[%s]\r\n" % name).encode("ascii") + body
+            self.raw = raw
+
+        def rewind(self):
+            pass
+
+        def send(self, cmd):
+            raise SkipCheck("synthetic capture has no text replies")
+
+        def read_frames(self, count, timeout=5.0):
+            return []
+
+    def _fbytes(values, seq=0):
+        payload = b"".join(struct.pack("<H", v & 0xFFFF) for v in values)
+        body = (bytes([FRAME_VER]) + struct.pack("<IHB", seq, len(values), 0)
+                + bytes([0]) + payload)
+        return SOF + body + struct.pack("<H", crc16_ccitt(body))
+
+    def _wave(kind, phase=0):
+        """合成波形：tri=4 点/周期（256 周期）、fast=2 点/周期（512）、slow=8 点/周期（128）。"""
+        if kind == "flat":
+            base = [2048] * FULL_NS
+        elif kind == "fast":
+            base = [0 if (i % 2) == 0 else 4000 for i in range(FULL_NS)]
+        elif kind == "slow":
+            base = [(i % 8) * 512 + 3 for i in range(FULL_NS)]
+        else:
+            base = [(i % 4) * 1024 + 3 for i in range(FULL_NS)]
+        return (base[phase:] + base[:phase]) if phase else base
+
+    def _frames(values_by_seq):
+        return b"".join(_fbytes(vals, seq) for seq, vals in values_by_seq)
+
+    def _skip_of(fn, cap, needle):
+        try:
+            fn(cap, {})
+        except SkipCheck as exc:
+            return (needle in str(exc)), str(exc)
+        return False, "没有抛 SkipCheck（走到了 PASS/FAIL）"
+
+    tri_bytes = _frames([(k, _wave("tri", k * 5)) for k in range(4)])
+    flat_bytes = _frames([(k, _wave("flat")) for k in range(4)])
+    slow_bytes = _frames([(k, _wave("slow")) for k in range(4)])
+    same_bytes = _frames([(k, _wave("tri")) for k in range(4)])       # 4 帧逐字节相同
+
+    passed, det = c11_frame_periods(_Cap([("PRE 4", b"# OK PRE 4\r\n" + tri_bytes)]), {})
+    check("#11 PRE 4 的 4 帧都数出 256 周期判 PASS", passed, det)
+    passed, det = c12_frame_history(_Cap([("PRE 4", b"# OK PRE 4\r\n" + tri_bytes)]), {})
+    check("#12 4 帧首点不全相等（>=3 个不同值）判 PASS", passed, det)
+
+    passed, why = _skip_of(c11_frame_periods, _Cap([("PRE 4", b"# OK PRE 4\r\n" + flat_bytes)]), "峰峰")
+    check("#11 帧峰峰 < 200（没有波形）判 SKIP 而不是 FAIL", passed, why)
+    passed, why = _skip_of(c12_frame_history, _Cap([("PRE 4", b"# OK PRE 4\r\n" + flat_bytes)]), "峰峰")
+    check("#12 帧峰峰 < 200（没有波形）判 SKIP 而不是 FAIL", passed, why)
+
+    passed, det = c11_frame_periods(_Cap([("PRE 4", b"# OK PRE 4\r\n" + slow_bytes)]), {})
+    check("#11 有波形但周期数是 128（不是 256）判 FAIL", not passed, det)
+    passed, det = c12_frame_history(_Cap([("PRE 4", b"# OK PRE 4\r\n" + same_bytes)]), {})
+    check("#12 4 帧逐字节相同判 FAIL 且提示换 AWG 1000", (not passed) and ("AWG 1000" in det), det)
+
+    passed, det = c21_prod2_frames(_Cap([("PROD 2", b"# OK PROD 2\r\n" + tri_bytes)]), {})
+    check("#21 PROD 2 的 4 帧有波形、均值居中、有完整周期判 PASS", passed, det)
+    passed, why = _skip_of(c21_prod2_frames, _Cap([("PROD 2", b"# OK PROD 2\r\n" + flat_bytes)]), "峰峰")
+    check("#21 PROD 2 的帧是平线（峰峰 < 200）判 SKIP", passed, why)
+    passed, why = _skip_of(c21_prod2_frames, _Cap([("STAT", b"# STAT fclk=1\r\n")]), "PROD 2")
+    check("#21 抓包里没有 PROD 2 时判 SKIP", passed, why)
+
+    stat_noblk = ("# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 "
+                  "lvl=2048 cnt=1 ovf=0 run=1 env=0 fmt=0 dbg=0x0/1024 duty=0 gap=0 alm=0 "
+                  "almn=0 pst=0 cnt64h=0 cnt64l=1\r\n").encode("ascii")
+
+    def _stat_blk(v):
+        return stat_noblk.rstrip(b"\r\n") + (" blk=%d\r\n" % v).encode("ascii")
+
+    passed, det = c02_prod2_blk(_Cap([
+        ("STAT", stat_noblk),
+        ("PROD 2", b"# OK PROD 2\r\n"),
+        ("STAT", _stat_blk(1)),
+        ("PROD 1", b"# OK PROD 1\r\n"),
+        ("STAT", _stat_blk(0)),
+    ]), {})
+    check("#2 PROD 2 之后 blk=1、PROD 1 之后 blk=0 判 PASS", passed, det)
+    passed, det = c02_prod2_blk(_Cap([("PROD 2", b"# OK PROD 2\r\n"), ("STAT", _stat_blk(0))]), {})
+    check("#2 PROD 2 之后一直 blk=0 判 FAIL（门控没开）", not passed, det)
+    passed, why = _skip_of(c02_prod2_blk,
+                       _Cap([("STAT", stat_noblk), ("PROD 2", b"# OK PROD 2\r\n")]), "blk=")
+    check("#2 STAT 没有 blk= 字段（旧固件）时判 SKIP", passed, why)
+    passed, why = _skip_of(c02_prod2_blk, _Cap([("STAT", _stat_blk(0))]), "PROD 2")
+    check("#2 有 blk= 但没有 PROD 2 的记录时判 SKIP", passed, why)
+
+    awg1 = b"# OK AWG hz=1000 f=1000 div=15 inc=0x1 shape=0 amp=128 off=128 mode=fine\r\n"
+    awg2 = b"# OK AWG hz=2000 f=2000 div=15 inc=0x2 shape=0 amp=128 off=128 mode=fine\r\n"
+    fast_bytes = _frames([(k, _wave("fast")) for k in range(4)])
+    cap_awg = _Cap([
+        ("AWG 1000", awg1),
+        ("PRE 4", b"# OK PRE 4\r\n" + tri_bytes),
+        ("AWG 2000", awg2),
+        ("PRE 4", b"# OK PRE 4\r\n" + fast_bytes),
+    ])
+    passed, det = c13_awg_linearity(cap_awg, {"fclk": FCLK_JTAG_HZ})
+    check("#13 两档 AWG 的帧内实测频率比 2.0 判 PASS（不用回包的 f=）", passed, det)
+    passed, det = c13_awg_linearity(_Cap([
+        ("AWG 1000", awg1),
+        ("PRE 4", b"# OK PRE 4\r\n" + tri_bytes),
+        ("AWG 2000", awg2),
+        ("PRE 4", b"# OK PRE 4\r\n" + tri_bytes),      # 输出没跟上：两档一样
+    ]), {"fclk": FCLK_JTAG_HZ})
+    check("#13 两档实测频率一样（比值 1.0）判 FAIL", not passed, det)
+    passed, why = _skip_of(c13_awg_linearity, _Cap([("AWG 1000", awg1)]), "少于 2 个")
+    check("#13 AWG 回显少于 2 个不同频率时判 SKIP", passed, why)
+
+    def _bode(n, mags):
+        freqs = [100 * (i + 1) for i in range(n)]
+        return (("# BODE n=%d f=%s a=%s\r\n"
+                 % (n, ",".join(map(str, freqs)), ",".join(map(str, mags))))
+                + ("# BODE re=%s im=%s\r\n" % (",".join(["1"] * n), ",".join(["0"] * n)))
+                + "# BODE done=1\r\n").encode("ascii")
+
+    bode8 = _bode(8, [80528, 70000, 50000, 30000, 20000, 12000, 8000, 5718])
+    passed, det = c14_bode_points(_Cap([("BODE 8", b"# OK BODE 8\r\n" + bode8)]), {})
+    check("#14 n=8、频率严格递增、每点有 a=/re=/im= 判 PASS", passed, det)
+    passed, det = c15_bode_rolloff(_Cap([("BODE 8", b"# OK BODE 8\r\n" + bode8)]), {})
+    check("#15 首点 80528 -> 末点 5718（14 倍）且后半段单调判 PASS", passed, det)
+
+    bode4 = _bode(4, [1000, 950, 900, 870])
+    passed, det = c14_bode_points(_Cap([("BODE 4", b"# OK BODE 4\r\n" + bode4)]), {})
+    check("#14 只报 4 点（< 8）判 FAIL", not passed, det)
+    passed, why = _skip_of(c15_bode_rolloff, _Cap([("BODE 4", b"# OK BODE 4\r\n" + bode4)]),
+                       "没有模拟低通")
+    check("#15 响应平坦（首/末 = 1.15）判 SKIP 且写明我们的环路没有模拟低通", passed, why)
+
+    bode_rise = _bode(8, [1000, 900, 800, 700, 600, 700, 900, 2000])
+    passed, det = c15_bode_rolloff(_Cap([("BODE 8", b"# OK BODE 8\r\n" + bode_rise)]), {})
+    check("#15 末点 > 首点*1.5（高频反而涨）判 FAIL", not passed, det)
 
     # --- 7.4 fshw 判据：±2%（与固件 `fsbad` 同口径，旧的 ±1 count 已作废）----
     ok_stat = ("# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 "
@@ -1785,13 +2457,16 @@ def selftest():
         check("注入 %s ⇒ #%d 判 FAIL" % (label, cid), result.status == FAIL,
               "%s / %s" % (result.status, result.detail))
 
-    # v1 判不了的项即使遇到坏数据也只能 SKIP —— 不许因为"数据不满足"就冒充判过或判错
-    for cid in (11, 12, 13, 21):
-        res = run_one(INLINE_BY_ID[cid], FakeTransport(faults=("crc",)), ctx)
-        check("#%d 在 v1 恒为 SKIP（不会被坏数据顶成 PASS/FAIL）" % cid, res.status == SKIP, res.status)
-    check("#12/#13/#21 的 SKIP 原因里点名 AWG 未实现",
-          all("AWG" in INLINE_BY_ID[cid].reason for cid in (12, 13, 21)),
-          "; ".join(INLINE_BY_ID[cid].reason[:20] for cid in (12, 13, 21)))
+    # 波形/扫频类判据的输入只能来自抓包：fake 上没有抓包 ⇒ 一律 SKIP；而且理由必须是
+    # 「本判据只在 raw/replay 下有输入」，不能还是旧文案「AWG 未实现 / 不在 v1」。
+    for cid in (2, 11, 12, 13, 14, 15, 21):
+        crit = INLINE_BY_ID[cid]
+        res = run_one(crit, FakeTransport(faults=("crc",)), ctx)
+        check("#%d 在 fake 上判 SKIP（transports 限定 raw/replay）" % cid,
+              res.status == SKIP, "%s / %s" % (res.status, res.detail[:40]))
+        stale = ("未实现" in crit.reason) or ("不在 v1" in crit.reason)
+        check("#%d 的 reason 写的是「凭什么能判」而不是「还没做」" % cid,
+              crit.impl == "impl" and callable(crit.fn) and not stale, crit.reason[:40])
 
     # --- 7.7 套件判定规则 ------------------------------------------------
     partial = Group("partial", archive_total=38)
