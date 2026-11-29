@@ -1298,8 +1298,20 @@ def _frames_from_cmd(t, cmd, want):
     """
     secs = _iter_sections(t)
     if secs is not None:
+        # `[SCRIPT END n]` 不是命令小节（它是 boot-script 跑完的收尾行），先剔掉，
+        # 否则"最后一条命令"永远不是真的最后一条 —— 见下面的注释。
+        secs = [s for s in secs if not s[0].startswith("SCRIPT END")]
         key = _sec_name(cmd)
-        ranges = [(lo, hi) for name, _l, lo, hi in secs if name == key and lo >= 0]
+        # ★ 2026-11-29 真板踩到：boot-script 的最后一条命令（例如 `PROD 2`）之后，
+        #   固件会先打 `[SCRIPT END n]`，**然后**才进主循环开始出帧 —— 也就是帧落在
+        #   下一个"小节"里（`SCRIPT END 12`），不在 `[PROD 2]` 的字节范围里。
+        #   所以：如果命中的是**最后一个**小节，右边界要一直取到抓包末尾。
+        n_sec = len(secs)
+        ranges = []
+        for i, (name, _l, lo, hi) in enumerate(secs):
+            if name != key or lo < 0:
+                continue
+            ranges.append((lo, len(t.raw) if i == n_sec - 1 else hi))
         if ranges:
             out = []
             for lo, hi in ranges:
