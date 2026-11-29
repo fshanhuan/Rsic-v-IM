@@ -1,0 +1,91 @@
+# 变更记录
+
+格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
+重建基线起算。每个版本单列“未做”，避免把 SKIP 当成 PASS。
+
+## [v0.1.2] - 2026-11-29
+
+把 v1 从“真板能跑通”推到“换台机器也能复现、采集能力全量验收”：P0 可复现性收尾、
+P1 采集能力上板验收、P2 交互通道调研。交付报告见 [`docs/交付_v0.1.2.md`](docs/交付_v0.1.2.md)。
+
+### 修复
+- **AXI 一访问就无响应的根因**：`fpga/build_min.tcl` 里 PS7 的 `C_AUX_RESET_HIGH` 由 `1`
+  改为 `0`（`C_EXT_RESET_HIGH` 同步改 0）。BD 把 `proc_sys_reset.aux_reset_in` 钉成常量
+  `1'b1`，高有效 = 永久按住复位 ⇒ `peripheral_aresetn` 永不释放，PS 访问 `0x4001_xxxx`
+  永久等待；综合/实现/时序全绿，只有 AXI 不回。用原厂 `axi_gpio` 对照件复现并排除了
+  IP 打包因素。
+- **`STAT` 的 `fclk` 从常量变实测**：新增 PL `idx42 PL_CYCCNT`（自由运行 fclk 拍数），
+  同一时间窗内量出 `fclk` 再算 `fs`。真板实测 `fclk=36,324,338`、`fshw=116,424`、
+  `PLCLK fps100=31200`（= 312.00 拍/次转换）。
+- **`fsbad` 改用比值判据**：优先 `Δidx42/Δidx40` 对 312（±2%），老位流才退回绝对比较；
+  另用 `fs_meas_prime()` 先等 `idx40` 动起来，修掉开机首测被启动死区污染（曾误报 105,350）。
+- **`PLCHK` 暴露触发/DAC 窗口**：一条文本行里给出 `pair=`（DAC 字节 + adc_last）、
+  `trig=`/`tcnt=`（触发 fired 位与 idx46 `TRIG_CNT`），P1 的触发链与 H6 才判得了。
+- **`PLCLK TICK <ms>` 窗口偏短**：`g_ms` 只在 `tick_poll()` 里前进，长命令（`CAP` 发 5 KB
+  ≈ 0.45 s）后的第一拍把攒下的账一次补齐，“等 1000 ms”实际只等 553 ms；改为脚本运行器
+  每条命令前结账、`TICK` 分支再结一次。修后四个 1 s 窗的 `dgt` 误差 <0.02%。
+- **`accept.py` #10 自己先发 `STOP`**：活链路上 `STOP` 之后 FIFO 不再进样本，`PRE 4`
+  必然只出 1 帧并 `ERR 503 fifo_timeout`；改成判据跑完再清场。
+- 寄存器表纠偏：`board/rec_mmio.sv` 真实 507 行 / 27,923 B、补 `idx54 FRAME_ST`、
+  `idx40` 回绕写 10.25 h；全仓 `D:\work\probe\*` 引用改成仓内路径或标注“台架脚本未入仓”。
+
+### 新增
+- `diag/accept.py --transport raw`：直接重放真板抓包做离线判定，坏帧必须 FAIL。
+- 两份真板抓包进仓当回归夹具：`diag/fixtures/real_20261129_150312.{bin,txt}`
+  （离线 8 PASS / 111 SKIP）、`real_20261129_153907.{bin,txt}`（离线 10 PASS / 109 SKIP）；
+  `diag/test_raw_replay.py` 32 checks（含 5 个反向用例）锁住这次修的每一处。
+- 两条 **v1 原生判据**（单列 `v1native` 组，不冒充档案 22 项）：#102 触发链（开触发后
+  `tcnt` 增长、关后停止）、#103 RATE 抽点（`fshw` 不随 rate 漂、`fs` 按 rate 缩）。
+- 工具入仓：`tools/capture.py`（boot-script 预置 + 抓串口）、`scripts/offline_gate.ps1`
+  （16 项离线回归）、`scripts/build_fw.ps1`（固件构建 + host 自测）。
+- `tools/uart_loop_probe.py`：JTAG 直写 PS 私有寄存器做 UART1 本地自环（不碰 PL 地址）。
+- `docs/决策_PL_UART命令通道.md`：四条方案对比与推荐（先打穿 PS RX，PL UART 只作承接）。
+
+### 变更
+- CI 从 11 步扩到 21 步：新增 protocol / reset_state / test_raw_replay（两种 cwd）、
+  两份真板夹具重放（断言 PASS 数与 PASS 判据 id 集合）、四套 TB 逐个编译运行；
+  Summary 逐行列出每个门禁 RAN/SKIP。
+- P1 采集能力（真板 10 次上板）全量验收：触发链、RATE 1/2/4/8、NS/ENV、`PRE 8`、
+  流式 `ovf` 语义全部 PASS；**H6 现场确认**（`dac_byte_eff` 恒 `0xFF`）、
+  **H4 不可测**（没有命令能写 idx51）。原始记录见
+  [`diag/evidence/p1_20261129.md`](diag/evidence/p1_20261129.md)。
+- P2.1 自环结论：TX 正常（COM13 收到 `41 5a`），`MR[7:6]=10` 的本地自环不进 RX FIFO；
+  PS RX 软件侧到头了，下一步是物理层（量 MIO48 / 查 CP2103）。
+- `scripts/backup.ps1` 不再硬依赖 7-Zip：7z → `Compress-Archive` → python `zipfile`
+  三级回退，输出明确写出用的是哪个压缩器；保留异盘检查、`-Keep` 保留策略和
+  “删前先打印绝对路径”的硬规则。
+
+### 未做（诚实清单）
+- **档案 22 项判据里 18 项在 v1 命令集内不可能 PASS**：需要第二轮功能（AWG / FFT / BODE /
+  MEAS / 报警 / 软核桥 / RVLOAD / `PROD 2` 块门控）；SPEC §3 把 v1 冻结在 16 条命令并黑名单化。
+- **PS UART1 RX 不可用**（SPEC H2）：命令仍只能靠 boot-script 窗口一次性预置；
+  `--transport serial` 在真板上发不出命令，真板证据只能是 `--transport raw` 的抓包。
+- **`core_c4` 变体里 DAC 没接**：`board_top_ps_rec.sv` 把 `.dac_wr()/.dac_data()` 悬空、
+  `.dac_byte_eff` 钉 `8'hFF`，`DAC n` 只回 `# OK`；`CAP` 看到的是 XADC 活噪声，不是波形。
+
+## [v0.1.1] - 2026-11-29
+
+**首次在 EES-331 真板上把 v1 采集链跑通**，并用原始抓包留下可复现的证据。
+当时的交付报告是 `docs/交付_v0.1.1.md`，已被 `docs/交付_v0.1.2.md` 取代。
+
+### 新增
+- 真板上电全链路：banner `# BOOT scope_v1 fw=0.1.1 bit=b0 xdc=v1` →
+  `# PL post magic=0x53434f50` → 命令 → `STAT` 实测 `fshw == fclk/312` → `CAP` 真实帧 →
+  `PRE 4`/`PROD 1` 共 23 帧、CRC 全对、seq 无重复。
+- 位流 `core_c4`（含 `idx42 PL_CYCCNT`，4,045,691 B）。
+- 真板抓包 `diag/fixtures/real_20261129_150312.{bin,txt}`（54,063 B），离线重放
+  **8 PASS / 0 FAIL**（PLCHK 前置 1 + t_batch1 3 + inline 4）。
+- 诊断位流留档：`fpga/{top_clkprobe,axiprobe,autoprobe_top}.sv`。
+- 文档 `docs/上板记录_v1.md` §7：首次全链路证据、本轮定位到的根因
+  （`C_AUX_RESET_HIGH` 极性、`fshw` 曾被拿常量比）与全部实测数字；
+  顺带按实测更正 SPEC H1。
+
+### 变更
+- 命令通道定为 boot-script 预置：PS UART1 RX 坏死（SPEC H2）、xsdb 停不下运行中的 A9，
+  只能在 `dow` 与 `con` 之间把命令写进 OCM `0x1F000`。
+- 固件：banner 提前、FCLK0 自动使能、新增只读 `PLCLK` 查询。
+
+### 未做
+- 档案 22 项判据里只有 8 项能在真板抓包上判过，其余 SKIP —— v1 命令集内不可能达到
+  “≥20 项 PASS”。
+- `CAP` 是 XADC 活噪声，不是波形；波形发生器（`AWG`）未实现。

@@ -239,7 +239,7 @@ $sevenVersion = ''
 if ($sevenZip) { $sevenVersion = Get-FirstLine -Exe $sevenZip -Arguments @('i') }
 Show-Tool -Name '7-Zip' -Path $sevenZip -Version $sevenVersion
 if (-not $sevenZip) {
-    Write-Host '         hint: choco install 7zip   (scripts/backup.ps1 exits 0 without it, but does nothing)'
+    Write-Host '         hint: choco install 7zip   (optional: backup.ps1 falls back to Compress-Archive / python zipfile)'
 }
 
 # ---------------------------------------------------------------------- summary
