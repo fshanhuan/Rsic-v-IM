@@ -9,6 +9,13 @@
   * 协议解析全部在 tools/protocol.py（纯标准库、可单测）。
   * 命令经可插拔 transport 发出：默认 dry-run 只打印，接串口/邮箱换一个实现即可。
 
+数据/固件对齐（v0.2.0）：
+  * `STAT` 尾部追加的 duty/gap/alm/almn/pst/cnt64h/cnt64l/blk/rv/plseq/featver
+    **按名字**解析（parse_stat()），未知尾字段（如 urx/urxe/urxr）保留不报错，
+    只有 v1 字段的老行也照吃不崩；
+  * 波形面板画的是真帧（0..3176 码的三角波），Y 量程/偏移从这一帧的数据自适应，
+    标题带 seq/ns/ch + 峰峰值/均值 + 用 count_periods 同口径估的频率。
+
 两种数据源：
   --port COM13   真串口（pyserial，延迟 import）
   --sim          内置伪造帧源（三角波/正弦/方波/噪声，带触发与包络）
@@ -38,7 +45,7 @@ if _HERE not in sys.path:
 import protocol  # noqa: E402  （同目录模块，纯标准库）
 
 TOOL_NAME = "scope_serial.py"
-TOOL_VER = "0.1.0"
+TOOL_VER = "0.2.0"
 
 FS_HW = protocol.FS_HW          # 115740 Hz = fclk/312（H1，写死带注释）
 FCLK = protocol.FCLK            # 36,111,110 Hz（H1 名义值；真板实测 36,324,338）
@@ -386,10 +393,11 @@ class SerialTransport(Transport):
 
 
 class MailboxTransport(Transport):
-    """JTAG 邮箱通道占位实现。
+    """JTAG 邮箱通道：GUI 不驱动 xsdb，只把命令**老实列出**并返回 False。
 
-    真机路径是 xsdb 写 `g_jtag_line[64]/len/req`（H2），需要 S3 固件给出
-    这三个符号的地址/基址。地址没定之前这里只做"看得见的失败"，不臆造寄存器。
+    真机命令走 `tools/jtag_cmd.py`（它用 xsdb 写 `g_jtag_line[64]/len/req`；
+    板子启动会自己打印 `# MB line=0x... len=0x... req=0x...`，地址不必再写死）。
+    GUI 里没有 xsdb 会话，所以这里不假装发送：send() 如实返回 False。
     """
 
     name = "mailbox"
@@ -402,8 +410,8 @@ class MailboxTransport(Transport):
     def send(self, cmd, *args):
         line = protocol.build_command(cmd, *args)
         self.unsent.append(line)
-        msg = ("[mailbox] 未实现：需要 S3 固件 g_jtag_line[]/len/req 的地址；"
-               "命令 %r 已排队但未发送。" % line)
+        msg = ("[mailbox] GUI 不驱动 xsdb，命令 %r 没有发送；真机请用 "
+               "tools/jtag_cmd.py（板子启动会打印 # MB line/len/req 地址）" % line)
         if self.echo:
             self.echo(msg)
         else:
@@ -411,7 +419,7 @@ class MailboxTransport(Transport):
         return False
 
     def describe(self):
-        return "jtag-mailbox（未实现，占位）"
+        return "jtag-mailbox（GUI 不驱动 xsdb；真机走 tools/jtag_cmd.py）"
 
 
 def make_transport(args, source):
@@ -424,6 +432,139 @@ def make_transport(args, source):
     if args.transport == "mailbox":
         return MailboxTransport(xsdb=args.xsdb)
     raise SystemExit("未知 transport %r" % args.transport)
+
+
+# ---- STAT 按名字解析（v0.2.0 尾部追加字段；未知尾字段必须容错） --------------
+#
+# 为什么必须"按名字"取值（而不是 split() 取第 N 个）：
+#   v0.2.0 固件在 `STAT` 行**尾部**追加了
+#     duty gap alm almn pst cnt64h cnt64l blk rv plseq featver
+#   而且还在继续追加（例如 urx/urxe/urxr 这三个 UART 字节计数器）。按位置切一次
+#   后面全部错位；按名字取值时，多一个字段只是多一个 key，老字段一个都不受影响。
+
+# v1 固件就有的字段（2026-11-29 之前的抓包只有这些）。
+STAT_V1_FIELDS = ("fclk", "fshw", "fs", "rate", "ns", "ch", "trg", "lvl", "cnt",
+                  "ovf", "run", "env", "fmt", "dbg")
+# v0.2.0 在行尾追加的字段（只追加、老字段顺序不变）。
+STAT_V2_FIELDS = ("duty", "gap", "alm", "almn", "pst", "cnt64h", "cnt64l",
+                  "blk", "rv", "plseq", "featver")
+STAT_ALL_FIELDS = STAT_V1_FIELDS + STAT_V2_FIELDS
+STAT_ALL_SET = frozenset(STAT_ALL_FIELDS)
+
+
+def _stat_value(text):
+    """把 STAT 的一个值转成 int/float；转不了就**保留原文**。
+
+    `dbg=0x00000005/1024` 这种带 `/` 的复合值不是一个数，保留原文（界面按原文
+    显示）；`rv=0x53434f50` 是十六进制整数，转 int 后由 fmt_stat_hex() 统一显示。
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    low = t.lower()
+    try:
+        if low.startswith("0x"):
+            return int(low, 16)
+        if t.isdigit() or (t[:1] in "+-" and t[1:].isdigit()):
+            return int(t, 10)
+        return float(t)
+    except ValueError:
+        return t
+
+
+def parse_stat(line):
+    """解析一行 `# STAT k=v ...`，返回**按名字**的 dict（没出现的字段 == None）。
+
+    返回的 key：
+      * STAT_ALL_FIELDS 里的每个名字 -> int/float/str，这一行没带就是 None；
+      * `present` : set，这一行真的带了哪些字段名；
+      * `unknown` : {名字: 原文}，未知尾字段也**保留**（将来显示/排查用）；
+      * `kv_raw`  : {名字: 原文}，全部字段的原始文本（tooltip 用）；
+      * `v2`      : bool，是否出现了任一 v2 尾字段（老 v1 固件为 False）；
+      * `raw`     : 整行原文。
+
+    ★ 吃"只有 v1 字段"的老行不会崩：v2 那些 key 全返回 None，一个都不猜。
+    """
+    text = (line or "").strip()
+    if text.startswith("#"):
+        text = text[1:].strip()
+    toks = text.split()
+    if toks and toks[0].lower() == "stat":
+        toks = toks[1:]
+    kv_raw = {}
+    for tok in toks:
+        key, sep, val = tok.partition("=")
+        key = key.strip()
+        if sep and key:
+            kv_raw[key] = val
+    out = {
+        "raw": (line or "").rstrip("\r\n"),
+        "present": set(kv_raw),
+        "kv_raw": kv_raw,
+        "unknown": {},
+    }
+    for name in STAT_ALL_FIELDS:
+        raw = kv_raw.get(name)
+        out[name] = None if raw is None else _stat_value(raw)
+    out["v2"] = any(name in kv_raw for name in STAT_V2_FIELDS)
+    for name, raw in kv_raw.items():
+        if name not in STAT_ALL_SET:
+            out["unknown"][name] = raw
+    return out
+
+
+def fmt_stat_hex(stat, name):
+    """rv/featver 按 0x%08x 显示；缺字段 -> '—'，不是数 -> 原文。"""
+    val = (stat or {}).get(name)
+    if val is None:
+        return "—"
+    if isinstance(val, bool):          # 防御：bool 是 int 的子类，别显示成 0x00000001
+        return str(int(val))
+    if isinstance(val, int):
+        return "0x%08x" % (val & 0xFFFFFFFF)
+    return str(val)
+
+
+def fmt_stat_num(stat, name):
+    """普通数值字段：缺失 -> '—'，其余按原值打印（不猜默认值）。"""
+    val = (stat or {}).get(name)
+    return "—" if val is None else str(val)
+
+
+def stat_v2_line(stat, plseq_delta=None):
+    """把 v2 尾字段拼成界面那一栏（纯字符串 -> 无 Qt 也能单测/断言）。
+
+    例：`blk=0 alm=1/45079 pst=20 rv=0x53434f50 plseq=570(+204) featver=0x46540001`
+    * 只有 v1 字段的老行：每个值都是 '—'，末尾诚实标 `(v1 STAT：...)`；
+    * 未知尾字段（urx/urxe/urxr...）追加在末尾，`+urx=1` 前缀，将来不用改代码
+      就能看见新固件多报了什么。
+    """
+    stat = stat or {}
+    plseq = fmt_stat_num(stat, "plseq")
+    if stat.get("plseq") is not None and plseq_delta is not None:
+        plseq += "(%+d)" % int(plseq_delta)
+    parts = [
+        "blk=%s" % fmt_stat_num(stat, "blk"),
+        "alm=%s/%s" % (fmt_stat_num(stat, "alm"), fmt_stat_num(stat, "almn")),
+        "pst=%s" % fmt_stat_num(stat, "pst"),
+        "rv=%s" % fmt_stat_hex(stat, "rv"),
+        "plseq=%s" % plseq,
+        "featver=%s" % fmt_stat_hex(stat, "featver"),
+    ]
+    for name in sorted(stat.get("unknown") or {}):
+        parts.append("+%s=%s" % (name, stat["unknown"][name]))
+    line = " ".join(parts)
+    if not stat.get("v2"):
+        line += "  (v1 STAT：固件没报 v2 尾字段)"
+    return line
+
+
+def stat_tooltip(stat):
+    """那一栏的 tooltip：这一行 STAT 的**全部**字段原文（含未知字段）。"""
+    kv = (stat or {}).get("kv_raw") or {}
+    if not kv:
+        return "还没收到 STAT（板子启动后会回一行 `# STAT ...`）"
+    return "STAT 原样：%s" % " ".join("%s=%s" % (k, kv[k]) for k in kv)
 
 
 # ---- 模型（无 Qt，可单测） --------------------------------------------------
@@ -450,6 +591,12 @@ class ScopeModel(object):
         self.fmt = None
         self.ovf_stat = None
         self.stat_seen = False
+        # v0.2.0 的 STAT 尾字段：整行按名字解析的结果（老 v1 行里这些是 None）。
+        self.stat = {}
+        self.stat_line = ""
+        self.plseq = None          # 软核发布序号（最近一行 STAT 的 plseq）
+        self.plseq_delta = None    # 和上一次 STAT 的差 = 两次刷新之间涨了多少
+        self._plseq_prev = None
         self.edge = "R"
         self.level = 2048
         # ADC 溢出统计（缺陷 3）：真板 frames 的 flags 会带 0x04，以前直接丢掉。
@@ -573,22 +720,50 @@ class ScopeModel(object):
         # 视角的另一个量，抄进 LVL 输入框会把面板改成 1024，属于"自造数据"。
         if ev.get("kind") == "stat":
             self.stat_seen = True
-            if isinstance(kv.get("lvl"), int):
-                self.level = kv["lvl"]
-            if isinstance(kv.get("trg"), int):
-                self.trigger = kv["trg"]
-            if isinstance(kv.get("env"), int):
-                self.env = kv["env"]
-            if isinstance(kv.get("fmt"), int):
-                self.fmt = kv["fmt"]
-            if isinstance(kv.get("ovf"), int):
-                self.ovf_stat = kv["ovf"]
+            st = parse_stat(ev.get("raw", ""))
+            self.stat = st
+            self.stat_line = st["raw"]
+            # 面板用的老状态也从**按名字**的结果里取：parse_reply 的 kv 走的还是
+            # _smart（'0x..' 会留成字符串），而这里按名字 + 类型，一条路径说了算。
+            if isinstance(st.get("lvl"), int):
+                self.level = st["lvl"]
+            if isinstance(st.get("trg"), int):
+                self.trigger = st["trg"]
+            if isinstance(st.get("env"), int):
+                self.env = st["env"]
+            if isinstance(st.get("fmt"), int):
+                self.fmt = st["fmt"]
+            if isinstance(st.get("ovf"), int):
+                self.ovf_stat = st["ovf"]
+            self._note_plseq(st.get("plseq"))
         if ev.get("kind") == "err":
             self.replies.append("# ERR %s %s" % (ev.get("code"), ev.get("msg")))
         else:
             self.replies.append(ev.get("raw", ""))
         if len(self.replies) > 32:
             del self.replies[:-32]
+
+    def _note_plseq(self, value):
+        """记下 plseq 以及"两次刷新之间涨了多少"（判据 #20 的同一口径）。
+
+        老 v1 固件没有 plseq -> value 为 None，这里什么都不做（不臆造 0）。
+        第一次看到时 delta 为 None（没有"上一次"可比），界面显示成 `plseq=95`。
+        """
+        if not isinstance(value, int):
+            return
+        self.plseq = value
+        if self._plseq_prev is None:
+            self.plseq_delta = None
+        else:
+            # 不回绕掩码：软核正常单调递增，万一倒退/回绕，负/巨大的差值本身
+            # 就是异常证据，不要把它"修"成一个好看的数字。
+            self.plseq_delta = value - self._plseq_prev
+        self._plseq_prev = value
+
+    @property
+    def stat_v2(self):
+        """这一行 STAT 是否带了任一 v2 尾字段（老 v1 固件为 False）。"""
+        return bool(self.stat.get("v2"))
 
     def reset_stats(self):
         self.decoder = protocol.StreamDecoder()
@@ -789,6 +964,81 @@ def fft_peak(freqs, mags, min_bin=1):
         if mags[i] > mags[best]:
             best = i
     return float(freqs[best]), float(mags[best])
+
+
+# ---- 一帧的统计（峰峰值/均值/周期数频率；无 Qt、无 numpy） -------------------
+
+def count_periods(values):
+    """数一帧里"穿过中值的上升沿"次数 = 完整周期数。
+
+    ★ 这是 `diag/accept.py::count_periods` 的**同一口径**（同一段算法，照抄）：
+      mid = (min+max)/2；prev 从 values[-1] 起绕回，`prev < mid <= val` 记一次；
+      min/max 差 < 8 码（DC/平线）返回 0 —— 数不出周期就老实返回 0，
+      绝不拿噪声去凑一个像模像样的频率。
+    """
+    if not values:
+        return 0
+    lo, hi = min(values), max(values)
+    if hi - lo < 8:
+        return 0
+    mid = (lo + hi) / 2.0
+    count = 0
+    prev = values[-1]
+    for val in values:
+        if prev < mid <= val:
+            count += 1
+        prev = val
+    return count
+
+
+def frame_stats(values, fs, ns=None):
+    """一帧的 {n, vmin, vmax, vpp, mean, periods, hz}。
+
+    hz = periods * fs / ns（与 `diag/accept.py::measure_hz` 同口径）；
+    数不出周期（periods == 0）时 hz = 0.0，界面显示 "—" 而不是 0 Hz。
+    """
+    vals = list(values or [])
+    n = len(vals)
+    if ns is None:
+        ns = n
+    out = {"n": n, "vmin": None, "vmax": None, "vpp": 0, "mean": None,
+           "periods": 0, "hz": 0.0}
+    if not vals:
+        return out
+    out["vmin"] = min(vals)
+    out["vmax"] = max(vals)
+    out["vpp"] = out["vmax"] - out["vmin"]
+    out["mean"] = sum(vals) / float(n)
+    periods = count_periods(vals)
+    out["periods"] = periods
+    if periods > 0 and ns and fs:
+        out["hz"] = periods * float(fs) / float(ns)
+    return out
+
+
+def wave_title(frame, fs, values=None):
+    """波形面板标题：seq/ns/ch + 峰峰值/均值/频率（纯字符串，无 Qt 可断言）。
+
+    `values` 可以显式给（包络帧传上包络 maxs），不给就用帧里的 values。
+    """
+    frame = frame or {}
+    vals = list(values if values is not None else (frame.get("values") or []))
+    ns = frame.get("ns") or len(vals)
+    st = frame_stats(vals, fs, ns)
+    parts = ["seq=#%s" % frame.get("seq", "?"), "ns=%s" % ns,
+             "ch=%s" % frame.get("ch", "?")]
+    if frame.get("is_env"):
+        parts.append("ENV")
+    if not st["n"]:
+        parts.append("无数据")
+        return "  ".join(parts)
+    parts.append("Vpp=%d LSB" % st["vpp"])
+    parts.append("mean=%.1f LSB" % st["mean"])
+    if st["periods"] > 0:
+        parts.append("f=%s (%d 周期/帧)" % (fmt_si(st["hz"]), st["periods"]))
+    else:
+        parts.append("f=— (数不出完整周期)")
+    return "  ".join(parts)
 
 
 # ---- 无界面：headless 抓取 --------------------------------------------------
@@ -1059,11 +1309,80 @@ def selftest(args=None):
     mb = MailboxTransport()
     with redirect_stdout(io.StringIO()):
         ok = mb.send("STOP")
-    check("mailbox 未实现时明确返回 False", ok is False and mb.unsent == ["STOP"])
+    check("mailbox 是占位通道：如实返回 False（不假发）",
+          ok is False and mb.unsent == ["STOP"])
 
     # 10. 模型统计：fps 有值、坏帧计数为 0
     check("fps>0 / bad=0", model.fps() >= 0 and model.bad_frames == 0,
           "fps=%.1f" % model.fps())
+
+    # 11. STAT 按名字解析：老 v1 行 / v2 全字段 / 未知尾字段 / plseq 增量
+    #     （v0.2.0 固件在行尾**追加**字段；按位置切一次后面全错位。）
+    v1_line = ("# STAT fclk=36324722 fshw=116424 fs=116425 rate=1 ns=1024 ch=0 "
+               "trg=0 lvl=2560 cnt=582866 ovf=1 run=1 env=0 fmt=0 "
+               "dbg=0x00000007/1024")
+    st_v1 = parse_stat(v1_line)
+    check("老 v1 STAT 行吃得下（v2 字段全是 None）",
+          all(st_v1[name] is None for name in STAT_V2_FIELDS)
+          and st_v1["lvl"] == 2560 and st_v1["ns"] == 1024 and st_v1["v2"] is False,
+          "present=%s" % sorted(st_v1["present"]))
+    check("v1 STAT 的复合值 dbg 保留原文",
+          st_v1["dbg"] == "0x00000007/1024", repr(st_v1["dbg"]))
+
+    v2_line = ("# STAT fclk=36324144 fshw=116422 fs=116423 rate=1 ns=1024 ch=0 "
+               "trg=0 lvl=2048 cnt=23607 ovf=0 run=1 env=0 fmt=1 "
+               "dbg=0x00000005/1024 duty=72 gap=2 alm=1 almn=45079 pst=20 "
+               "cnt64h=1 cnt64l=23607 blk=1 rv=0x53434f50 plseq=6115 "
+               "featver=0x46540001")
+    st = parse_stat(v2_line)
+    want_v2 = {"duty": 72, "gap": 2, "alm": 1, "almn": 45079, "pst": 20,
+               "cnt64h": 1, "cnt64l": 23607, "blk": 1, "rv": 0x53434F50,
+               "plseq": 6115, "featver": 0x46540001}
+    check("v2 尾字段按名字全部对上", all(st[k] == v for k, v in want_v2.items()),
+          "偏差=%s" % {k: st[k] for k, v in want_v2.items() if st[k] != v})
+    check("rv/featver 按 0x%08x 显示（十进制输入也不行）",
+          fmt_stat_hex(st, "rv") == "0x53434f50"
+          and fmt_stat_hex(st, "featver") == "0x46540001",
+          "%s %s" % (fmt_stat_hex(st, "rv"), fmt_stat_hex(st, "featver")))
+
+    fut = parse_stat(v2_line + " urx=1 urxe=0 urxr=0")
+    check("未知尾字段（urx/urxe/urxr）不破坏已知字段",
+          fut["alm"] == 1 and fut["blk"] == 1 and fut["featver"] == 0x46540001
+          and fut["unknown"] == {"urx": "1", "urxe": "0", "urxr": "0"},
+          "unknown=%s" % fut["unknown"])
+    check("未知尾字段保留并出现在显示行末尾",
+          "+urx=1" in stat_v2_line(fut) and "+urxr=0" in stat_v2_line(fut),
+          stat_v2_line(fut))
+    check("只有 v1 字段时显示行每个 v2 值都是 '—'",
+          stat_v2_line(st_v1).count("—") >= 7 and "(v1 STAT" in stat_v2_line(st_v1),
+          stat_v2_line(st_v1))
+
+    m_pl = ScopeModel(fs=FS_HW)
+    deltas = []
+    for plseq in (6115, 6319, 6319, 6400):
+        m_pl.feed(("%s\n" % v2_line.replace("plseq=6115", "plseq=%d" % plseq))
+                  .encode("ascii"))
+        deltas.append(m_pl.plseq_delta)
+    check("plseq 两次刷新的增量（6115->6319=+204，重复刷新=+0）",
+          deltas == [None, 204, 0, 81] and m_pl.plseq == 6400,
+          "deltas=%s plseq=%s" % (deltas, m_pl.plseq))
+
+    # 12. 一帧统计：count_periods 与 diag/accept.py 同口径（中值上穿计数）
+    tri = []
+    for i in range(120):
+        ph = (i % 10) / 10.0
+        tri.append(int(round(2048 + 1200 * (4.0 * abs(ph - 0.5) - 1.0))))
+    st_tri = frame_stats(tri, FS_HW, 120)
+    check("count_periods：120 点 / 每周期 10 点 -> 12 周期、频率=fs/10",
+          st_tri["periods"] == 12
+          and abs(st_tri["hz"] - FS_HW / 10.0) < 1e-6
+          and st_tri["vpp"] == max(tri) - min(tri),
+          "periods=%d hz=%.1f vpp=%d" % (st_tri["periods"], st_tri["hz"],
+                                         st_tri["vpp"]))
+    check("平线/DC 数不出周期 -> periods=0（不硬凑频率）",
+          frame_stats([2048] * 64, FS_HW, 64)["periods"] == 0
+          and frame_stats([2048, 2049] * 32, FS_HW, 64)["periods"] == 0
+          and frame_stats([], FS_HW, 0)["hz"] == 0.0)
 
     # 行数/表头/元数据已验；清掉临时目录
     import shutil
@@ -1131,6 +1450,11 @@ def run_gui(args):
             self.env_mode = env_mode
             self.cursor_text_cache = ""
             self.transport = transport
+            # 最新一帧的统计（峰峰值/均值/周期数频率）与标题：界面上显示什么，
+            # 这两个字符串就是什么（冒烟测试直接断言它们，不重新实现界面逻辑）。
+            self.wave_stats = {}
+            self.wave_title = ""
+            self._wave_title_shown = None
             # 自动 Y（缺陷 1）：默认开；操作员手动缩放 Y 或点"满量程 Y"后自动关。
             self.auto_y = True
             self._y_hold = 0        # 连续多少帧"想把 Y 缩得更小"（抑制每帧抖动）
@@ -1153,6 +1477,18 @@ def run_gui(args):
                 btn = QtWidgets.QPushButton(text)
                 btn.clicked.connect(slot)
                 top.addWidget(btn)
+
+            # ---- 固件状态栏（v0.2.0 的 STAT 尾字段）----
+            # 单独一栏显示 blk / alm+almn / pst / rv / plseq(+增量) / featver。
+            # 老 v1 固件没有这些字段 -> 每项都是 '—'，不崩也不臆造。
+            # setTextFormat(PlainText)：rv 之类的值将来带 '<' '&' 也不会被当富文本。
+            self.lbl_stat = QtWidgets.QLabel("固件状态：等 STAT ...")
+            self.lbl_stat.setTextFormat(QtCore.Qt.PlainText)
+            self.lbl_stat.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            self.lbl_stat.setStyleSheet("font-family: Consolas; font-size: 10pt;")
+            self.lbl_stat.setMinimumWidth(200)
+            self.lbl_stat.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                        QtWidgets.QSizePolicy.Preferred)
 
             # ---- 波形 ----
             self.gw = pg.GraphicsLayoutWidget()
@@ -1300,6 +1636,7 @@ def run_gui(args):
             central = QtWidgets.QWidget()
             lay = QtWidgets.QVBoxLayout(central)
             lay.addLayout(top)
+            lay.addWidget(self.lbl_stat)     # 固件状态栏（v2 尾字段），波形上方
             lay.addWidget(self.gw, 1)
             lay.addLayout(grid)
             lay.addLayout(row1)
@@ -1549,6 +1886,13 @@ def run_gui(args):
                 self._y_snap = True            # 帧长变了，Y 也重新贴合一次
             if self._y:
                 self._apply_y(y_lo, y_hi)
+            # 标题/统计：seq/ns/ch + 峰峰值/均值 + count_periods 同口径频率。
+            # 包络帧用上包络 maxs 做统计（交错数组本身没有"周期"可数）。
+            self.wave_stats = frame_stats(self._y, self.fs, frame["ns"])
+            self.wave_title = wave_title(frame, self.fs, self._y)
+            if self.wave_title != self._wave_title_shown:
+                self.plot.setTitle(self.wave_title, size="9pt")
+                self._wave_title_shown = self.wave_title
             # 触发标记（缺陷 5）：只有帧头真的带 FLAG_TRIG 才画；STAT 说 trg=0
             # 也一律不画。以前无条件按 --trig-pos 摆一条，压根不是实测位置。
             if frame.get("is_trigger") and model.trigger != 0:
@@ -1558,7 +1902,29 @@ def run_gui(args):
                 self.trg_line.hide()
             self.on_cursor_moved()
 
+        def _update_stat_label(self):
+            """把 STAT 尾字段写到波形上方那一栏（v1 固件显示 '—'，不崩）。
+
+            数据全部来自 model.stat（parse_stat 的按名字结果）与 model.plseq_delta，
+            界面这里不重新解析任何字符串。
+            """
+            st = model.stat or {}
+            if not model.stat_seen or not st:
+                # 一条 STAT 都还没收到：不要显示一排 '—' 冒充 v1 固件
+                self.lbl_stat.setText("固件状态：等 STAT ...（流里还没有 STAT 行）")
+                self.lbl_stat.setToolTip(stat_tooltip({}))
+                self.lbl_stat.setStyleSheet(
+                    "font-family: Consolas; font-size: 10pt; color:#666;")
+                return
+            self.lbl_stat.setText("固件状态：%s" % stat_v2_line(st, model.plseq_delta))
+            self.lbl_stat.setToolTip(stat_tooltip(st))
+            alarmed = (st.get("alm") == 1)
+            self.lbl_stat.setStyleSheet(
+                "font-family: Consolas; font-size: 10pt;"
+                + (" color:#ffffff; background:#a02020;" if alarmed else ""))
+
         def _update_status(self):
+            self._update_stat_label()
             self.lbl_status.setText(status_line(model, transport.describe()))
             if model.ovf_frames or model.ovf_stat:
                 # 溢出时整条状态栏标红：真板 flags=0x04 以前界面上完全看不到
@@ -1786,7 +2152,8 @@ def parse_args(argv=None):
     cfg.add_argument("--transport", choices=("dry", "serial", "mailbox"),
                      default="dry", help="命令通道，默认 dry-run 只打印")
     cfg.add_argument("--xsdb", default=r"D:\vivado\2025.2\Vivado\bin\xsdb.bat",
-                     help="mailbox transport 的 xsdb 路径（占位用）")
+                     help="mailbox transport 记录的 xsdb 路径（GUI 不驱动 xsdb，"
+                          "真机命令走 tools/jtag_cmd.py）")
     cfg.add_argument("--out-dir", default="artifacts", help="CSV/截图输出目录")
     cfg.add_argument("--autoquit", type=float, default=0.0,
                      help="秒数后自动关窗（自检/演示用）")

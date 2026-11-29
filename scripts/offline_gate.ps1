@@ -322,6 +322,27 @@ Invoke-Check -Name 'accept raw replay (fresh)' -Exe $python.Path -SkipReason $py
     -Expect '11 PASS / \d+ SKIP' `
     -ExpectWhat '11 PASS / N SKIP (no MEAS workaround: proves the stale flush)'
 
+# GUI smoke: builds the real Qt window offscreen and drives it with fixture data.
+# It was always run by hand before; the v0.2.0 GUI rework (stat fields parsed by
+# name, real waveforms, adaptive Y range) is exactly the kind of change that
+# needs a gate, so it is check 23 now.  It needs Qt + pyqtgraph, so it SKIPs
+# rather than fails when they are missing (CI on Linux installs neither).
+$guiSmoke = Join-Path $root 'tools\gui_smoke.py'
+if (-not $python.Path) {
+    Add-Skip -Name 'gui_smoke' -Reason $pythonSkip
+} else {
+    $gsOut = @(& $python.Path $guiSmoke 2>&1)
+    $gsRc = $LASTEXITCODE
+    $gsLast = Get-LastLine -Output $gsOut
+    if ($gsRc -eq 0) {
+        Add-Pass -Name 'gui_smoke' -Last $gsLast
+    } elseif ((($gsOut | ForEach-Object { [string]$_ }) -join "`n") -match 'No module named|ImportError|PyQt5|pyqtgraph') {
+        Add-Skip -Name 'gui_smoke' -Reason ('Qt/pyqtgraph missing: ' + $gsLast)
+    } else {
+        Add-Fail -Name 'gui_smoke' -Rc ([string]$gsRc) -Last $gsLast
+    }
+}
+
 # --- iverilog lint -----------------------------------------------------------
 $lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
 [void]$script:tempFiles.Add($lintVvp)

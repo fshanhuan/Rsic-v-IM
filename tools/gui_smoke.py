@@ -46,6 +46,15 @@
   5. 触发标记：帧里没有 FLAG_TRIG 时隐藏（STAT trg=0）；一旦真有一帧带标志
      必须还能显示（正例），否则这个修复会退化成"永远不显示"。
   另有游标诚实读数：两条游标落在同一采样点时 Δt 必须是 "—"，不能是 0.0 µs。
+
+2026-11-30 追加（GUI 跟上固件 v0.2.0 与真波形）：
+  6. STAT 按**名字**解析：老 v1 行（只有 v1 字段）不崩、v2 十一个尾字段逐个
+     对上、rv/featver 按 0x%08x 显示、未知尾字段（urx/urxe/urxr）保留且不
+     破坏已知字段、plseq 显示两次刷新之间的增量。
+  7. 真波形：`real_20261129_222209.bin` 里 PRE 4/CAP/PROD 1 的帧是 0..3176
+     码的真三角波。曲线点数/逐点值/峰峰值/均值必须等于**独立解码**的输入，
+     标题带 seq/ns/ch，频率用 count_periods 同口径并且和抓包自己的 AWG 2000
+     对得上；Y 量程必须从这一帧的数据来（两组幅度差 10 倍的帧，量程要跟着变）。
 """
 
 import argparse
@@ -75,6 +84,13 @@ if _HERE not in sys.path:
 FIXTURE_DIR = os.path.join(_ROOT, "diag", "fixtures")
 FIXTURE_MAIN = os.path.join(FIXTURE_DIR, "real_20261129_153907.bin")
 FIXTURE_APPEND = os.path.join(FIXTURE_DIR, "real_20261129_150312.bin")
+# v0.2.0 的两份关键抓包（core_e3 / core_e4）：
+#   * 222209：PRE 4 + CAP + PROD 1 的帧是 0..3176 码的**真三角波**（AWG 2000 Hz），
+#     STAT 已经带 duty/gap/alm/almn/pst/cnt64/blk（但还没有 rv/plseq/featver）。
+#   * 235014：软核桥上线，STAT 末尾多了 rv=0x53434f50 / plseq / featver=0x46540001，
+#     plseq 从 95 涨到 570（这份抓包没有帧，正好只验 STAT 那一栏）。
+FIXTURE_WAVE = os.path.join(FIXTURE_DIR, "real_20261129_222209.bin")
+FIXTURE_RV = os.path.join(FIXTURE_DIR, "real_20261129_235014.bin")
 DEFAULT_PNG = os.path.join(_ROOT, "artifacts", "demo", "gui_smoke.png")
 # 同一张图另存一份给报告用（缺陷修完的"波形终于占满面板"证据）
 FIXED_PNG = os.path.join(_ROOT, "artifacts", "demo", "gui_fixed.png")
@@ -220,6 +236,35 @@ def frame_from_values(ss, values, seq=9000, flags=0):
     return frame
 
 
+def decode_fixture(ss, path, chunk=READ_CHUNK):
+    """独立解码一份抓包，返回 (frames, stat_lines)。
+
+    刻意**不经过**窗口/model/RecordingModel：这是"输入"的真值，用来和界面上
+    真正画出来的曲线逐点比。解码器仍是产品代码（protocol.StreamDecoder），
+    但走的是另一条实例，所以"界面把帧画错/画少"能被它抓出来。
+    """
+    with open(path, "rb") as fh:
+        blob = fh.read()
+    dec = ss.protocol.StreamDecoder()
+    frames, stats = [], []
+    for i in range(0, len(blob), chunk):
+        for ev in dec.feed(blob[i:i + chunk]):
+            if ev["type"] == "frame":
+                frames.append(ev["frame"])
+            elif ev["type"] == "reply" and ev.get("kind") == "stat":
+                stats.append(ev["raw"])
+    return frames, stats
+
+
+def ramp(center, amp, n=1024, period=64):
+    """造一帧整数三角波（不依赖 numpy）：中心 center、幅度 amp 码。"""
+    out = []
+    for i in range(n):
+        ph = (i % period) / float(period)
+        out.append(int(round(center + amp * (4.0 * abs(ph - 0.5) - 1.0))))
+    return out
+
+
 def y_contains(win, lo, hi):
     """当前 Y 轴范围是否包住 [lo, hi]。"""
     y = win.plot.viewRange()[1]
@@ -361,6 +406,28 @@ def run_scenario(app, ctx):
     print("[info] 抓包 STAT: %s" % (stat_line or "(没收到)"))
     check("抓包里解析出了 STAT（缺陷 2/3/4/5 都靠它）",
           bool(stat_kv) and model.stat_seen, "kv=%s" % stat_kv)
+
+    # ---- v0.2.0：STAT 按名字解析（153907 是**老 v1 固件**抓包）---------------
+    # 这条抓包的 STAT 只有 v1 字段（没有 duty/alm/.../featver）。以前按位置切
+    # 尾字段的写法在这里就会 KeyError/IndexError；界面必须照常活着，那一栏显示
+    # '—' 而不是臆造 0。
+    pump(app, lambda: "—" in win.lbl_stat.text(), timeout=5.0)
+    check("老 v1 STAT（只有 v1 字段）：v2 尾字段全部解析成 None，不崩",
+          model.stat_seen
+          and all(model.stat.get(n) is None for n in ss.STAT_V2_FIELDS)
+          and model.stat_v2 is False,
+          "present=%s" % sorted(model.stat.get("present") or []))
+    check("老 v1 STAT：已知字段照样解析对（lvl/ns/ch/cnt）",
+          model.stat.get("lvl") == stat_kv.get("lvl")
+          and model.stat.get("ns") == 1024 and model.stat.get("ch") == 0
+          and model.stat.get("cnt") == stat_kv.get("cnt"),
+          "lvl=%s ns=%s ch=%s cnt=%s"
+          % (model.stat.get("lvl"), model.stat.get("ns"),
+             model.stat.get("ch"), model.stat.get("cnt")))
+    v1_label = win.lbl_stat.text()
+    check("老 v1 STAT：固件状态栏照常显示，六个 v2 值都是 '—' 且标 (v1 STAT)",
+          v1_label.count("—") >= 7 and "(v1 STAT" in v1_label,
+          v1_label)
 
     # ---- 缺陷 5：触发标记不许是装饰 ------------------------------------------
     label_txt = ""
@@ -687,6 +754,243 @@ def run_scenario(app, ctx):
     check("追加后渲染又变了（第二份抓包真的进了图）", hash2 != hash1,
           "PNG %d B -> %d B" % (len(data1), len(data2)))
 
+    # ======================================================================
+    # v0.2.0 软核 STAT：235014 的 STAT 末尾有 rv / plseq / featver
+    # （放在真波形之前喂：这份抓包没有模拟波形，只有 4 个 CSV 文本帧 + 3 行 STAT，
+    #  真波形要留到最后当"最后一帧"，截图/状态栏才对得上。）
+    # ======================================================================
+    _, rv_stat_lines = decode_fixture(ss, FIXTURE_RV)
+    want_rv = ss.parse_stat(rv_stat_lines[-1])
+    print("[info] 235014 最后一行 STAT: %s" % want_rv["raw"])
+    source.append(FIXTURE_RV)
+    pump(app, lambda: source.exhausted, timeout=timeout)
+    pump(app, lambda: "plseq=570" in win.lbl_stat.text(), timeout=5.0)
+    settle(app, 0.2)
+
+    want_v2 = {"duty": 100, "gap": 1, "alm": 1, "almn": 7168, "pst": 6,
+               "cnt64h": 0, "cnt64l": 258927, "blk": 0, "rv": 0x53434F50,
+               "plseq": 570, "featver": 0x46540001}
+    check("真板 v2 STAT（235014）：十一个尾字段按名字全部解析正确",
+          all(model.stat.get(k) == v for k, v in want_v2.items()),
+          "偏差=%s" % {k: model.stat.get(k) for k, v in want_v2.items()
+                       if model.stat.get(k) != v})
+    check("rv 按 0x%08x 显示（0x53434f50 = 'SCOP'）",
+          ss.fmt_stat_hex(model.stat, "rv") == "0x53434f50"
+          and "rv=0x53434f50" in win.lbl_stat.text(),
+          "fmt=%s label=%s" % (ss.fmt_stat_hex(model.stat, "rv"),
+                               win.lbl_stat.text()))
+    check("featver 按 0x%08x 显示",
+          ss.fmt_stat_hex(model.stat, "featver") == "0x46540001"
+          and "featver=0x46540001" in win.lbl_stat.text(),
+          "fmt=%s" % ss.fmt_stat_hex(model.stat, "featver"))
+    check("plseq 显示两次刷新之间的增量（366 -> 570 = +204）",
+          model.plseq == 570 and model.plseq_delta == 204
+          and "plseq=570(+204)" in win.lbl_stat.text(),
+          "plseq=%s delta=%s label=%s"
+          % (model.plseq, model.plseq_delta, win.lbl_stat.text()))
+    check("固件状态栏显示 blk/alm/almn/pst 真值（不是面板默认值）",
+          "blk=0" in win.lbl_stat.text() and "alm=1/7168" in win.lbl_stat.text()
+          and "pst=6" in win.lbl_stat.text(),
+          win.lbl_stat.text())
+
+    # 未知尾字段：明天固件会追加 urx/urxe/urxr。解析要保留、界面照常显示、已知字段不变。
+    saved = (model.stat, model.stat_line, model.plseq_delta)
+    fut_line = rv_stat_lines[-1] + " urx=1 urxe=0 urxr=0"
+    model.stat = ss.parse_stat(fut_line)
+    model.plseq_delta = 0
+    win._update_stat_label()
+    fut_label = win.lbl_stat.text()
+    check("未知尾字段（urx/urxe/urxr）保留在 unknown 里，已知字段不受影响",
+          model.stat.get("unknown") == {"urx": "1", "urxe": "0", "urxr": "0"}
+          and model.stat.get("alm") == 1
+          and model.stat.get("featver") == 0x46540001,
+          "unknown=%s alm=%s" % (model.stat.get("unknown"),
+                                 model.stat.get("alm")))
+    check("未知尾字段出现在固件状态栏末尾（+urx=1 ...），界面不崩",
+          "+urx=1" in fut_label and "+urxe=0" in fut_label
+          and "+urxr=0" in fut_label and "rv=0x53434f50" in fut_label,
+          fut_label)
+    check("未知尾字段在 tooltip 里能看全（STAT 原文）",
+          "urx=1" in win.lbl_stat.toolTip() and "urxe=0" in win.lbl_stat.toolTip(),
+          win.lbl_stat.toolTip()[-80:])
+    model.stat, model.stat_line, model.plseq_delta = saved
+    win._update_stat_label()
+
+    # ======================================================================
+    # v0.2.0 真波形：222209 里 PRE 4 / CAP / PROD 1 的帧是 0..3176 码的真三角波
+    # ======================================================================
+    wave_frames, wave_stat_lines = decode_fixture(ss, FIXTURE_WAVE)
+    want_wave = wave_frames[-1]
+    want_vals = list(want_wave["values"])
+    want_pp = max(want_vals) - min(want_vals)
+    want_mean = sum(want_vals) / float(len(want_vals))
+    want_periods = ss.count_periods(want_vals)
+    print("[info] 真波形输入（独立解码 %s）：%d 帧，最后一帧 seq=#%d ns=%d "
+          "min=%d max=%d pp=%d mean=%.1f periods=%d"
+          % (os.path.basename(FIXTURE_WAVE), len(wave_frames), want_wave["seq"],
+             want_wave["ns"], min(want_vals), max(want_vals), want_pp, want_mean,
+             want_periods))
+    if not check("222209 抓包里真的解出了带波形的帧（输入非空、pp > 3000）",
+                 len(wave_frames) >= 4 and want_pp > 3000,
+                 "%d 帧 pp=%d" % (len(wave_frames), want_pp)):
+        return
+
+    frames_before_wave = model.frames_ok
+    blob3 = source.append(FIXTURE_WAVE)
+    print("[info] 追加回放 %s（%d B）" % (os.path.basename(FIXTURE_WAVE), len(blob3)))
+    pump(app, lambda: model.frames_ok > frames_before_wave, timeout=timeout)
+    pump(app, lambda: source.exhausted, timeout=timeout)
+    settle(app, 0.3)
+
+    check("真波形帧进到界面：model.frame 就是抓包里最后一帧",
+          model.frame is not None and model.frame["seq"] == want_wave["seq"]
+          and list(model.frame["values"]) == want_vals,
+          "model.frame seq=%s（期望 #%d）"
+          % (model.frame["seq"] if model.frame else None, want_wave["seq"]))
+    xs_w, ys_w = win.curve.getData()
+    ys_w = [] if ys_w is None else list(ys_w)
+    check("真波形画出来的点数 == 输入点数（%d）" % len(want_vals),
+          len(ys_w) == len(want_vals), "curve=%d 点 输入=%d 点"
+          % (len(ys_w), len(want_vals)))
+    check("真波形逐点等于输入（不是平线/噪声，也没被重采样）",
+          ys_w == want_vals,
+          "前 3 点=%s 输入前 3 点=%s" % (ys_w[:3], want_vals[:3]))
+    check("真波形峰峰值 == 输入 max-min（%d LSB，> 3000 才算真有波形）" % want_pp,
+          win.wave_stats.get("vpp") == want_pp and want_pp > 3000,
+          "GUI pp=%s 输入 pp=%d" % (win.wave_stats.get("vpp"), want_pp))
+    check("真波形均值 == 输入均值（%.2f LSB）" % want_mean,
+          abs((win.wave_stats.get("mean") or 0.0) - want_mean) < 1e-6,
+          "GUI mean=%s 输入 mean=%.4f"
+          % (win.wave_stats.get("mean"), want_mean))
+
+    title = win.wave_title
+    print("[info] 波形标题: %s" % title)
+    print("[info] 波形 Y 轴: %.1f .. %.1f LSB"
+          % tuple(win.plot.viewRange()[1]))
+    check("波形标题带 seq / ns / ch",
+          ("seq=#%d" % want_wave["seq"]) in title
+          and ("ns=%d" % want_wave["ns"]) in title
+          and ("ch=%d" % want_wave["ch"]) in title,
+          title)
+    check("波形标题带峰峰值/均值/频率",
+          ("Vpp=%d LSB" % want_pp) in title and ("mean=%.1f LSB" % want_mean) in title
+          and ("周期/帧" in title),
+          title)
+    want_hz = want_periods * model.fs / float(want_wave["ns"])
+    check("频率用 count_periods 同口径（%d 周期/帧 -> %s）"
+          % (want_periods, ss.fmt_si(want_hz)),
+          win.wave_stats.get("periods") == want_periods
+          and abs((win.wave_stats.get("hz") or 0.0) - want_hz) < 1e-6
+          and ("f=%s" % ss.fmt_si(want_hz)) in title,
+          "periods=%s hz=%s title=%s"
+          % (win.wave_stats.get("periods"), win.wave_stats.get("hz"), title))
+    check("频率和抓包自己那条 `OK AWG hz=2000` 相符（差 < 10%，不是自己证自己）",
+          abs(want_hz - 2000.0) / 2000.0 < 0.10,
+          "%.1f Hz vs AWG 2000 Hz" % want_hz)
+
+    y_wave = win.plot.viewRange()[1]
+    span_wave = y_wave[1] - y_wave[0]
+    full_span = ss.Y_FULL[1] - ss.Y_FULL[0]
+    check("Y 量程从这一帧的数据来：包住 min/max、约等于 pp*1.16、不是满量程",
+          y_wave[0] <= min(want_vals) and y_wave[1] >= max(want_vals)
+          and 1.10 * want_pp < span_wave < 1.30 * want_pp
+          and span_wave < 0.95 * full_span,
+          "Y=%.1f..%.1f span=%.1f pp=%d 满量程=%.0f"
+          % (y_wave[0], y_wave[1], span_wave, want_pp, full_span))
+
+    # 真板 STAT 里的 v2 字段（222209 只到 blk=，没有 rv/plseq/featver）
+    pump(app, lambda: "blk=" in win.lbl_stat.text(), timeout=5.0)
+    wave_stat = ss.parse_stat(wave_stat_lines[-1])
+    check("真板 STAT（222209）：duty/gap/alm/almn/pst/cnt64h/cnt64l/blk 都对",
+          (wave_stat["duty"], wave_stat["gap"], wave_stat["alm"],
+           wave_stat["almn"], wave_stat["pst"], wave_stat["cnt64h"],
+           wave_stat["cnt64l"], wave_stat["blk"]) == (72, 2, 1, 45079, 20, 1, 49222, 0),
+          "alm=%s almn=%s pst=%s cnt64l=%s blk=%s"
+          % (wave_stat["alm"], wave_stat["almn"], wave_stat["pst"],
+             wave_stat["cnt64l"], wave_stat["blk"]))
+    check("真板 STAT（222209）：界面显示 blk/alm+almn/pst，缺的 rv/plseq/featver 显示 '—'",
+          "blk=0" in win.lbl_stat.text() and "alm=1/45079" in win.lbl_stat.text()
+          and "pst=20" in win.lbl_stat.text() and "rv=—" in win.lbl_stat.text()
+          and "plseq=—" in win.lbl_stat.text(),
+          win.lbl_stat.text())
+
+    # ======================================================================
+    # Y 轴自适应：两组幅度差 10 倍的帧，量程必须跟着变（老 bug 回归）
+    # ======================================================================
+    pp_small, pp_big = 300, 3000
+    small_frame = frame_from_values(ss, ramp(2048, 150), seq=9400)
+    big_frame = frame_from_values(ss, ramp(2048, 1500), seq=9401)
+    win.btn_yfit.click()
+    for _ in range(ss.Y_CONTRACT_FRAMES + 10):
+        win._update_frame(small_frame)
+    settle(app, 0.05)
+    y_small = win.plot.viewRange()[1]
+    span_small = y_small[1] - y_small[0]
+    check("10x 幅度：小幅度帧（pp=%d）把 Y 量程收到 pp 附近" % pp_small,
+          y_small[0] <= 1898 and y_small[1] >= 2198
+          and 1.10 * pp_small < span_small < 1.30 * pp_small,
+          "Y=%.1f..%.1f span=%.1f" % (y_small[0], y_small[1], span_small))
+    win._update_frame(big_frame)
+    settle(app, 0.05)
+    y_big = win.plot.viewRange()[1]
+    span_big = y_big[1] - y_big[0]
+    check("10x 幅度：大幅度帧（pp=%d）一次就展开（立刻，不等收缩窗口）" % pp_big,
+          y_big[0] <= 548 and y_big[1] >= 3548
+          and 1.10 * pp_big < span_big < 1.30 * pp_big
+          and span_big > 8.0 * span_small,
+          "Y=%.1f..%.1f span=%.1f（小帧 span=%.1f）"
+          % (y_big[0], y_big[1], span_big, span_small))
+    for _ in range(ss.Y_CONTRACT_FRAMES + 10):
+        win._update_frame(small_frame)
+    settle(app, 0.05)
+    y_back = win.plot.viewRange()[1]
+    span_back = y_back[1] - y_back[0]
+    check("10x 幅度：回到小幅度帧 %d 帧后 Y 又收回小量程（量程真的跟着数据走）"
+          % (ss.Y_CONTRACT_FRAMES + 10),
+          abs(span_back - span_small) < 5.0
+          and y_back[0] <= 1898 and y_back[1] >= 2198,
+          "Y=%.1f..%.1f span=%.1f（应回到 %.1f）"
+          % (y_back[0], y_back[1], span_back, span_small))
+
+    # 收尾：模型里最后一帧就是真波形（235014 在它之前喂，只多出几个 CSV 文本帧），
+    # 所以这里自然回到真波形；再让板子"再报一遍" 235014 的那两条 STAT（真机 STAT
+    # 本来就是轮询的），证据图上就能同时有：
+    #   真波形（seq=#11）+ 完整 v2 状态栏（rv=0x53434f50 / plseq=570(+204) / featver）。
+    # 注：夹具里没有一份抓包同时具备"模拟波形"和"软核 rv"（222209 在软核桥之前），
+    # 所以这张证据图是两份真板抓包的组合，报告里写明了来源。
+    win._update_frame(model.frame)
+    win.btn_yfit.click()
+    for line in rv_stat_lines[-2:]:
+        model.feed(("%s\n" % line).encode("ascii"))
+    pump(app, lambda: "featver=0x46540001" in win.lbl_stat.text(), timeout=5.0)
+    settle(app, 0.15)
+    xs_end, ys_end = win.curve.getData()
+    ys_end = [] if ys_end is None else list(ys_end)
+    check("最终画面：真波形（seq=#11）与完整 v2 状态栏（rv/plseq/featver）同屏",
+          ys_end == want_vals
+          and ("seq=#%d" % want_wave["seq"]) in win.wave_title
+          and "rv=0x53434f50" in win.lbl_stat.text()
+          and "plseq=570(+204)" in win.lbl_stat.text()
+          and "featver=0x46540001" in win.lbl_stat.text(),
+          "title=%s | label=%s" % (win.wave_title, win.lbl_stat.text()))
+    check("v2 场景跑完窗口还在、还能抓图（没被 STAT/波形改动搞崩）",
+          win.isVisible() and grab_png(QtCore, QtGui, win)[0].width() > 400,
+          "窗口 %dx%d 状态栏: %s" % (win.width(), win.height(),
+                                     win.lbl_status.text()))
+    pix_end, _data_end, hash_end = grab_png(QtCore, QtGui, win)
+    ok_end = bool(pix_end.save(png_path))
+    if ctx.get("fixed_png"):
+        ensure_dir(os.path.dirname(ctx["fixed_png"]))
+        pix_end.save(ctx["fixed_png"])
+    end_size = os.path.getsize(png_path) if os.path.exists(png_path) else 0
+    check("最终证据图覆盖落盘（v2 真波形 + 固件状态栏，> 20 KB）",
+          ok_end and end_size > 20 * 1024,
+          "%s %d B %dx%d（sha256 %s）"
+          % (png_path, end_size, pix_end.width(), pix_end.height(),
+             hash_end[:12]))
+    ctx["end_img"] = {"bytes": end_size, "wh": (pix_end.width(), pix_end.height()),
+                      "hash": hash_end}
+
     # ---- 关窗：定时器和数据源要收干净 ---------------------------------------
     win.close()
     settle(app, 0.2)
@@ -695,11 +999,14 @@ def run_scenario(app, ctx):
           "timer.isActive()=%s source.is_open()=%s"
           % (win.timer.isActive(), source.is_open()))
 
+    end_img = ctx.get("end_img") or {}
     ctx["final"] = {"frames_ok": model.frames_ok, "bad_crc": model.bad_crc,
                     "bad_frames": model.bad_frames, "ns": model.ns, "fs": model.fs,
-                    "png": png_path, "png_bytes": size,
-                    "png_wh": (img.width(), img.height()),
-                    "hash0": hash0, "hash1": hash1, "hash2": hash2}
+                    "png": png_path,
+                    "png_bytes": end_img.get("bytes", size),
+                    "png_wh": end_img.get("wh", (img.width(), img.height())),
+                    "hash0": hash0, "hash1": hash1, "hash2": hash2,
+                    "plseq": model.plseq, "rv": model.stat.get("rv")}
 
 
 # ---- 装配（替换三个接缝，然后照常调 run_gui） ----------------------------------
@@ -774,7 +1081,7 @@ def main(argv=None):
               "是产品代码/环境坏了：%s" % exc)
         return 1
 
-    for path in (FIXTURE_MAIN, FIXTURE_APPEND):
+    for path in (FIXTURE_MAIN, FIXTURE_APPEND, FIXTURE_WAVE, FIXTURE_RV):
         if not os.path.exists(path):
             print("FAIL: 缺抓包 %s（diag/fixtures 应随仓库一起提交）" % path)
             return 1
