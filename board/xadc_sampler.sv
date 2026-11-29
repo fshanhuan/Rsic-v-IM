@@ -61,13 +61,37 @@
  *   为什么留这个开关：`sim/tb_xadc_sampler.sv` / `sim/tb_recorder.sv` 不传新参数，
  *   它们验证的是"轮询/通道交替/FIFO 满与溢出"本身，不该被 v1 的抽取语义改红。
  *   板级（board_top_ps_rec）是唯一的 v1 实例，显式 `.ACQ_EN(1'b1)`。
+ *
+ * ★ 2026-11-29 v2 块门控（`BLK_EN=1` 时启用；板级 board_top_ps_rec 传 1）
+ *   —— 输入 `blk` 来自 `idx38.bit3`（`PROD 2`），判据 #2/#21 的硬件前提。
+ *   ── 语义：`blk=1` 时引擎**只填一块**：`frame_ns` 个样本真的进 FIFO 后**停止写**，
+ *      直到 `acq_reset`（GCTL.RESET）重新武装。转换照常跑、`sample_cnt`（ADC_CNT）
+ *      照常涨 —— 与 `run=0` 的"停写不停转"完全同一套语义。
+ *   ── "正好 frame_ns 个"怎么保证：块门控**复用帧边界** `frame_pos`，
+ *      在 `frame_pos == frame_ns-1` 的那个样本写进去之后把 `blk_stop` 置起，
+ *      于是 `frame_stb`（块完成）与 `blk_stop` 同拍发生 —— `frame_stb` 就是天然的
+ *      "块完成"信号，不需要新端口。块内 `frame_ns <= 1024 = FIFO 深度`，所以
+ *      FIFO 满与"块收满"同时到达，`do_wr` 的 `!full` 不会先一步把最后几个样本吃掉。
+ *   ── `ovf` 在块模式下**保持 0**：块收满后 `blk_stop=1` 直接把 `do_wr`/`wr_ovf`
+ *      一起闸掉（`wr_ovf` 也带 `blk_ok`），所以"收满之后继续转换"不会误置溢出。
+ *      前提是块开始时 FIFO 是空的（`PROD 2` 的流程本来就是 RESET → RUN → blk）。
+ *   ── 武装时机：`rst` / `acq_reset` / `blk` 的**上升沿**都会清 `blk_stop`；
+ *      `blk` 落回 0 也清（这样下次再置 1 一定是新块）。
+ *   ── `blk` 上升沿**同时清 FIFO 指针/level/overflow**（core_e1 修的 off-by-one/死锁）：
+ *      块采集的语义是"从这一刻重新收一块"，残留样本丢掉；这样块内样本数
+ *      ≤ frame_ns ≤ 深度，永远碰不到 `full`，也就不再依赖"先写 0xB 再 RUN"的调用顺序。
+ *      `sample_cnt`（ADC_CNT）**不**清 —— 它数的是转换次数，不是块内样本数。
+ *   ── `blk=0` 时 `blk_ok` 恒 1 ⇒ 写闸门/抽取相位与改前**逐拍一致**。
+ *   ── `BLK_EN=0`（默认）把 `blk` 换成常数 0 ⇒ 不接这根线老 TB
+ *      （tb_acq_engine / tb_trig_gate）行为完全不变，也不会被悬空的 z 污染。
  * ============================================================================= */
 module xadc_sampler #(
     parameter int CLK_HZ  = 50_000_000,
     parameter int POLL_HZ = 200_000,
     parameter int FIFO_AW = 10,         // 1024 深 × 16 位 = 2 KB
     parameter bit ACQ_EN  = 1'b0,       // 0 = 旧行为（兼容老 TB）；1 = v1 采集引擎
-    parameter bit TRIG_GATE = 1'b0      // 0 = 写闸门只有 RUN（兼容老 TB）；1 = 再与触发
+    parameter bit TRIG_GATE = 1'b0,     // 0 = 写闸门只有 RUN（兼容老 TB）；1 = 再与触发
+    parameter bit BLK_EN    = 1'b0      // 0 = 忽略 blk（兼容老 TB）；1 = v2 块门控生效
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -115,7 +139,9 @@ module xadc_sampler #(
     /* ---- v1 触发闸门（TRIG_GATE=1 时才生效，见文件头）---- */
     input  logic        trig_en,        // idx44 TRIG_CTL.bit0
     input  logic        trig_fired,     // trigger_unit.fired（粘滞，等 clear）
-    output logic        frame_stb,      // 每收满 NS 个入队样本打一拍
+    /* ---- v2 块门控（BLK_EN=1 时才生效，见文件头）---- */
+    input  logic        blk,            // idx38.bit3：1 = 只填一块 frame_ns 就停写
+    output logic        frame_stb,      // 每收满 NS 个入队样本打一拍（块模式下 = 块完成）
     output logic [15:0] frame_cnt,      // 已完成的帧数（16 位回绕）
     output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
 );
@@ -179,6 +205,30 @@ module xadc_sampler #(
     wire [10:0] ns_n   = (frame_ns_i < 11'd16)   ? 11'd16   :
                          (frame_ns_i > 11'd1024) ? 11'd1024 : frame_ns_i;
 
+    /* ---- v2 块门控（见文件头「v2 块门控」）----
+     * BLK_EN=0 ⇒ blk_i 恒 0 ⇒ blk_stop 永远 0、blk_rise 永远 0 ⇒ blk_ok 恒 1
+     * （老行为逐拍不变）。BLK_EN=1 时 blk_i 直接就是 idx38.bit3。 */
+    wire        blk_i  = (BLK_EN && ACQ_EN) ? blk : 1'b0;
+    logic       blk_q;                  // 上一拍的 blk（找上升沿 = 重新武装）
+    logic       blk_stop;               // 1 = 本块已收满 frame_ns 个样本，停写
+    wire        blk_rise = blk_i && !blk_q;
+
+    /* 块门开的条件：不在"收满"态，且不在"上升沿那一拍"。
+     * ★ 上升沿那一拍也要闸掉：那一拍 frame_pos 正被清零，若同时写一个样本，
+     *   这个样本不落在新块的计数里 ⇒ 块会变成 frame_ns+1 个。闸掉一拍就没这问题，
+     *   代价只是块起点晚一个转换周期（115.7 kHz 下 ~8.6 us，无感）。
+     * ★★ 2026-11-29 core_e1 修（真板/审查提出的 off-by-one + 死锁）：
+     *   原来 blk_stop 依赖 do_wr、而 do_wr 依赖 !full ⇒ 若 blk 在 FIFO **非空**时
+     *   才拉高（固件 RUN 之后才写 0xB，中间已经进了 k 个样本），块只能再写 1024-k
+     *   个就满，`frame_pos` 永远到不了 frame_ns-1 ⇒ frame_stb/blk_stop 永不置位、
+     *   满了还想写 ⇒ **ovf=1 且块永远不结束**（frame_ns=1024 时必现）。
+     *   修法：blk 上升沿在 FIFO 块里把 指针/level/overflow **一起清**（见下面
+     *   `blk_rise` 分支），把这一刻当成"新采集起点"。块内最多写 frame_ns ≤ 1024
+     *   = 深度 个样本 ⇒ 永远碰不到 full ⇒ 不再依赖调用顺序（RTL 不假设固件先写
+     *   0xB 再 RUN）。代价（明确接受）：blk 上升沿会丢掉 FIFO 里已有的样本 ——
+     *   那本来就是"上一段采集的残渣"，块采集的语义就是"从这一刻重新收一块"。 */
+    wire        blk_ok = !(blk_i && blk_stop) && !blk_rise;
+
     /* 抽取相位：0 = 本拍的转换结果入选。每来一次转换结果，要么"写并重装 R-1"，
      * 要么"跳过并减 1"。R=1 时永远为 0（每个转换结果都进 FIFO）。
      * 相位在 GCTL.RESET 时归零；RUN=0 时**不推**（停了就不该偷偷吃掉抽取相位），
@@ -189,13 +239,14 @@ module xadc_sampler #(
     always_ff @(posedge clk) begin
         if (rst || acq_rst) begin
             rate_ph <= 9'd0;
-        end else if (cap_now && acq_run && trig_ok) begin
+        end else if (cap_now && acq_run && trig_ok && blk_ok) begin
             rate_ph <= dec_sel ? (rate_n - 9'd1) : (rate_ph - 9'd1);
         end
     end
 
-    wire do_wr  = cap_now && dec_sel && acq_run && trig_ok && !full;   // 真的写进 FIFO
-    wire wr_ovf = cap_now && dec_sel && acq_run && trig_ok &&  full;   // 想写但满了 —— 溢出就是这么丢的
+    /* blk_ok 与 trig_ok 同一位置：闸门关着时既不写、也不吃掉抽取相位/触发相位。 */
+    wire do_wr  = cap_now && dec_sel && acq_run && trig_ok && blk_ok && !full;   // 真的写进 FIFO
+    wire wr_ovf = cap_now && dec_sel && acq_run && trig_ok && blk_ok &&  full;   // 想写但满了 —— 溢出就是这么丢的
 
     /* 帧边界：只在"样本真的进了 FIFO"时推进，所以 RATE_DIV / FIFO 满 / RUN=0
      * 都不会让帧长和实际收到的点数对不上。边界那个样本本身照常写入
@@ -207,7 +258,12 @@ module xadc_sampler #(
             frame_stb <= 1'b0;
         end else begin
             frame_stb <= 1'b0;                       // 默认单拍
-            if (do_wr) begin
+            if (blk_rise) begin
+                /* v2：blk 上升沿 = 新块开始，帧内位置归零。
+                 * 否则若 blk 在帧中途拉高，这一块只会收到"半个帧"，
+                 * "正好 frame_ns 个样本"就不成立了。blk=0 时这条永远不生效。 */
+                frame_pos <= 11'd0;
+            end else if (do_wr) begin
                 if (frame_pos == (ns_n - 11'd1)) begin
                     frame_pos <= 11'd0;
                     frame_cnt <= frame_cnt + 16'd1;
@@ -215,6 +271,27 @@ module xadc_sampler #(
                 end else begin
                     frame_pos <= frame_pos + 11'd1;
                 end
+            end
+        end
+    end
+
+    /* ---- v2 块门控状态：块收满就停（见文件头「v2 块门控」）----
+     * 置位条件用**帧边界的同一个判据**（frame_pos 到头且本拍真的写进去了），
+     * 所以"进 FIFO 的样本数"恰好等于 frame_ns，一点都不多、一点都不少；
+     * 而且这一拍 frame_stb 也正好拉高 ⇒ frame_stb = 块完成信号，不必新增端口。
+     * 清除：rst / GCTL.RESET / blk 上升沿（新块）/ blk 回 0（退出块模式）。 */
+    always_ff @(posedge clk) begin
+        if (rst || acq_rst) begin
+            blk_q    <= 1'b0;
+            blk_stop <= 1'b0;
+        end else begin
+            blk_q <= blk_i;
+            if (!blk_i) begin
+                blk_stop <= 1'b0;                       // 非块模式：闸门常开
+            end else if (!blk_q) begin
+                blk_stop <= 1'b0;                       // blk 上升沿 = 重新武装一块
+            end else if (do_wr && (frame_pos == (ns_n - 11'd1))) begin
+                blk_stop <= 1'b1;                       // 第 frame_ns 个样本已入 FIFO
             end
         end
     end
@@ -297,6 +374,21 @@ module xadc_sampler #(
             cnt        <= '0;
             overflow   <= 1'b0;
             sample_cnt <= 32'd0;
+        end else if (blk_rise) begin
+            /* ★★ core_e1：blk 上升沿 = 新块的起点 ⇒ FIFO 从"空"开始。
+             * 为什么必须在这里清（而不是只清 frame_pos）：
+             *   块内要写满 frame_ns 个样本，而 frame_ns 可以正好等于 FIFO 深度
+             *   （1024）。若 blk 拉高时 FIFO 里还有 k 个残留样本，块写到 1024-k 个
+             *   就 full，do_wr 被 !full 挡住 ⇒ frame_pos 到不了头 ⇒ frame_stb /
+             *   blk_stop 永不置位、ovf 又照置 ⇒ **块死锁**。清零后块内最多
+             *   frame_ns ≤ 1024 个样本，永远碰不到 full，也就不再依赖固件的写法顺序。
+             * ★ 只清指针/level/溢出，**不清 sample_cnt（ADC_CNT）**：ADC_CNT 是
+             *   转换次数计数器（STAT fshw= 的判据），不该被块门控清掉。
+             * ★ mem 不清（理由同上：不做 RAM 的模板改动）。 */
+            wp         <= '0;
+            rp         <= '0;
+            cnt        <= '0;
+            overflow   <= 1'b0;
         end else begin
             if (cap_now) last_data <= rx;    // 最新值，与 FIFO 是否满无关
 

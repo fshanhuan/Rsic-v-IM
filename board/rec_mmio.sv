@@ -42,9 +42,25 @@
  *     adc_frame_stb / adc_frame_cnt / adc_frame_pos 从采样器回来。
  *
  * v1 已占号、但 RTL 本版未接（需在板级新增端口，见 docs/寄存器表_v1.md §5）：
- *   idx22 波形发生器 / idx51 REC_DDS / idx60..63 IROM 写窗口
+ *   idx60..63 IROM 写窗口
  *   警告：写这些 idx 在本文件里**没有任何效力**（读恒 0、写丢弃），
  *        固件/上位机必须先用 idx52 魔术判"寄存器窗口是否为本版"。
+ *
+ * ★★ 2026-11-29（v2 / RTL-A）：上面那张"未接"清单里的 **idx22 与 idx51 接上了**。
+ *   idx22 `AWG_CFG`（RW 写侧，按表 B 位域）：shape/en/div/amp/offset/duty → 板级
+ *       `awg_dds`；**没有读回**（与 idx38/39/43/44 一样是"只写"，读恒 0）。
+ *       ★ 复位 = 0x0000_0000（关）⇒ 上电 DDS 不抢 DAC，v1 的 `DAC n`（idx34）
+ *         行为逐字节不变。代价：`AWG <hz>` 只写 div/en 而不写 amp 时 amp=0，
+ *         输出是 offset 的平直线 —— 固件必须把 amp/offset 一起写（契约 §3 也是这么写的）。
+ *   idx51 `REC_DDS`（只写）：32 位 DDS 频率字（= 每个采样点的相位增量）。
+ *       非 0 ⇒ 硬件 DDS 拥有 DAC（**H4**），idx34 的写被忽略；写 0 交还软件。
+ *   idx38 **bit3 `blk`**（v1 忽略 bit3+）：块门控，latch 后送 xadc_sampler。
+ *       注意 H3 的连带效应没有变：idx38 的 bit0..2 解码一个字都没改，所以**任何**
+ *       bit2=0 的写都会把 en 写成 wdata[0] —— 想"打开块门控且保持采样"，写
+ *       **0xB**（= en|clr_ovf|blk），不要写 0xA（= clr_ovf|blk，会把 en 关掉）。
+ *     idx38 另外**新加了一个读回视图**：bit3 = blk 影子（其余位 0）。
+ *       v1 里 idx38 读恒 0；契约 §3 明说 bit3 是给判据 #2 用的软件影子，
+ *       所以这里破例给了 bit3（其它位仍然读 0，固件按位取不会受影响）。
  *
  * 删除（11-22 有、v1 不做）：
  *   idx16..25 I2C（HDMI / 音频，含 i2c_mmio 例化）
@@ -102,6 +118,17 @@ module rec_mmio (
     output logic        dac_wr,
     output logic [ 7:0] dac_data,
 
+    /* ---- v2 RTL-A：idx22 AWG_CFG / idx51 REC_DDS → 板级的 awg_dds ----
+     * 位域与 docs/寄存器表_v1.md 表 B 逐位一致（shape[1:0] en[2] div[7:4]
+     * amp[15:8] offset[23:16] duty[31:24]）；`dds_tuning` 就是 idx51 的 32 位写数据。 */
+    output logic [ 1:0] awg_shape,
+    output logic        awg_en,
+    output logic [ 3:0] awg_div,
+    output logic [ 7:0] awg_amp,
+    output logic [ 7:0] awg_offset,
+    output logic [ 7:0] awg_duty,
+    output logic [31:0] dds_tuning,
+
     /* ---- S2：XADC 采样器控制/读出 ---- */
     output logic        adc_en,        // bit0：启动轮询
     output logic        adc_clr_ovf,   // 写 1 清溢出（单拍）
@@ -124,6 +151,9 @@ module rec_mmio (
     output logic [8:0]  adc_rate_div,   // idx48 RATE_DIV：1..256（0 当 1）
     output logic [10:0] adc_frame_ns,   // idx49 FRAME_NS：16..1024
     output logic        adc_acq_reset,  // GCTL.RESET：单拍清 FIFO+计数
+    /* v2：idx38.bit3 块门控（`PROD 2`）。1 = 采样器只填**一块** frame_ns 就停写，
+     * 直到 GCTL.RESET 重新武装；0 = 与 v1 逐拍一致（连续写）。 */
+    output logic        adc_blk,
     input  wire         adc_frame_stb,  // 采样器：每收满 NS 个样本一拍
     input  wire  [15:0] adc_frame_cnt,  // 采样器：已完成帧数
     input  wire  [10:0] adc_frame_pos,  // 采样器：当前帧内位置
@@ -188,11 +218,39 @@ module rec_mmio (
     logic        adc_en_r, adc_ch1_en_r, adc_clr_ovf_r, adc_rd_en_r;
     logic [6:0]  adc_ch0_r, adc_ch1_r;
     logic [7:0]  dac_data_r;
+    /* v2 RTL-A 新增：AWG_CFG(22) / REC_DDS(51) / 块门控(38.bit3) 的影子寄存器 */
+    logic [ 1:0] awg_shape_r;
+    logic        awg_en_r;
+    logic [ 3:0] awg_div_r;
+    logic [ 7:0] awg_amp_r, awg_offset_r, awg_duty_r;
+    logic [31:0] dds_tuning_r;
+    logic        blk_r;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             dac_wr        <= 1'b0;
-            dac_data_r    <= 8'hFF;   // =满量程 3.98V（非反相，见 dac0832.sv）；必须经分压接 XADC
+            /* ★ core_e1（2026-11-29 真板暴露）：复位值从 8'hFF 改成 **8'h00**。
+             * 以前这里是 0xFF（"满量程 3.98V"的老写法），而 dac0832 的 dac_d 复位是
+             * 0x00 ⇒ 两者不一致；而 idx58 `pair=` 现在读的是**引脚上锁着的字节**
+             * （dac_d），所以 0xFF 只会在"DAC 影子"里出现、永远不会到引脚上。
+             * 真板上 core_d1 的 `pair=0x0000ff04` 就是这条 0xFF 影子留下的假签名
+             * —— 它会跟"老位流（H6 硬接 0xFF）"撞车，让判据误判。
+             * 改成 0x00 之后"上电 pair 高字节 = 0x00 = 真的有 0 V 在引脚上"，
+             * 判据可以放心用 0xFF 认老位流。 */
+            dac_data_r    <= 8'h00;
+            /* v2：AWG/REC_DDS/块门控复位值按 `docs/寄存器表_v1.md` 表 B：
+             *   22 = 0x0000_0000（DDS 关，DAC 仍归 idx34）
+             *   51 = 0x0000_0000（软件控制 DAC）
+             *   38.bit3 = 0（不做块门控 = v1 的连续写）
+             * ⇒ 上电这一组**不改变任何 v1 行为**。 */
+            awg_shape_r   <= 2'd0;
+            awg_en_r      <= 1'b0;
+            awg_div_r     <= 4'd0;
+            awg_amp_r     <= 8'd0;
+            awg_offset_r  <= 8'd0;
+            awg_duty_r    <= 8'd0;
+            dds_tuning_r  <= 32'd0;
+            blk_r         <= 1'b0;
             adc_en_r      <= 1'b1;   // 默认自由采样：这样不打软件也能从 JTAG 看到样本
             adc_clr_ovf_r <= 1'b0;
             adc_rd_en_r   <= 1'b0;
@@ -210,6 +268,25 @@ module rec_mmio (
 
             if (we) begin
                 case (idx)
+                    6'd22: begin
+                        /* v2：AWG_CFG 写侧。位域照表 B：shape[1:0] en[2] div[7:4]
+                         * amp[15:8] offset[23:16] duty[31:24]，一位都不搬。
+                         * ★ core_e1（2026-11-29）：**加了读回**（见下面 rd_adc 的 6'd22）——
+                         * 表 B 标的是 RW，固件写了什么应该能读回来对账（AWG 回包里
+                         * 打 inc/div 就是同一个思路）。读回返回这 6 个字段拼成的影子。 */
+                        awg_shape_r  <= wdata[1:0];
+                        awg_en_r     <= wdata[2];
+                        awg_div_r    <= wdata[7:4];
+                        awg_amp_r    <= wdata[15:8];
+                        awg_offset_r <= wdata[23:16];
+                        awg_duty_r   <= wdata[31:24];
+                    end
+                    6'd51: begin
+                        /* v2：REC_DDS = 32 位相位增量。非 0 ⇒ 硬件 DDS 拥有 DAC（H4）；
+                         * 写 0 ⇒ 交还软件（idx34）—— 固件 `DAC n` 的老规矩"先写 51=0"
+                         * 从此**真的有作用**了。 */
+                        dds_tuning_r <= wdata;
+                    end
                     6'd34: begin
                         dac_data_r <= wdata[7:0];
                         dac_wr     <= 1'b1;
@@ -228,10 +305,17 @@ module rec_mmio (
                          *   （2026-11-28 tb_rec_mmio_v1 实测复现：写 0x2 后 adc_en=0。）
                          *   正确写法：清溢出且保持采样 = 0x3（en=1 + clr_ovf=1）；
                          *             弹出 = 0x4（bit2=1，不动 en）或 0x5（en=1 + 弹出）。
-                         *   11-28 的块门控 |(blk<<3) 在 v1 不存在：bit3 及以上本文件全忽略。 */
+                         *   ★ 2026-11-29（v2）：**bit3 = 块门控 blk 接上了**（latched，
+                         *   `PROD 2` 用）。bit0..2 的解码**一个字节都没动**，所以 H3 原样
+                         *   保留：任何 bit2=0 的写仍然把 en 写成 wdata[0]，包括 0xA
+                         *   （clr_ovf|blk）—— 想"块门控 + 保持采样"必须写 **0xB**
+                         *   （en|clr_ovf|blk），这与 docs/协议_v1.md L914 的
+                         *   "ADC_CTL = 0x3，块门控要带上 |(blk<<3)" 完全一致。
+                         *   bit4+ 仍然全忽略。 */
                         if (!wdata[2]) adc_en_r  <= wdata[0];
                         adc_clr_ovf_r <= wdata[1];
                         adc_rd_en_r   <= wdata[2];   // 单拍选通，下一拍自动清（见上面默认赋值）
+                        blk_r         <= wdata[3];   // v2：块门控电平（0 = v1 行为）
                     end
                     6'd39: begin
                         adc_ch1_en_r <= wdata[15];
@@ -251,6 +335,15 @@ module rec_mmio (
     assign adc_ch0      = adc_ch0_r;
     assign adc_ch1      = adc_ch1_r;
     assign adc_ch1_en   = adc_ch1_en_r;
+    /* v2 RTL-A：AWG/REC_DDS/块门控的寄存器面 → 板级 */
+    assign awg_shape    = awg_shape_r;
+    assign awg_en       = awg_en_r;
+    assign awg_div      = awg_div_r;
+    assign awg_amp      = awg_amp_r;
+    assign awg_offset   = awg_offset_r;
+    assign awg_duty     = awg_duty_r;
+    assign dds_tuning   = dds_tuning_r;
+    assign adc_blk      = blk_r;
 
     /* ------------------ v1 采集引擎寄存器：idx47/48/49/50/54 ------------------
      * 本块只做"存配置 + 出单拍命令 + 收状态"，抽点/写闸门/帧边界全部在
@@ -463,6 +556,16 @@ module rec_mmio (
         rd_adc = 32'b0;
         case (idx)
             6'd35: rd_adc = {16'b0, adc_rd_data};
+            /* v2 core_e1：idx22 AWG_CFG 的读回影子（表 B 标 RW）。
+             * 位域与写侧**逐位对齐**：{duty[31:24], offset[23:16], amp[15:8],
+             * div[7:4], 1'b0[3], en[2], shape[1:0]}。读回值 = 最后一次写进去的东西，
+             * 上电 = 0x0000_0000（与表 B 的复位值一致）。 */
+            6'd22: rd_adc = {awg_duty_r, awg_offset_r, awg_amp_r,
+                             awg_div_r, 1'b0, awg_en_r, awg_shape_r};
+            /* v2：idx38 的读回视图。v1 里 idx38 读恒 0（无读回）；契约 §3 要求
+             * bit3 = blk 的**软件影子**（判据 #2 就判它），所以这里破例只给 bit3，
+             * 其余位仍读 0 —— 按位取的固件看不出差别（v1 读到的 0 位还是 0）。 */
+            6'd38: rd_adc = {28'b0, blk_r, 3'b0};
             6'd36: rd_adc = {29'b0, (adc_level != 11'd0), adc_ovf, adc_full};
             6'd37: rd_adc = {21'b0, adc_level};
             6'd40: rd_adc = adc_cnt;

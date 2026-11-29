@@ -15,8 +15,10 @@
  *   1. **CPU 不进这个回路**：board_top 用 EXT_MMIO=0，记录仪寄存器只由 PS 访问，
  *      避免"CPU 和 PS 同时写同一个寄存器"的仲裁问题。IROM 里放 v18 的小程序（prog.hex），
  *      IROM_BOOT=0，CPU 跑它自己的演示，不影响 AXI。
- *   2. **ADC 用真 XADC**（片内温度通道），不占模拟引脚、不需要 DMA。
- *      假 DRP（方波码值）留在 `ifdef REC_FAKE_DRP 后面，默认不定义。
+ *   2. **ADC 用真 XADC**（VAUX11 = AD11，J5-9/J5-10），不需要 DMA。
+ *      ★ core_e2 起 **XADC 不在本模块里**（见文件末尾 core_e2 的说明）：它挪到了
+ *      `fpga/scope_top.sv`，本模块只出数字的 DRP 边带（drp_daddr/den/dwe/di →
+ *      drp_do/drdy）。原因：模拟输入不能过 fabric，否则综合会插 IBUF、模拟开关断开。
  *
  * 时钟/复位（**S5 的硬约束**）：fclk 与 periph_resetn 都来自 PS。
  *   必须先让 PS 把 FCLK0 打开、把 peripheral_aresetn 释放，ARM 才能访问 —— 否则
@@ -32,6 +34,32 @@
  *   ★ `board/board_top.sv` 的 CLK_HZ 默认值**不动**（仍是 50 MHz ——
  *     tb_board_top_uart / tb_console / tb_boot / tb_irq / tb_clint 都依赖它）；
  *     36.111 MHz 只从这里传下去，且**只影响采样器分频**，不影响 board_top 内部。
+ *
+ * ★★ 2026-11-29 v2（RTL-A + RTL-B 的前半）：DAC 通路复原 + 波形发生器 + 块门控。
+ *   三件事，一个位流：
+ *   1) **DAC 真的接出去了**（v1 这里是 `.dac_wr()`/`.dac_data()` 悬空、`.dac_byte_eff(8'hFF)`）：
+ *        idx34（软件 DAC）与 awg_dds（硬件波形）经 §3c 的二选一 mux 进 dac0832，
+ *        13 根引脚（8 数据 + 5 控制）出现在本模块端口上，由 `fpga/dac_pins.xdc` 约束。
+ *        ⇒ **H6 作废**：`idx58` 的 `dac_byte_eff` 现在是**真的**送到 DAC 的那个字节
+ *        （mux 输出），`PLCHK pair=` 从此可以当 DAC 观测口用（以前恒 0xFF）。
+ *   2) **awg_dds**（idx22 AWG_CFG / idx51 REC_DDS）：DDS 按采样节拍出正弦/三角/方波/锯齿。
+ *        优先级：`AWG_CFG.en` **赢过** idx34；`REC_DDS != 0` 也表示 DDS 拥有 DAC（H4）。
+ *   3) **块门控**（idx38.bit3 → xadc_sampler.blk）：`PROD 2` 时只填一块 frame_ns 就停写，
+ *        `ovf` 保持 0。采样器里 `BLK_EN=1` 打开；BLK_EN=0 的老 TB 行为不变。
+ *   ★ 复位顺序没变：`rst = ~periph_resetn`，DAC0832 复位到 8'h00（0 V，见 dac0832.sv）。
+ *
+ * ★★ 2026-11-29 core_e1（真板 core_d1 暴露的最严重一条）：**模拟前端接回来了**。
+ *   core_d1 真板上 DAC/AWG 的寄存器面全对（`pair=0x4D`、AWG 接管都成立），但
+ *   `MEAS min=2553 max=2570` = **41.8 °C 的片内温度**，一个样本都不是 AD11 ——
+ *   因为 2026-11-19「方案 A」为了"不改端口"做了三件事，之后没还原：
+ *     ① 采样器的 `.ch0/.ch1/.ch1_en` 硬钉 0x00/0x00/0 ⇒ rec_mmio 的 idx39 形同虚设；
+ *     ② XADC `.INIT_48(16'h0100)` = 序列器只开片内温度；
+ *     ③ `.VAUXP/.VAUXN` 全钉 0、顶层没有任何模拟端口。
+ *   core_e1 只接回 **AD11 一路**（A18/A19 = VAUXP11/N11 = J5-9/J5-10）：
+ *     ① `.ch0(adc_ch0) .ch1(adc_ch1) .ch1_en(adc_ch1_en)`（复位即 0x1B = AD11）；
+ *     ② `.INIT_48(16'h011B)`（bit8 使能 + 通道 0x1B），INIT_41/42 一位没动；
+ *     ③ 新端口 `adc_p11/adc_n11` + `vauxp_bus/vauxn_bus`，其余 15 对仍钉 0。
+ *   ⇒ `CH 0/1/2`、`idx39` 从此真的生效；判据 #11/#12/#13/#14/#15/#21 全部吊在这上面。
  * ============================================================================= */
 module board_top_ps_rec #(
     parameter IROM_WORDS = 16384,
@@ -48,6 +76,32 @@ module board_top_ps_rec #(
     output logic        uart_tx,
     output logic [6:0]  led,
     output logic        irq_ps,
+
+    // ---------------- v2：DAC0832 的 13 根引脚（bank 35，见 fpga/dac_pins.xdc） ----------------
+    // 数据总线顺序 = 手册 §17 的 D7..D0（不是顺序排的，引脚表在 dac_pins.xdc 里逐根列出）
+    output logic [7:0]  dac_d,
+    output logic        dac_cs_n,        // CS#   （低有效）
+    output logic        dac_wr1_n,       // WR1#  （低有效）
+    output logic        dac_wr2_n,       // WR2#  （低有效）
+    output logic        dac_xfer_n,      // XFER# （低有效）
+    output logic        dac_ile,         // BYTE2/ILE（高有效：1 = 输入锁存器透明）
+
+    // ------------- v2 core_e2：XADC 已搬到板外（fpga/scope_top.sv） -------------
+    // 为什么搬：模拟输入**不能过 fabric**。只要 XADC 在 BD 里，VAUXP/VN 就必须穿过
+    //   IP 边界，综合会给顶层端口插 IBUF（core_e1 实测：VAUXP[11] 被 adc_p11_IBUF
+    //   的数字输出驱动 ⇒ 模拟开关没接上、MEAS 恒 0）；而把 IBUF 关掉（IO_BUFFER_TYPE
+    //   NONE）opt_design 又报 `DRC RPBF-1 IO port is missing a buffer`。
+    //   ⇒ 唯一架构上正确的做法：XADC 放在**真正的顶层**（fpga/scope_top.sv），
+    //   VAUXP/VN 由顶层端口**直连**。本模块只留**数字**的 DRP 边带：
+    //     drp_daddr/drp_den/drp_dwe/drp_di  = 采样器 → XADC（本模块的输出）
+    //     drp_do/drp_drdy                   = XADC → 采样器（本模块的输入）
+    //   6 根线在 build_min.tcl §5.6c 里导出成 BD 端口，由 scope_top 与 XADC 对接。
+    output logic [6:0]  drp_daddr,
+    output logic        drp_den,
+    output logic        drp_dwe,
+    output logic [15:0] drp_di,
+    input  logic [15:0] drp_do,
+    input  logic        drp_drdy,
 
     // ---------------- AXI4-Lite 从口 0：DRAM（接 board_top 的存储口） ----------------
     input  logic [31:0] s_axil_awaddr,
@@ -195,9 +249,34 @@ module board_top_ps_rec #(
     logic        adc_run, adc_acq_reset;
     logic [8:0]  adc_rate_div;
     logic [10:0] adc_frame_ns;
+    logic        adc_blk;             // v2：idx38.bit3 块门控 → 采样器
     logic        adc_frame_stb;
     logic [15:0] adc_frame_cnt;
     logic [10:0] adc_frame_pos;
+
+    /* ================= 3a. v2：AWG / DAC 的二选一（H4 的落点） =================
+     * 两个来源：
+     *   · dac_sw_*  ← rec_mmio 的 idx34（软件 DAC，v1 的 `DAC n`）
+     *   · awg_*     ← awg_dds（idx22 AWG_CFG / idx51 REC_DDS）
+     * 选源规则（与 awg_dds.sv 文件头逐字一致）：
+     *   dac_src_awg = awg_en | (dds_tuning != 0)
+     *   ⇒ `AWG_CFG.en=1` **赢过** idx34；`REC_DDS != 0` 也让 DDS 拥有 DAC（H4）。
+     *   要交还软件 DAC：写 idx22 的 en=0 **且** 写 idx51=0。
+     * ★ 写脉冲也跟着切：AWG 模式下 DAC 只在 `awg_valid`（每个采样节拍一拍）更新，
+     *   idx34 的写脉冲根本到不了 dac0832 —— 这就是 H4 说的"idx34 写无效"。
+     * ======================================================================= */
+    logic [ 1:0] awg_shape;
+    logic        awg_en;
+    logic [ 3:0] awg_div;
+    logic [ 7:0] awg_amp, awg_offset, awg_duty;
+    logic [31:0] dds_tuning;
+    logic [ 7:0] awg_code;
+    logic        awg_valid;
+    logic        dac_sw_wr;           // rec_mmio → idx34 写脉冲（软件 DAC）
+    logic [ 7:0] dac_sw_data;         // rec_mmio → idx34 影子
+    logic        dac_src_awg;         // 1 = DDS 拥有 DAC
+    logic [ 7:0] dac_mux_data;        // 真正送进 dac0832 的字节（也回 idx58）
+    logic        dac_mux_wr;          // 真正送进 dac0832 的写脉冲
 
     /* ================= 3b. v1 触发闸门（2026-11-29） =================
      * 改前：trigger_unit 根本不在板级例化，rec_mmio 的 trig_fired/above/cnt 全钉 0，
@@ -254,10 +333,8 @@ module board_top_ps_rec #(
         .above        (trig_above)
     );
 
-    logic [6:0]  drp_daddr;
-    logic        drp_den, drp_dwe;
-    logic [15:0] drp_di, drp_do;
-    logic        drp_drdy;
+    /* core_e2：DRP 的 6 根线现在是本模块的**端口**（不再在这里声明）——
+     * XADC 在 fpga/scope_top.sv 里，这 6 根线经 BD 端口接回去。 */
 
     rec_mmio u_rec (
         .clk (fclk), .rst (rst),
@@ -275,11 +352,18 @@ module board_top_ps_rec #(
         .pd_a (1'b0), .a_busy (1'b0),
         .health (8'h55),
 
-        // 显示/DAC/文本：本工程不接，输出悬空
+        /* 显示/文本：本工程不接，输出悬空（v1 保留）
+         * ★ DAC 从 v2 起**接上了**（见 §3c）：这里只是 rec_mmio 的"软件 DAC"侧，
+         *   它要过 AWG/DAC 二选一 mux 才到 dac0832，所以先接内部网线。 */
         .col_wr (), .col_col (), .col_min (), .col_max (),
         .col_wr_bank (1'b0), .disp_commit (),
         .text_we (), .text_addr (), .text_data (),
-        .dac_wr (), .dac_data (),
+        .dac_wr (dac_sw_wr), .dac_data (dac_sw_data),
+
+        /* v2：AWG_CFG(22) / REC_DDS(51) → awg_dds */
+        .awg_shape (awg_shape), .awg_en (awg_en), .awg_div (awg_div),
+        .awg_amp (awg_amp), .awg_offset (awg_offset), .awg_duty (awg_duty),
+        .dds_tuning (dds_tuning),
 
         // ADC / FIFO
         .adc_en (adc_en), .adc_clr_ovf (adc_clr_ovf), .adc_rd_en (adc_rd_en),
@@ -291,6 +375,8 @@ module board_top_ps_rec #(
         // v1 采集引擎：idx47 PRE_DEPTH / idx48 RATE_DIV / idx49 FRAME_NS / idx50 GCTL
         .adc_run (adc_run), .adc_rate_div (adc_rate_div),
         .adc_frame_ns (adc_frame_ns), .adc_acq_reset (adc_acq_reset),
+        /* v2 块门控：idx38.bit3 → xadc_sampler.blk（`PROD 2`） */
+        .adc_blk (adc_blk),
         .adc_frame_stb (adc_frame_stb),
         .adc_frame_cnt (adc_frame_cnt), .adc_frame_pos (adc_frame_pos),
 
@@ -304,7 +390,10 @@ module board_top_ps_rec #(
         .sweep_ptr (), .sweep_settle (), .sweep_avg (),
         .sweep_busy (1'b0), .sweep_done (1'b0), .sweep_ndone (9'd0),
         .sweep_cur_code (8'd0), .sweep_rd_avg (16'd0), .sweep_rd_ok (1'b0),
-        .dac_byte_eff (8'hFF)
+        /* ★ core_e1：这是**引脚上的字节**（dac0832 内锁存的 dac_d），不再是 mux 输入、
+         *   也不再是 8'hFF。idx58 `pair=` 的高字节从此真的是"DAC 现在输出什么"。
+         *   dac_d 是 dac0832 的寄存器输出，组合回读不会打环。 */
+        .dac_byte_eff (dac_d)
     );
 
     xadc_sampler #(
@@ -317,7 +406,10 @@ module board_top_ps_rec #(
         .ACQ_EN  (1'b1),
         /* ★ 触发闸门（2026-11-29）：trig_en=0 时与只有 RUN 的旧行为逐拍一致；
          *   trig_en=1 时 wr_en = run && (!trig_en || trig_fired)。 */
-        .TRIG_GATE (1'b1)
+        .TRIG_GATE (1'b1),
+        /* ★ v2 块门控（2026-11-29）：`idx38.bit3` = blk。BLK_EN=0 时 blk 被换成常数，
+         *   不接这根线的老 TB 行为逐拍一致。 */
+        .BLK_EN (1'b1)
     ) u_adc (
         .clk (fclk), .rst (rst),
         /* ★★ 2026-11-19 23:20 修：**`.en` 这一根被漏掉了**。
@@ -327,13 +419,13 @@ module board_top_ps_rec #(
          * 网络表证据：`u_xadc/DEN = <const0>`、`DADDR = 0x16`（正好是状态机的复位值）。
          * ★ 教训：改端口连接时**必须逐项对照原列表**，漏一根输入 Vivado 不报错。 */
         .en  (adc_en),
-        /* ★ 2026-11-19 22:30「方案 A」：采样通道**强制读 0x00（片内温度）**。
-         * 为什么不用 rec_mmio 给的 ch0 默认值 0x1B(AD11)：本版顶层的端口表里
-         * **没有任何模拟脚**，加脚要重包 IP + 改 BD 连线 + XDC（那是方案 B）。
-         * 方案 A 先在"不改一个端口"的前提下，把**真 ADC 转换**接进来 ——
-         * 温度通道不依赖外部接线，读回来的 0xA1xx 是硅上真值，与原来假 DRP 的
-         * 2016/2080 一眼可分。要外部模拟通道再做方案 B。 */
-        .ch0 (7'h00), .ch1 (7'h00), .ch1_en (1'b0),
+        /* ★★ core_e1（2026-11-29）：**通道选择交回 rec_mmio**。
+         * v1「方案 A」把这三根硬钉成 0x00/0x00/0、只读片内温度（理由见上面的历史注释，
+         * 那是"不改端口"的临时办法）。真板实测：`MEAS min=2553 max=2570` = 41.8 °C，
+         * 即 AD11 从来没被转换过 ⇒ CH/idx39 全部无效。
+         * 现在接 rec_mmio 的 idx39：复位值 = {ch1_en=0, ch1=0x16, ch0=0x1B}
+         * ⇒ **上电即 AD11**（DRP 0x1B），`CH 0` 就是它；写 0x961B 则 AD11/AD6 轮转。 */
+        .ch0 (adc_ch0), .ch1 (adc_ch1), .ch1_en (adc_ch1_en),
         .daddr (drp_daddr), .den (drp_den), .dwe (drp_dwe), .di (drp_di),
         .do_ (drp_do), .drdy (drp_drdy),
         .rd_en (adc_rd_en), .clr_ovf (adc_clr_ovf),
@@ -349,105 +441,80 @@ module board_top_ps_rec #(
         /* v1 触发闸门：TRIG_CTL.en / trigger_unit.fired */
         .trig_en   (trig_en),
         .trig_fired(trig_fired),
+        /* ★★ core_e1 修（2026-11-29，综合日志抓到的**真 bug**）：
+         *   core_d1 的这颗例化**漏了 `.blk(adc_blk)` 这一根**（Vivado 只在
+         *   synth 里报 `[Synth 8-7071] port 'blk' is unconnected`，不报错 ⇒
+         *   位流照样出，但块门控在板上**从来没生效**：blk 悬空被综合钉 0，
+         *   `PROD 2` 等于还是连续写）。
+         *   这与本文件 330 行那句"漏一根输入 Vivado 不报错"是同一个坑，记在这里。 */
+        .blk       (adc_blk),
         .frame_stb (adc_frame_stb),
         .frame_cnt (adc_frame_cnt),
         .frame_pos (adc_frame_pos)
     );
 
-`ifdef REC_FAKE_DRP
-    /* =====================================================================
-     * 原「假 DRP」：3 拍后给数据，码值在 0x8000±0x200 之间方波跳（≈±32 码）
-     * ---------------------------------------------------------------------
-     * ★ 保留在 `ifdef 后面：S5 那批已归档的证据（drain_*.csv 里 2016/2080 的
-     *   方波、游程 128）就是用这条路径产生的，要复现旧位流就定义 REC_FAKE_DRP。
-     *   默认**不定义** ⇒ 走真 XADC。两者在同一份源码里，改的是宏不是文件。
-     * ================================================================== */
-    logic [2:0]  drp_dly;
-    logic [7:0]  drp_sq;
-    logic [15:0] drp_val;
-
-    always_ff @(posedge fclk) begin
-        if (rst) begin
-            drp_dly  <= 3'd0;
-            drp_sq   <= 8'd0;
-            drp_do   <= 16'h8000;
-            drp_drdy <= 1'b0;
-        end else begin
-            drp_drdy <= 1'b0;
-            if (drp_den) begin
-                drp_dly <= 3'd3;
-            end else if (drp_dly != 3'd0) begin
-                drp_dly <= drp_dly - 3'd1;
-                if (drp_dly == 3'd1) begin
-                    drp_drdy <= 1'b1;
-                    drp_do   <= drp_val;
-                    drp_sq   <= drp_sq + 8'd1;
-                end
-            end
-        end
-    end
-
-    // 方波：低 128 个样本 -512，高 128 个样本 +512（XADC 结果左对齐，故左移 4 位）
-    assign drp_val = drp_sq[7] ? (16'h8000 + 16'h0200) : (16'h8000 - 16'h0200);
-
-`else
-    /* =====================================================================
-     * 「方案 A」真 XADC：只开**片内温度**通道，一个外部引脚都不占
-     * ---------------------------------------------------------------------
-     * 寄存器分工（UG480 表 4-1/4-2，与 board_top_rec.sv 一致）：
-     *   41h SEQ[15:12]=0010 连续序列；42h = DCLK/4（fclk=50MHz → 12.5MHz，上限 26MHz）
-     *   48h bit8 = 片内温度；49h = 0（不使能任何 VAUX）
-     * VAUXP/VAUXN 全接 0：本版没有模拟脚，接 0 不会引入浮空。
-     * ================================================================== */
-    XADC #(
-        .INIT_40 (16'h0000),
-        .INIT_41 (16'h2EF0),
-        .INIT_42 (16'h0400),
-        .INIT_48 (16'h0100),
-        .INIT_49 (16'h0000),
-        .INIT_4A (16'h0000),
-        .INIT_4B (16'h0000),
-        .INIT_4C (16'h0000),
-        .INIT_4D (16'h0000),
-        .INIT_4E (16'h0000),
-        .INIT_4F (16'h0000),
-        .INIT_50 (16'hB5ED),
-        .INIT_51 (16'h5999),
-        .INIT_52 (16'hA147),
-        .INIT_53 (16'hDD63),
-        .INIT_54 (16'hA93A),
-        .INIT_55 (16'h5111),
-        .INIT_56 (16'h91E2),
-        .INIT_57 (16'h0000),
-        .SIM_DEVICE ("7SERIES"),
-        .SIM_MONITOR_FILE ("design.txt")
-    ) u_xadc (
-        .CONVST      (1'b0),
-        .CONVSTCLK   (1'b0),
-        .DADDR       (drp_daddr),
-        .DCLK        (fclk),
-        .DEN         (drp_den),
-        .DI          (drp_di),
-        .DWE         (drp_dwe),
-        .RESET       (rst),
-        .VAUXN       (16'b0),
-        .VAUXP       (16'b0),
-        .ALM         (),
-        .BUSY        (),
-        .CHANNEL     (),
-        .DO          (drp_do),
-        .DRDY        (drp_drdy),
-        .EOC         (),
-        .EOS         (),
-        .JTAGBUSY    (),
-        .JTAGLOCKED  (),
-        .JTAGMODIFIED(),
-        .MUXADDR     (),
-        .OT          ()
+    /* ================= 3c. v2：DDS → DAC 的实线（RTL-A 的核心） =================
+     * 数据流：
+     *   idx34 ─┐
+     *          ├─ mux（§3a 的 dac_src_awg）─> dac0832 ─> 13 根引脚 ─> DAC0832 芯片
+     *   awg_dds┘                                   └─> dac_d（锁存后的引脚字节）→ idx58
+     * ★ DDS 的节拍用 `adc_sample_stb`（**每次 XADC 转换一拍**，115.7 kHz），
+     *   不是 `adc_frame_stb`：波形必须跟转换节拍同源，否则帧内周期数不可判（#11）。
+     * ★★ core_e1：idx58 的 `dac_byte_eff` 改接 **dac_d**（dac0832 里锁存、真正推到
+     *   引脚上的字节），不再接 mux 的输入侧。差别只在"复位/未写"的瞬间：
+     *   接输入侧会读到 dac_data_r 的影子（老版本复位是 0xFF，真板上给了假的
+     *   `pair=0x0000ff04`，与 H6 的老签名撞车）；接 dac_d 才是"引脚上到底是几"。
+     * ======================================================================== */
+    awg_dds u_awg (
+        .clk    (fclk),
+        .rst    (rst),
+        .en     (awg_en),
+        .shape  (awg_shape),
+        .div    (awg_div),
+        .amp    (awg_amp),
+        .offset (awg_offset),
+        .duty   (awg_duty),
+        .tuning (dds_tuning),
+        .sample_tick (adc_sample_stb),
+        .code   (awg_code),
+        .valid  (awg_valid)
     );
-`endif
 
-    // 未使用的边带：rec_mmio 的通道选择在本版不生效（见上面的强制 0x00）
-    wire _unused_drp = &{1'b0, drp_daddr, drp_dwe, drp_di, adc_ch0, adc_ch1, adc_ch1_en};
+    assign dac_src_awg  = awg_en | (dds_tuning != 32'd0);
+    assign dac_mux_data = dac_src_awg ? awg_code  : dac_sw_data;
+    assign dac_mux_wr   = dac_src_awg ? awg_valid : dac_sw_wr;
+
+    /* DAC0832：直通模式，`dac_mux_wr` 一拍就把 `dac_mux_data` 锁进 dac_d。
+     * ★ 实例名有意叫 u_dac_awg：它现在同时是"软件 DAC"和"波形发生器"的输出级，
+     *   不再是 v1 里那个悬空的摆设。 */
+    dac0832 u_dac_awg (
+        .clk (fclk),
+        .rst (rst),
+        .data (dac_mux_data),
+        .wr   (dac_mux_wr),
+        .dac_d (dac_d),
+        .dac_cs_n  (dac_cs_n),
+        .dac_wr1_n (dac_wr1_n),
+        .dac_wr2_n (dac_wr2_n),
+        .dac_xfer_n(dac_xfer_n),
+        .dac_ile   (dac_ile)
+    );
+
+    /* =====================================================================
+     * core_e2（2026-11-29）：**本模块里不再有 XADC**
+     * ---------------------------------------------------------------------
+     * XADC 已搬到真正的顶层 `fpga/scope_top.sv`，原因（两条实测，都已查死）：
+     *   1) 只要 XADC 在 BD/IP 里，VAUXP/VN 就必须穿过 IP 边界，综合会给顶层端口
+     *      插 IBUF（core_e1 routed 网表：`u_xadc/VAUXP[11]` 被 `adc_p11_IBUF` 的
+     *      数字输出驱动）⇒ 模拟开关没接上 ⇒ MEAS 恒 0 且无噪声；
+     *   2) 把 IBUF 关掉（综合属性 IO_BUFFER_TYPE NONE）后，opt_design 又报
+     *      `DRC RPBF-1 IO port is missing a buffer`（device port 必须有 IO cell）。
+     *   ⇒ 模拟脚只能从**封装脚直连 XADC 原始引脚**，中间不能有任何 fabric。
+     * 本模块现在只出**数字**的 DRP 边带（drp_daddr/den/dwe/di 出，drp_do/drdy 入），
+     * 由 build_min.tcl §5.6c 导出成 BD 端口，scope_top 把 XADC 接在这 6 根线上。
+     * 原来的 `ifdef REC_FAKE_DRP`（假 DRP 方波源）也一并删掉：它在本模块里驱动
+     * drp_do/drp_drdy，与新的输入端口冲突；要复现旧的假 DRP 证据请用 v1 位流。
+     * ================================================================== */
+
 
 endmodule
