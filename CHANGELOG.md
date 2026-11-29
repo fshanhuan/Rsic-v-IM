@@ -26,7 +26,7 @@ P1 采集能力上板验收、P2 交互通道调研。交付报告见 [`docs/交
   每条命令前结账、`TICK` 分支再结一次。修后四个 1 s 窗的 `dgt` 误差 <0.02%。
 - **`accept.py` #10 自己先发 `STOP`**：活链路上 `STOP` 之后 FIFO 不再进样本，`PRE 4`
   必然只出 1 帧并 `ERR 503 fifo_timeout`；改成判据跑完再清场。
-- 寄存器表纠偏：`board/rec_mmio.sv` 真实 507 行 / 27,923 B、补 `idx54 FRAME_ST`、
+- 寄存器表纠偏：`board/rec_mmio.sv` 真实 507 行 / 27,939 B、补 `idx54 FRAME_ST`、
   `idx40` 回绕写 10.25 h；全仓 `D:\work\probe\*` 引用改成仓内路径或标注“台架脚本未入仓”。
 
 ### 新增
