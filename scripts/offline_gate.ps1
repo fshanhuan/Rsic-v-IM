@@ -217,6 +217,20 @@ Invoke-Check -Name 'board_flash --selftest' -Exe $python.Path -SkipReason $pytho
 Invoke-Check -Name 'jtag_cmd --dry' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('tools\jtag_cmd.py', '--cmd', 'STAT', '--mb-line', '0x2718',
                  '--mb-len', '0x2714', '--mb-req', '0x2710', '--dry')
+# jtag_shell.py is the interactive form of the same mailbox protocol: it keeps ONE
+# xsdb process alive (xsdb is a Tcl shell, it reads stdin) instead of paying a
+# 5-second reconnect per command, and it keeps the COM port open while the write
+# happens so the reply is actually captured.  Verified on the board 2026-11-30:
+# STAT / "NS 256" / AWG / MEAS / "PRE 4" all answered while the A9 kept running,
+# on the UNMODIFIED firmware -- no cache surgery, no halt, no reflash.
+# Offline we pin the Tcl it would write: little-endian word packing, the payload
+# LENGTH, and req written LAST (the firmware clears req the instant it sees it, so
+# body and length must already be in memory -- the reverse order is a real race).
+Invoke-Check -Name 'jtag_shell --dry-run' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\jtag_shell.py', '--cmd', 'STAT', '--mb-line', '0x6820',
+                 '--mb-len', '0x681c', '--mb-req', '0x6818', '--dry-run') `
+    -Expect '(?s)0x00006820 0x54415453.*0x0000681C 0x00000004.*0x00006818 0x00000001' `
+    -ExpectWhat 'payload, then len=4, then req=1 (that order)'
 Invoke-Check -Name 'accept --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('diag\accept.py', '--selftest')
 Invoke-Check -Name 'accept --transport fake' -Exe $python.Path -SkipReason $pythonSkip `
