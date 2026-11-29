@@ -46,6 +46,15 @@ FS_DIV = 312                    # fs = fclk/312（4×3×26，SPEC H1）；导出
 
 SHAPES = ("sine", "triangle", "square", "noise")
 
+# ---- Y 轴自动缩放参数（缺陷 1） ---------------------------------------------
+# 为什么要有这套东西：构造时写死 setYRange(-64, 4160) 而 _update_frame 只改 X，
+# 于是真板抓包（码值只走 2558..2579，跨度 21 LSB）被压成屏幕中间一条平线，
+# 只占面板高度 0.5%——示波器看不见波形，等于没有显示。
+Y_FULL = (-64.0, 4160.0)   # 满量程（码值 0..4095 上下留一点），随时可切回来
+Y_MIN_SPAN = 32.0          # 最小可视跨度(LSB)：再放大就只剩噪声毛刺
+Y_PAD = 0.08               # 上下各留 8% 余量，别让波形贴着边框
+Y_CONTRACT_FRAMES = 45     # 连续 N 帧都更小才收缩（≈1.5 s @30 fps）；放大是立刻的
+
 # 控制面板上的命令（SPEC §3）；(参数类型, 最小值, 最大值, 默认值)
 CMD_TABLE = {
     "RATE": ("int", 1, 256, 1),
@@ -425,12 +434,28 @@ class ScopeModel(object):
     def __init__(self, fs=FS_HW, keep=512):
         self.decoder = protocol.StreamDecoder()
         self.fs = int(fs)
+        # fs 从哪来的（缺陷 4）："nominal" = 没人报过，只是 --fs 的默认常量；
+        # "fs" / "fclk" = 板子某一行实测报的。界面必须能区分，
+        # 否则 115740 和实测 116425 差 0.59%（每样点 8.64 µs vs 8.589 µs）看不出来。
+        self.fs_source = "nominal"
+        self.fclk = None           # 板子报的实测 fclk（STAT/PLCLK），CSV 元数据要用
         self.rate = 1
         self.ns = 0
         self.ch = 0
-        self.trigger = 0
+        # 板子回读的触发/包络/格式/溢出（缺陷 2）。None = 还没从 STAT 看到过，
+        # 不能拿"面板默认值"冒充实测值（以前 model.trigger 写死 0、
+        # 导出时 level 直接抄面板 2048，真板却是 lvl=2560 trg=0）。
+        self.trigger = None
+        self.env = None
+        self.fmt = None
+        self.ovf_stat = None
+        self.stat_seen = False
         self.edge = "R"
         self.level = 2048
+        # ADC 溢出统计（缺陷 3）：真板 frames 的 flags 会带 0x04，以前直接丢掉。
+        self.ovf_frames = 0
+        self.ovf_run = 0
+        self.ovf_events = []
         self.frame = None
         self.frames_ok = 0
         self.keep = int(keep)
@@ -492,6 +517,7 @@ class ScopeModel(object):
         self.ns = frame["ns"]
         self.frame = frame
         self.frames_ok += 1
+        self._note_overflow(frame)
         now = time.time()
         self._times.append(now)
         if len(self._times) > 4096:
@@ -500,16 +526,63 @@ class ScopeModel(object):
         if len(self.captured) > self.keep:
             del self.captured[:-self.keep]
 
+    def _note_overflow(self, frame):
+        """统计溢出帧，并只在**状态变化**时记一条事件（缺陷 3）。
+
+        为什么只记跳变：真板抓包里 29 帧有 5 帧带 flags=0x04，逐帧打日志会把
+        日志控件刷满，反而看不到"从哪一帧开始溢出、到哪一帧结束"。
+        """
+        if frame.get("is_overflow"):
+            self.ovf_frames += 1
+            self.ovf_run += 1
+            if self.ovf_run == 1:
+                self.ovf_events.append(
+                    "ADC 溢出：seq=#%d flags=0x%02X 起连续溢出（STAT ovf=%s）"
+                    % (frame["seq"], int(frame.get("flags", 0)), self.ovf_stat))
+        elif self.ovf_run:
+            self.ovf_events.append(
+                "ADC 溢出结束：上一段连续 %d 帧带 OVF，seq=#%d 起正常（累计 %d 帧）"
+                % (self.ovf_run, frame["seq"], self.ovf_frames))
+            self.ovf_run = 0
+        if len(self.ovf_events) > 16:
+            del self.ovf_events[:-16]
+
     def _on_reply(self, ev):
         kv = ev.get("kv", {})
-        if "fs" in kv and isinstance(kv["fs"], int):
+        # ---- 时间基准（缺陷 4）：任何一行带了实测 fs=/fclk= 都要用上 ----
+        if isinstance(kv.get("fs"), int):
             self.fs = kv["fs"]
+            self.fs_source = "fs"
+        elif isinstance(kv.get("fclk"), int) and kv["fclk"] > 0:
+            # 只报 fclk 时按 SPEC H1 自己推：fs = fclk/312
+            # （36,324,722/312 = 116,425，和 STAT 的 fs= 对得上）
+            self.fs = kv["fclk"] // FS_DIV
+            self.fs_source = "fclk"
+        if isinstance(kv.get("fclk"), int) and kv["fclk"] > 0:
+            self.fclk = kv["fclk"]
+        if isinstance(kv.get("edge"), str) and kv["edge"].upper() in ("R", "F"):
+            self.edge = kv["edge"].upper()
         if "rate" in kv and isinstance(kv["rate"], int):
             self.rate = kv["rate"]
         if "ns" in kv and isinstance(kv["ns"], int):
             self.ns = kv["ns"]
         if "ch" in kv and isinstance(kv["ch"], int):
             self.ch = kv["ch"]
+        # ---- STAT 的板子状态（缺陷 2）----
+        # 只认 kind == "stat"：`# PLCHK ... lvl=1024` 也带 lvl=，但那是寄存器
+        # 视角的另一个量，抄进 LVL 输入框会把面板改成 1024，属于"自造数据"。
+        if ev.get("kind") == "stat":
+            self.stat_seen = True
+            if isinstance(kv.get("lvl"), int):
+                self.level = kv["lvl"]
+            if isinstance(kv.get("trg"), int):
+                self.trigger = kv["trg"]
+            if isinstance(kv.get("env"), int):
+                self.env = kv["env"]
+            if isinstance(kv.get("fmt"), int):
+                self.fmt = kv["fmt"]
+            if isinstance(kv.get("ovf"), int):
+                self.ovf_stat = kv["ovf"]
         if ev.get("kind") == "err":
             self.replies.append("# ERR %s %s" % (ev.get("code"), ev.get("msg")))
         else:
@@ -522,6 +595,42 @@ class ScopeModel(object):
         self._times = []
         self.last_seq = None
         self.seq_gaps = 0
+        self.ovf_frames = 0
+        self.ovf_run = 0
+        self.ovf_events = []
+
+
+# ---- 状态栏文本（无 Qt，可单测） ---------------------------------------------
+
+def status_line(model, transport_name=""):
+    """拼状态栏那一行（纯字符串，不碰 Qt，所以能在测试里直接断言）。
+
+    ★ 为什么单独抽出来（缺陷 4/3）：
+      * 时间基准必须标出"名义 vs 实测"：没收到任何 fs=/fclk= 时 fs 仍是
+        --fs 默认的 115.74 kHz，不标出来就会被当成实测量去算 Δt / CSV t_us；
+      * 溢出必须**始终有一格** `ovf=n/总帧数`，一旦非 0 再加 `OVF!` 记号，
+        否则上次那种"帧 flags=0x04 但界面什么都不说"还是会发生。
+    """
+    parts = [
+        "fps=%.1f" % model.fps(),
+        "bad=%d(CRC %d)" % (model.bad_frames, model.bad_crc),
+    ]
+    fs_txt = fmt_si(model.fs)
+    if model.fs_source == "nominal":
+        fs_txt += "(名义)"        # 只是 --fs 的默认常量，没被板子确认过
+    elif model.fs_source == "fclk":
+        fs_txt += "(由fclk推算)"
+    parts.append("fs=%s" % fs_txt)
+    parts += [
+        "ns=%d" % model.ns,
+        "seq=%s" % ("#%d" % model.frame["seq"] if model.frame else "-"),
+        "ENV" if (model.frame and model.frame.get("is_env")) else "RAW",
+        "ovf=%d/%d%s" % (model.ovf_frames, model.frames_ok,
+                         " OVF!" if (model.ovf_frames or model.ovf_stat) else ""),
+    ]
+    if transport_name:
+        parts.append(transport_name)
+    return "  ".join(parts)
 
 
 # ---- CSV 导出（无 Qt） ------------------------------------------------------
@@ -564,6 +673,11 @@ def write_csv(path, frames, meta=None, fs=FS_HW):
     lines.append("# trigger=%s edge=%s level=%s pre=%s"
                  % (meta.get("trigger", "?"), meta.get("edge", "?"),
                     meta.get("level", "?"), meta.get("pre", 0)))
+    # ★ 元数据来源要写在文件里（缺陷 2）：真板 STAT 说 lvl=2560 trg=0，而面板
+    #   默认是 2048/1；以前这里直接抄面板，导出的 CSV 因此在说谎。现在抄流里的
+    #   真值，并把"抄的是流还是面板"写进注释，事后可复查。
+    if meta.get("meta_src"):
+        lines.append("# meta_src=%s" % meta["meta_src"])
     lines.append("# frames=%d bad_frames=%d protocol=v1"
                  % (len(frames), meta.get("bad_frames", 0)))
     lines.append("# 值域 0..4095 LSB；t_us = idx * 1e6/fs")
@@ -754,6 +868,11 @@ def headless_from_capture(args):
               % (model.bad_frames, model.bad_crc))
         return 1
 
+    # 缺陷 4 的同一件事：流里只要有一行报过 fs=/fclk=，就按实测值算 t_us，
+    # 而不是 115740 这个名义常量（差 0.59%）。显式 --fs 仍然优先。
+    if args.fs == FS_HW and model.fs_source != "nominal":
+        fs = model.fs
+
     n_csv = sum(1 for f in frames if f.get("source") == "csv")
     print("[headless] %s -> %d 帧（ns=%d fs=%d bad_frames=%d bad_crc=%d gaps=%d；"
           "CSV 档文本行 %d 帧 / A5 5A 二进制 %d 帧）"
@@ -763,8 +882,13 @@ def headless_from_capture(args):
 
     meta = {
         "source": "capture:%s" % os.path.basename(cap.path),
-        "fs": fs, "rate": 1, "ns": model.ns, "ch": model.ch,
-        "trigger": 1, "edge": "R", "level": model.level, "pre": args.pre,
+        "fs": fs, "rate": model.rate, "ns": model.ns, "ch": model.ch,
+        "trigger": (model.trigger if model.stat_seen and model.trigger is not None else 1),
+        "edge": model.edge,
+        "level": (model.level if model.stat_seen else args.level),
+        "pre": args.pre,
+        "fclk": model.fclk,
+        "meta_src": "stream(STAT)" if model.stat_seen else "panel",
         "bad_frames": model.bad_frames,
     }
     csv_path = args.csv_path or args.out
@@ -998,7 +1122,8 @@ def run_gui(args):
         def __init__(self):
             super(ScopeWindow, self).__init__()
             self.setWindowTitle("EES331 scope -- %s" % source.describe())
-            self.resize(1180, 760)
+            # 1300 宽：给顶部那行游标读数留够位置（读数比按钮长得多）
+            self.resize(1300, 760)
             self.fs = model.fs
             self.ns = args.ns
             self.frame = None
@@ -1006,11 +1131,20 @@ def run_gui(args):
             self.env_mode = env_mode
             self.cursor_text_cache = ""
             self.transport = transport
+            # 自动 Y（缺陷 1）：默认开；操作员手动缩放 Y 或点"满量程 Y"后自动关。
+            self.auto_y = True
+            self._y_hold = 0        # 连续多少帧"想把 Y 缩得更小"（抑制每帧抖动）
+            self._y_snap = True     # 下一帧立刻贴合（构造/恢复/换帧长时）
 
             # ---- 顶部：读数 + 动作 ----
             top = QtWidgets.QHBoxLayout()
             self.meas = QtWidgets.QLabel("游标：把两条竖线拖到想看的位置")
             self.meas.setStyleSheet("font-family: Consolas; font-size: 12pt;")
+            # 读数越长（µs/ΔV/"夹到"提示）越不该把窗口撑宽：横向 sizeHint 设为
+            # Ignored，长出来的部分由布局裁切，完整文字放在 tooltip 里。
+            self.meas.setMinimumWidth(200)
+            self.meas.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                    QtWidgets.QSizePolicy.Preferred)
             top.addWidget(self.meas, 1)
             for text, slot in (("导出 CSV", self.on_export),
                                ("FFT", self.on_fft),
@@ -1026,7 +1160,11 @@ def run_gui(args):
             self.plot.showGrid(x=True, y=True, alpha=0.35)
             self.plot.setLabel("bottom", "样点 idx")
             self.plot.setLabel("left", "ADC (LSB)")
-            self.plot.setYRange(-64, 4160, padding=0)
+            self.plot.setYRange(Y_FULL[0], Y_FULL[1], padding=0)
+            # 操作员自己拖/滚 Y 轴时立刻让出控制权（缺陷 1：自动缩放不许抢手动缩放）。
+            # sigRangeChangedManually 只在**用户交互**时发（pyqtgraph ViewBox），
+            # 程序里的 setYRange 不会触发，所以这里不会自己把自己关掉。
+            self.plot.getViewBox().sigRangeChangedManually.connect(self.on_view_manual)
             self.curve = self.plot.plot(pen=pg.mkPen("#20d0ff", width=1),
                                         name="wave")
             # 包络：两条曲线 + 之间填充
@@ -1037,14 +1175,19 @@ def run_gui(args):
             self.plot.addItem(self.env_fill)
             self._set_env_visible(False)
 
-            # 触发位置标记
+            # 触发位置标记（缺陷 5）：协议头不带触发偏移，帧里也没有 FLAG_TRIG 时
+            # 这里根本没有"触发点"可画；所以默认先藏起来，只在真的收到带标志的帧
+            # 才显示（以前它一直画在 --trig-pos，看起来像实测位置，其实是装饰）。
             self.trg_line = pg.InfiniteLine(pos=0.0, angle=90, movable=False,
                                             pen=pg.mkPen("#ff40a0", width=1,
                                                          style=QtCore.Qt.DashLine),
-                                            label="TRG",
+                                            label="TRG(帧标志)",
                                             labelOpts={"position": 0.92,
                                                        "color": "#ff40a0"})
+            self.trg_line.setToolTip("帧头 flags.bit1（FLAG_TRIG）实测触发帧；"
+                                     "协议头不带触发偏移，位置来自 --trig-pos")
             self.plot.addItem(self.trg_line)
+            self.trg_line.hide()
 
             # 两条游标
             self.cursors = []
@@ -1067,6 +1210,8 @@ def run_gui(args):
             # ---- 控制面板 ----
             grid = QtWidgets.QGridLayout()
             self.spins = {}
+            # 每行的来源小标签：板 = 板子 STAT 回读，设 = 本地面板设的（缺陷 2）
+            self.badges = {}
             col = 0
             for name in ("RATE", "NS", "CH", "LVL", "PRE"):
                 kind, lo, hi, default = CMD_TABLE[name]
@@ -1084,8 +1229,11 @@ def run_gui(args):
                 btn = QtWidgets.QPushButton("SET")
                 btn.setToolTip("发送 %s <当前值>" % name)
                 btn.clicked.connect(lambda _checked=False, n=name: self.on_param(n))
+                badge = self._new_badge("设")
+                self.badges[name] = badge
                 lay.addWidget(QtWidgets.QLabel(name))
                 lay.addWidget(spin)
+                lay.addWidget(badge)
                 lay.addWidget(btn)
                 grid.addWidget(box, 0, col)
                 col += 1
@@ -1095,7 +1243,9 @@ def run_gui(args):
             self.btn_trg.setChecked(not args.no_trigger)
             self.btn_trg.toggled.connect(self.on_trg)
             grid.addWidget(self.btn_trg, 0, col)
-            col += 1
+            self.badges["TRG"] = self._new_badge("设")
+            grid.addWidget(self.badges["TRG"], 0, col + 1)
+            col += 2
             self.btn_edge = QtWidgets.QPushButton("EDGE R")
             self.btn_edge.clicked.connect(self.on_edge)
             grid.addWidget(self.btn_edge, 0, col)
@@ -1103,6 +1253,30 @@ def run_gui(args):
             self.btn_env = QtWidgets.QPushButton("ENV 1" if env_mode else "ENV 0")
             self.btn_env.clicked.connect(self.on_env)
             grid.addWidget(self.btn_env, 0, col)
+            self.badges["ENV"] = self._new_badge("设")
+            grid.addWidget(self.badges["ENV"], 0, col + 1)
+
+            # 图例 + Y 轴三件套（缺陷 1）：同一行放，别去挤顶部的游标读数，
+            # 也别把底部那行命令按钮挤宽。
+            yrow = QtWidgets.QHBoxLayout()
+            self.lbl_legend = QtWidgets.QLabel(
+                "面板值来源：板=板子 STAT 回读（只显示，不再发命令） · 设=本地面板设定")
+            self.lbl_legend.setStyleSheet("color:#666; font-size: 9pt;")
+            yrow.addWidget(self.lbl_legend, 1)
+            self.chk_auto_y = QtWidgets.QCheckBox("自动 Y")
+            self.chk_auto_y.setChecked(True)
+            self.chk_auto_y.setToolTip("按当前帧幅度自动缩放 Y 轴（手动拖 Y 会自动关掉）")
+            self.chk_auto_y.toggled.connect(self.on_auto_y)
+            yrow.addWidget(self.chk_auto_y)
+            self.btn_yfit = QtWidgets.QPushButton("恢复 Y")
+            self.btn_yfit.setToolTip("重新打开自动 Y 并立刻贴合当前帧（手动缩放后点这个）")
+            self.btn_yfit.clicked.connect(self.on_y_fit)
+            yrow.addWidget(self.btn_yfit)
+            self.btn_yfull = QtWidgets.QPushButton("满量程 Y")
+            self.btn_yfull.setToolTip("切回 -64..4160 满量程（0..4095 全码域）")
+            self.btn_yfull.clicked.connect(self.on_y_full)
+            yrow.addWidget(self.btn_yfull)
+            grid.addLayout(yrow, 1, 0, 1, max(1, col + 2))
 
             row1 = QtWidgets.QHBoxLayout()
             for text, slot in (("CAP", self.on_cap),
@@ -1135,6 +1309,10 @@ def run_gui(args):
             self.status = self.statusBar()
             self.lbl_status = QtWidgets.QLabel("等待数据…")
             self.lbl_status.setStyleSheet("font-family: Consolas;")
+            # 状态栏变长（加了 ovf=/OVF!/fs(名义)）也不许把窗口撑宽
+            self.lbl_status.setMinimumWidth(160)
+            self.lbl_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                          QtWidgets.QSizePolicy.Preferred)
             self.status.addWidget(self.lbl_status, 1)
 
             self._log("transport: %s" % transport.describe())
@@ -1164,6 +1342,160 @@ def run_gui(args):
             if visible:
                 self.env_fill.setVisible(True)
 
+        # -- "板/设"来源标签（缺陷 2）--
+        def _new_badge(self, text):
+            """每行一个小标签：板=板子 STAT 回读，设=本地面板设定。"""
+            badge = QtWidgets.QLabel(text)
+            badge.setFixedWidth(14)
+            badge.setAlignment(QtCore.Qt.AlignCenter)
+            self._paint_badge(badge, text)
+            return badge
+
+        @staticmethod
+        def _paint_badge(badge, text):
+            if text == "板":
+                badge.setStyleSheet("font-size:9pt;color:#1a7f37;font-weight:bold;")
+                badge.setToolTip("值来自板子 STAT 回读（只显示，不会因此发命令）")
+            else:
+                badge.setStyleSheet("font-size:9pt;color:#b06000;")
+                badge.setToolTip("值是你刚在面板上设的（还没被板子回读确认）")
+
+        def _set_badge(self, name, text):
+            badge = self.badges.get(name)
+            if badge is not None and badge.text() != text:
+                badge.setText(text)
+                self._paint_badge(badge, text)
+
+        def _sync_panel_from_stream(self):
+            """把板子 STAT 回读值写回控件，**不发任何命令**（缺陷 2）。
+
+            之前 `_on_reply` 只吃 fs/rate/ns/ch，lvl/trg/env/fmt 全丢；真板明明
+            报 ns=1024 lvl=2560 trg=0，面板却停在 --ns 256 / --level 2048，
+            按一下 `SET NS` 就把板子重新配成 256 点，CSV 元数据也跟着说谎。
+            """
+            if not model.stat_seen:
+                return
+            changed = []
+            for name, want in (("RATE", model.rate), ("NS", model.ns),
+                               ("CH", model.ch), ("LVL", model.level)):
+                spin = self.spins.get(name)
+                if spin is None or want is None:
+                    continue
+                if spin.value() != int(want):
+                    # blockSignals 只是防"同步 -> 命令"的回环；面板 spin 本来也
+                    # 没连 valueChanged，但显式挡住更安全。
+                    spin.blockSignals(True)
+                    spin.setValue(int(want))
+                    spin.blockSignals(False)
+                    changed.append("%s=%d" % (name, int(want)))
+                self._set_badge(name, "板")
+            if model.trigger is not None:
+                want = bool(model.trigger)
+                if self.btn_trg.isChecked() != want:
+                    # 可勾选按钮必须挡信号，否则 setChecked 会触发 on_trg -> 发命令
+                    self.btn_trg.blockSignals(True)
+                    self.btn_trg.setChecked(want)
+                    self.btn_trg.blockSignals(False)
+                    changed.append("TRG=%d" % int(want))
+                self.btn_trg.setText("TRG %d" % int(want))
+                self._set_badge("TRG", "板")
+            if model.env is not None:
+                want = bool(model.env)
+                if self.env_mode != want:
+                    self.env_mode = want
+                    changed.append("ENV=%d" % int(want))
+                self.btn_env.setText("ENV %d" % int(want))
+                self._set_badge("ENV", "板")
+            if changed:
+                self._log("< STAT 回读同步面板：%s（未发命令）" % " ".join(changed))
+
+        # -- Y 轴自动缩放（缺陷 1）--
+        def on_auto_y(self, checked):
+            self.auto_y = bool(checked)
+            if self.auto_y:
+                self._y_hold = 0
+                self._y_snap = True
+                self._fit_y_now()
+                self._log("自动 Y 开：按当前帧幅度缩放")
+            else:
+                self._log("自动 Y 关：Y 轴听你的（点『恢复 Y』回到自动）")
+
+        def on_y_fit(self):
+            """恢复 Y：重新打开自动并立刻贴合当前帧（手动缩放后的出口）。"""
+            self._y_hold = 0
+            if not self.chk_auto_y.isChecked():
+                self.chk_auto_y.blockSignals(True)
+                self.chk_auto_y.setChecked(True)
+                self.chk_auto_y.blockSignals(False)
+            self.auto_y = True
+            self._fit_y_now()
+
+        def on_y_full(self):
+            """满量程 Y：保留 -64..4160 这个"看得见全部码域"的视角。"""
+            self.auto_y = False
+            if self.chk_auto_y.isChecked():
+                self.chk_auto_y.blockSignals(True)
+                self.chk_auto_y.setChecked(False)
+                self.chk_auto_y.blockSignals(False)
+            self.plot.setYRange(Y_FULL[0], Y_FULL[1], padding=0)
+            self._log("Y 轴切到满量程 %d..%d LSB（自动 Y 已关）"
+                      % (int(Y_FULL[0]), int(Y_FULL[1])))
+
+        def on_view_manual(self, axes):
+            """用户拖/滚了视图：别抢操作员的缩放（缺陷 1）。"""
+            try:
+                touched_y = bool(axes[1])
+            except (TypeError, IndexError):
+                touched_y = True
+            if touched_y and self.auto_y:
+                self.auto_y = False
+                if self.chk_auto_y.isChecked():
+                    self.chk_auto_y.blockSignals(True)
+                    self.chk_auto_y.setChecked(False)
+                    self.chk_auto_y.blockSignals(False)
+                self._log("检测到手动缩放 Y：自动 Y 已关（点『恢复 Y』重新自动）")
+
+        def _fit_y_now(self):
+            """立刻按当前帧（含包络上下包）适配一次 Y。"""
+            if not self._y:
+                self.plot.setYRange(Y_FULL[0], Y_FULL[1], padding=0)
+                return
+            self._y_hold = 0
+            self._apply_y(min(self._y), max(self._y), force=True)
+
+        def _apply_y(self, lo, hi, force=False):
+            """把 Y 轴凑到 [lo, hi]（带余量）。
+
+            放大（展开）立刻生效；缩小要连续 Y_CONTRACT_FRAMES 帧都更小才动，
+            否则真板 21 LSB 的波形会每帧上下抖一下（缺陷 1 的"抖动"要求）。
+            """
+            if not self.auto_y and not force:
+                return
+            lo, hi = float(lo), float(hi)
+            if hi - lo < Y_MIN_SPAN:            # 跨度太小 -> 只剩噪声毛刺
+                mid = 0.5 * (lo + hi)
+                lo, hi = mid - Y_MIN_SPAN / 2.0, mid + Y_MIN_SPAN / 2.0
+            pad = (hi - lo) * Y_PAD
+            want_lo, want_hi = lo - pad, hi + pad
+            if force or self._y_snap:
+                # 构造后第一帧 / 点『恢复 Y』/ 换了帧长：立刻贴合，别等 45 帧
+                self._y_snap = False
+                self._y_hold = 0
+                self.plot.setYRange(want_lo, want_hi, padding=0)
+                return
+            cur = self.plot.viewRange()[1]
+            cur_lo, cur_hi = float(cur[0]), float(cur[1])
+            wider = (want_hi - want_lo) >= (cur_hi - cur_lo)
+            outside = want_lo < cur_lo or want_hi > cur_hi
+            if wider or outside:
+                self._y_hold = 0
+                self.plot.setYRange(want_lo, want_hi, padding=0)
+                return
+            self._y_hold += 1
+            if self._y_hold >= Y_CONTRACT_FRAMES:
+                self._y_hold = 0
+                self.plot.setYRange(want_lo, want_hi, padding=0)
+
         # -- 定时拉数据 --
         def on_tick(self):
             data = source.read(65536)
@@ -1173,6 +1505,12 @@ def run_gui(args):
                     if line:
                         self._log("< %s" % line)
                 model.replies = []
+            if model.ovf_events:               # 溢出只在跳变时打一行（缺陷 3）
+                for line in model.ovf_events:
+                    self._log("! %s" % line)
+                model.ovf_events = []
+            if model.stat_seen:
+                self._sync_panel_from_stream()
             if frames:
                 self._update_frame(frames[-1])
             now = time.time()
@@ -1195,6 +1533,7 @@ def run_gui(args):
                 n = len(mins)
                 self.plot.setLabel("bottom", "包络 bin（%d 对 MIN/MAX）" % n)
                 self._y = maxs
+                y_lo, y_hi = min(mins), max(maxs)
             else:
                 x = list(range(len(vals)))
                 self._set_env_visible(False)
@@ -1202,22 +1541,31 @@ def run_gui(args):
                 n = len(vals)
                 self.plot.setLabel("bottom", "样点 idx")
                 self._y = vals
+                y_lo, y_hi = min(vals), max(vals)
             # 只在帧长变化时重设 X 范围，别把用户手动缩放每帧都清掉
             if getattr(self, "_xn", None) != n:
                 self.plot.setXRange(0, max(1, n - 1), padding=0)
                 self._xn = n
-            # 触发位置：协议头不带触发偏移，按 --trig-pos 放（默认 50%）
-            self.trg_line.setPos(args.trig_pos * max(1, len(self._y) - 1))
+                self._y_snap = True            # 帧长变了，Y 也重新贴合一次
+            if self._y:
+                self._apply_y(y_lo, y_hi)
+            # 触发标记（缺陷 5）：只有帧头真的带 FLAG_TRIG 才画；STAT 说 trg=0
+            # 也一律不画。以前无条件按 --trig-pos 摆一条，压根不是实测位置。
+            if frame.get("is_trigger") and model.trigger != 0:
+                self.trg_line.setPos(args.trig_pos * max(1, n - 1))
+                self.trg_line.show()
+            else:
+                self.trg_line.hide()
             self.on_cursor_moved()
 
         def _update_status(self):
-            bad = model.bad_frames
-            self.lbl_status.setText(
-                "fps=%.1f  bad=%d(CRC %d)  fs=%s  ns=%d  seq=%s  %s  %s"
-                % (model.fps(), bad, model.bad_crc, fmt_si(model.fs), model.ns,
-                   "#%d" % self.frame["seq"] if self.frame else "-",
-                   "ENV" if (self.frame and self.frame.get("is_env")) else "RAW",
-                   transport.describe()))
+            self.lbl_status.setText(status_line(model, transport.describe()))
+            if model.ovf_frames or model.ovf_stat:
+                # 溢出时整条状态栏标红：真板 flags=0x04 以前界面上完全看不到
+                self.lbl_status.setStyleSheet(
+                    "font-family: Consolas; color:#ffffff; background:#a02020;")
+            else:
+                self.lbl_status.setStyleSheet("font-family: Consolas;")
 
         # -- 游标读数 --
         def on_cursor_moved(self, *_args):
@@ -1228,18 +1576,29 @@ def run_gui(args):
             n = len(self._y)
             ia = max(0, min(n - 1, int(round(a))))
             ib = max(0, min(n - 1, int(round(b))))
+            clamped = (int(round(a)) != ia) or (int(round(b)) != ib)
             lo, hi = min(ia, ib), max(ia, ib)
-            dv = self._y[hi] - self._y[lo]
-            dt = (hi - lo) * dt_us(self.fs)
-            txt = ("游标  A=#%d (%+.1f µs)  B=#%d (%+.1f µs)   "
-                   "Δt = %.1f µs / %d 样点   ΔV = %+d LSB"
-                   % (lo, lo * dt_us(self.fs), hi, hi * dt_us(self.fs), dt,
-                      hi - lo, dv))
+            if ia == ib:
+                # 短帧（例如 --ns 16）两条游标会夹到同一个样点：老实说 Δt 不知道，
+                # 不要拿 0 样点去算出一个像模像样的 "Δt = 0.0 µs"（以前就是这样）。
+                txt = ("游标  A=#%d  B=#%d   Δt = —（同一采样点，n=%d）   ΔV = 0 LSB"
+                       % (lo, hi, n))
+            else:
+                dv = self._y[hi] - self._y[lo]
+                dt = (hi - lo) * dt_us(self.fs)
+                txt = ("游标  A=#%d (%+.1f µs)  B=#%d (%+.1f µs)   "
+                       "Δt = %.1f µs / %d 样点   ΔV = %+d LSB"
+                       % (lo, lo * dt_us(self.fs), hi, hi * dt_us(self.fs), dt,
+                          hi - lo, dv))
+            if clamped:
+                txt += "   ［游标夹到 0..%d，本帧只有 %d 点］" % (n - 1, n)
             self.meas.setText(txt)
+            self.meas.setToolTip(txt)       # 标签被裁切时鼠标一悬停还能看全
 
         # -- 命令 --
         def on_param(self, name):
             """把 spinbox 的值作为命令发出去（RATE/NS/CH/LVL/PRE）。"""
+            self._set_badge(name, "设")     # 面板值 -> 还没被板子 STAT 回读确认
             self._send(name, self.spins[name].value())
 
         def on_cap(self):
@@ -1253,6 +1612,7 @@ def run_gui(args):
 
         def on_trg(self, checked):
             self.btn_trg.setText("TRG 1" if checked else "TRG 0")
+            self._set_badge("TRG", "设")
             self._send("TRG", 1 if checked else 0)
 
         def on_edge(self):
@@ -1264,6 +1624,7 @@ def run_gui(args):
         def on_env(self):
             self.env_mode = not self.env_mode
             self.btn_env.setText("ENV 1" if self.env_mode else "ENV 0")
+            self._set_badge("ENV", "设")
             self._send("ENV", 1 if self.env_mode else 0)
 
         def on_cmd_enter(self):
@@ -1275,6 +1636,40 @@ def run_gui(args):
             self.cmd_edit.clear()
 
         # -- 数据动作 --
+        def _export_meta(self):
+            """导出元数据：收到过 STAT 就用**流里的真值**，没收到才退回面板值（缺陷 2）。
+
+            以前固定抄面板：真板 STAT 明明 lvl=2560 trg=0，CSV 却写
+            `level=2048 trigger=1`（面板默认值），导出文件在说谎。
+            PRE 是纯发命令用的、STAT 不带，只能取面板值。
+            """
+            base = {
+                "source": source.describe(), "fs": model.fs,
+                "rate": model.rate, "ns": model.ns, "ch": model.ch,
+                "pre": self.spins["PRE"].value(),
+                "bad_frames": model.bad_frames,
+            }
+            if model.stat_seen:
+                # STAT 没带 trg= 的极端情况下才退回面板勾选状态
+                trg = model.trigger
+                base.update({
+                    "trigger": (1 if trg else 0) if trg is not None
+                               else (1 if self.btn_trg.isChecked() else 0),
+                    "edge": model.edge,
+                    "level": model.level,
+                    "fclk": model.fclk,
+                    "meta_src": "stream(STAT)",
+                })
+            else:
+                base.update({
+                    "trigger": 1 if self.btn_trg.isChecked() else 0,
+                    "edge": "R" if self.btn_edge.text().endswith("R") else "F",
+                    "level": self.spins["LVL"].value(),
+                    "fclk": model.fclk,
+                    "meta_src": "panel",
+                })
+            return base
+
         def on_export(self):
             frames = model.captured
             if not frames:
@@ -1283,19 +1678,13 @@ def run_gui(args):
             path = os.path.join(args.out_dir,
                                 "scope_capture_%s.csv" % timestamp())
             try:
-                rows, fmt = write_csv(path, frames, {
-                    "source": source.describe(), "fs": model.fs,
-                    "rate": model.rate, "ns": model.ns, "ch": model.ch,
-                    "trigger": 1 if self.btn_trg.isChecked() else 0,
-                    "edge": "R" if self.btn_edge.text().endswith("R") else "F",
-                    "level": self.spins["LVL"].value(),
-                    "pre": self.spins["PRE"].value(),
-                    "bad_frames": model.bad_frames,
-                }, fs=model.fs)
+                meta = self._export_meta()
+                rows, fmt = write_csv(path, frames, meta, fs=model.fs)
             except Exception as exc:
                 self._log("导出失败：%s" % exc)
                 return
-            self._log("导出 %d 帧 / %d 行 (%s) -> %s" % (len(frames), rows, fmt, path))
+            self._log("导出 %d 帧 / %d 行 (%s) -> %s  [元数据来源 %s]"
+                      % (len(frames), rows, fmt, path, meta.get("meta_src")))
 
         def on_fft(self):
             if not self.frame or self.frame.get("is_env"):
