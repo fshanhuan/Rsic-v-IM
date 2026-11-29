@@ -55,8 +55,9 @@ DEFAULT_PORT = "COM13"
 DEFAULT_BAUD = 115200
 
 # 回复判定的"静默阈值"：串口上连续这么久没有新字节，就认为这条命令的输出完了。
-# 帧数据（PRE/BODE）是一口气吐完的，120 ms 足够；太短会把一帧切成两半。
-QUIESCE_MS = 150
+# 300 ms 而不是 150：PLCLK/STAT 要连读一串寄存器，首字节可能 200 ms 后才出来，
+# 太短会把一条命令的回包切成两半、并让后一条命令的窗口里混进前一条的内容。
+QUIESCE_MS = 300
 # 单条命令的最长等待（fs_meas 那种窗口是 500 ms，BODE 12 点要几秒，留足）
 MAX_WAIT_MS = 20000
 
@@ -86,6 +87,24 @@ def build_tcl(cmd: str, line: int, ln: int, req: int, tag: str) -> str:
     out.append("mwr -force 0x%08X 0x%08X" % (req, 1))
     out.append('puts "%s"' % tag)
     return "\n".join(out)
+
+
+def _has_reply(blob: bytes) -> bool:
+    """这条命令是否已经产生过"真正的回包"（而不是只有 IDLE 心跳）。
+
+    没有这个判断，"静默 300 ms"可以被一条 IDLE heartbeat 单独满足 —— 固件在
+    空闲时每秒左右会打一次 `# IDLE no cmd`，于是慢命令的真回包会被算到下一条
+    命令的窗口里，抓包的小节归属整体错位一格。
+    """
+    if b"\xa5\x5a" in blob:                       # FMT 1 二进制帧的 SOF
+        return True
+    for line in blob.decode("utf-8", "replace").splitlines():
+        s = line.strip()
+        if s.startswith("CAP "):                  # FMT 0 文本帧
+            return True
+        if s.startswith("# ") and "IDLE no cmd" not in s:
+            return True
+    return False
 
 
 class JtagLink:
@@ -219,17 +238,22 @@ class JtagLink:
         if not got_done:
             raise TimeoutError("xsdb 没确认 JCMD %r" % cmd)
 
-        # 收串口：连续 quiesce_ms 没有新字节就收工
+        # 收串口：等到"至少有一条真正的回包"并且连续 quiesce_ms 没有新字节。
+        # 为什么不能只看静默：固件的 housekeeping 会周期性打 `# IDLE no cmd`，
+        # 一条 IDLE 就足以让"静默 150 ms"提前成立，把随后才到的真回包（例如
+        # PLCLK 要读一串 SLCR 寄存器，首字节可能 200 ms 后才出）漏到下一条命令
+        # 的窗口里去 —— 那会让抓包里的小节归属整体错位一格（实测踩到过）。
         started = time.time()
         last_len = 0
         last_change = time.time()
         while time.time() < deadline:
             with self._rx_lock:
-                n = len(self._rx)
+                blob = bytes(self._rx)
+            n = len(blob)
             if n != last_len:
                 last_len = n
                 last_change = time.time()
-            elif (time.time() - last_change) * 1000.0 >= quiesce_ms and n > 0:
+            elif n > 0 and (time.time() - last_change) * 1000.0 >= quiesce_ms and _has_reply(blob):
                 break
             elif (time.time() - started) > 30.0:
                 break
