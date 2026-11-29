@@ -45,6 +45,18 @@
  *   ── `sample_cnt`（idx40 ADC_CNT）从 v1 起按**真实转换次数**计（cap_now 一次 +1），
  *      与 RATE_DIV / RUN / FIFO 满无关 —— 固件读 idx40 的差分就是硬件实际采样率 fs。
  *      旧语义是"每写一次 FIFO +1"，RATE_DIV>1 时会把它报小 RATE 倍、FIFO 满时会停住。
+ * ★ 2026-11-29 v1 触发闸门（`TRIG_GATE=1` 时启用；板级 board_top_ps_rec 传 1）
+ *   ── 写闸门从 `run` 扩展成 `run && (!trig_en || trig_fired)`：
+ *      · `trig_en=0`（默认）⇒ 与只有 RUN 的旧行为**逐拍一致**；
+ *      · `trig_en=1` 且 `fired=0` ⇒ 一个样本都不进 FIFO，但 `sample_cnt`（ADC_CNT）
+ *        仍按真实转换次数 +1（判据来源：固件读 idx40 的差分就知道 ADC 还在转）；
+ *      · `fired` 是 trigger_unit 的粘滞位，由板级（TRIG_CTL.clear / GCTL.RESET /
+ *        RUN 下降沿）送进它的 `clear`，本模块只消费它，不产生它。
+ *   ── `TRIG_GATE=0`（默认）时把两个触发输入换成常数 ⇒ 不接这两根线的老 TB
+ *      （tb_acq_engine / tb_xadc_sampler / tb_recorder）行为完全不变，也不会被
+ *      悬空的 z 污染写闸门。
+ *   ── 抽取相位 `rate_ph` 在闸门关着时**不推**：触发前的转换结果既不进 FIFO 也不
+ *      吃掉抽取相位，触发后的第一个入选点仍按 R 的节拍来（与 RUN=0 的取舍一致）。
  * ★ `ACQ_EN=0`（默认）**完全保持 2026-11-28 之前的旧行为**：每个转换结果都写 FIFO。
  *   为什么留这个开关：`sim/tb_xadc_sampler.sv` / `sim/tb_recorder.sv` 不传新参数，
  *   它们验证的是"轮询/通道交替/FIFO 满与溢出"本身，不该被 v1 的抽取语义改红。
@@ -54,7 +66,8 @@ module xadc_sampler #(
     parameter int CLK_HZ  = 50_000_000,
     parameter int POLL_HZ = 200_000,
     parameter int FIFO_AW = 10,         // 1024 深 × 16 位 = 2 KB
-    parameter bit ACQ_EN  = 1'b0        // 0 = 旧行为（兼容老 TB）；1 = v1 采集引擎
+    parameter bit ACQ_EN  = 1'b0,       // 0 = 旧行为（兼容老 TB）；1 = v1 采集引擎
+    parameter bit TRIG_GATE = 1'b0      // 0 = 写闸门只有 RUN（兼容老 TB）；1 = 再与触发
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -99,6 +112,9 @@ module xadc_sampler #(
     input  logic [8:0]  rate_div,       // idx48 RATE_DIV：1..256，写 0 当 1
     input  logic [10:0] frame_ns,       // idx49 FRAME_NS：16..1024（这里再钳一次）
     input  logic        acq_reset,      // GCTL.RESET 单拍：清 FIFO/计数/帧状态
+    /* ---- v1 触发闸门（TRIG_GATE=1 时才生效，见文件头）---- */
+    input  logic        trig_en,        // idx44 TRIG_CTL.bit0
+    input  logic        trig_fired,     // trigger_unit.fired（粘滞，等 clear）
     output logic        frame_stb,      // 每收满 NS 个入队样本打一拍
     output logic [15:0] frame_cnt,      // 已完成的帧数（16 位回绕）
     output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
@@ -152,6 +168,12 @@ module xadc_sampler #(
     wire        acq_run    = ACQ_EN ? run       : 1'b1;   // 1 = 允许写
     wire        acq_rst    = ACQ_EN ? acq_reset : 1'b0;   // 单拍清空
 
+    /* 触发闸门（见文件头「v1 触发闸门」）：
+     *   TRIG_GATE=0 ⇒ 恒 1，写闸门只剩 RUN，与改前逐拍一致；
+     *   TRIG_GATE=1 ⇒ !trig_en || trig_fired。
+     * 参数为 0 时三元式选常数分支，老 TB 上悬空的 trig_*（z）不会污染 do_wr。 */
+    wire        trig_ok    = (TRIG_GATE && ACQ_EN) ? (!trig_en || trig_fired) : 1'b1;
+
     wire [8:0]  rate_n = (rate_div_i == 9'd0)  ? 9'd1   :
                          (rate_div_i > 9'd256) ? 9'd256 : rate_div_i;
     wire [10:0] ns_n   = (frame_ns_i < 11'd16)   ? 11'd16   :
@@ -167,13 +189,13 @@ module xadc_sampler #(
     always_ff @(posedge clk) begin
         if (rst || acq_rst) begin
             rate_ph <= 9'd0;
-        end else if (cap_now && acq_run) begin
+        end else if (cap_now && acq_run && trig_ok) begin
             rate_ph <= dec_sel ? (rate_n - 9'd1) : (rate_ph - 9'd1);
         end
     end
 
-    wire do_wr  = cap_now && dec_sel && acq_run && !full;   // 真的写进 FIFO
-    wire wr_ovf = cap_now && dec_sel && acq_run &&  full;   // 想写但满了 —— 溢出就是这么丢的
+    wire do_wr  = cap_now && dec_sel && acq_run && trig_ok && !full;   // 真的写进 FIFO
+    wire wr_ovf = cap_now && dec_sel && acq_run && trig_ok &&  full;   // 想写但满了 —— 溢出就是这么丢的
 
     /* 帧边界：只在"样本真的进了 FIFO"时推进，所以 RATE_DIV / FIFO 满 / RUN=0
      * 都不会让帧长和实际收到的点数对不上。边界那个样本本身照常写入

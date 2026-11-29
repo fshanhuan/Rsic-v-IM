@@ -199,6 +199,61 @@ module board_top_ps_rec #(
     logic [15:0] adc_frame_cnt;
     logic [10:0] adc_frame_pos;
 
+    /* ================= 3b. v1 触发闸门（2026-11-29） =================
+     * 改前：trigger_unit 根本不在板级例化，rec_mmio 的 trig_fired/above/cnt 全钉 0，
+     *       xadc_sampler 的写闸门只有 RUN ⇒ TRIG_CTL 写了等于没写，TRIG_ST 永远是 0。
+     * 改后：
+     *   trigger_unit 在**每个转换节拍**上判边沿/电平（sample_valid = 采样器的 cap_now
+     *   打一拍，此时 adc_last 已是本次转换结果）；
+     *   fired/above/cnt → rec_mmio（idx45/46 读真实值，idx50 ARM 也靠 fired 收尾）；
+     *   trig_en/fired → xadc_sampler（TRIG_GATE=1：wr_en = run && (!trig_en || fired)）。
+     * ★ fired 的清除 = TRIG_CTL.clear（单拍）| GCTL.RESET | RUN 下降沿：
+     *   前两条是软件语义；RUN=0（STOP）也收回触发态，否则下次 RUN 一开闸门就自动开着，
+     *   等于"上一轮的触发"漏到下一轮采集里。代价是 TRIG_CNT 跟着从 0 重新计 ——
+     *   与 TRIG_CTL.clear 同一语义（trigger_unit 里 fired 与计数是同一条 clear）。
+     * ================================================================= */
+    logic [15:0] trig_th;
+    logic [ 1:0] trig_mode;
+    logic        trig_en, trig_clear;
+    logic        trig_fired, trig_above;
+    logic [31:0] trig_cnt;
+
+    logic        adc_sample_stb;      // 采样器：每次转换结果一拍
+    logic        adc_stb_q;           // 打一拍后 adc_last 已是本次结果
+    logic        adc_run_q;
+
+    wire         trig_run_fall = adc_run_q & ~adc_run;
+    wire         trig_clr      = trig_clear | adc_acq_reset | trig_run_fall;
+
+    always_ff @(posedge fclk) begin
+        if (rst) begin
+            adc_stb_q <= 1'b0;
+            adc_run_q <= 1'b0;
+        end else begin
+            adc_stb_q <= adc_sample_stb;
+            adc_run_q <= adc_run;
+        end
+    end
+
+    trigger_unit #(.HOLDOFF(64)) u_trig (
+        .clk          (fclk),
+        .rst          (rst),
+        .sample       (adc_last),
+        .sample_valid (adc_stb_q),
+        .threshold    (trig_th),
+        .mode         (trig_mode),
+        /* ★ RUN=0 时**不做触发判定**：ADC 转换在 STOP 之后照常跑，若不闸住，停机
+         *   期间的一个边沿就会把 fired 置起来，下一次 RUN 一开闸门就直接写 ——
+         *   看起来像"没触发就采了"。RUN 下降沿已经清过 fired，这里再从源头上挡住。 */
+        .enable       (trig_en & adc_run),
+        .clear        (trig_clr),
+        .trig         (),
+        .fired        (trig_fired),
+        .trig_cnt     (trig_cnt),
+        .last_sample  (),
+        .above        (trig_above)
+    );
+
     logic [6:0]  drp_daddr;
     logic        drp_den, drp_dwe;
     logic [15:0] drp_di, drp_do;
@@ -239,9 +294,9 @@ module board_top_ps_rec #(
         .adc_frame_stb (adc_frame_stb),
         .adc_frame_cnt (adc_frame_cnt), .adc_frame_pos (adc_frame_pos),
 
-        // 触发/测量：不做
-        .trig_th (), .trig_mode (), .trig_en (), .trig_clear (),
-        .trig_fired (1'b0), .trig_above (1'b0), .trig_cnt (32'h0),
+        // 触发/测量：触发三根线接真 trigger_unit（见上面的「3b. v1 触发闸门」）
+        .trig_th (trig_th), .trig_mode (trig_mode), .trig_en (trig_en), .trig_clear (trig_clear),
+        .trig_fired (trig_fired), .trig_above (trig_above), .trig_cnt (trig_cnt),
         .meas_min (16'h0), .meas_max (16'h0), .meas_mean (16'h0), .meas_cnt (32'h0),
 
         // S2b 扫描器：PS 版不接（没有 DAC 自环），输入全钉 0，输出悬空
@@ -259,7 +314,10 @@ module board_top_ps_rec #(
         /* ★ 打开 v1 采集引擎：RATE_DIV 抽取 / FRAME_NS 帧边界 /
          *   GCTL.RUN 写闸门 / GCTL.RESET 清空。老 TB 不传这个参数（默认 0），
          *   行为与 2026-11-28 的版本逐拍一致。 */
-        .ACQ_EN  (1'b1)
+        .ACQ_EN  (1'b1),
+        /* ★ 触发闸门（2026-11-29）：trig_en=0 时与只有 RUN 的旧行为逐拍一致；
+         *   trig_en=1 时 wr_en = run && (!trig_en || trig_fired)。 */
+        .TRIG_GATE (1'b1)
     ) u_adc (
         .clk (fclk), .rst (rst),
         /* ★★ 2026-11-19 23:20 修：**`.en` 这一根被漏掉了**。
@@ -281,13 +339,16 @@ module board_top_ps_rec #(
         .rd_en (adc_rd_en), .clr_ovf (adc_clr_ovf),
         .rd_data (adc_rd_data), .level (adc_level),
         .full (adc_full), .overflow (adc_ovf), .sample_cnt (adc_cnt),
-        .last_data (adc_last), .sample_stb (),
+        .last_data (adc_last), .sample_stb (adc_sample_stb),
 
         /* v1 采集引擎：配置来自 rec_mmio 的 idx47..50，状态回 idx54 */
         .run       (adc_run),
         .rate_div  (adc_rate_div),
         .frame_ns  (adc_frame_ns),
         .acq_reset (adc_acq_reset),
+        /* v1 触发闸门：TRIG_CTL.en / trigger_unit.fired */
+        .trig_en   (trig_en),
+        .trig_fired(trig_fired),
         .frame_stb (adc_frame_stb),
         .frame_cnt (adc_frame_cnt),
         .frame_pos (adc_frame_pos)

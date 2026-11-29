@@ -330,9 +330,11 @@ module rec_mmio (
                             gctl_run_r   <= 1'b1;
                         end
                         /* ARM：只置"等触发"状态，**不参与写闸门**（SPEC 只要求
-                         * RUN=0 停写）。v1 板级 trig_fired 钉 0（没接触发器），
-                         * 所以 armed/trig_wait 会一直保持到 STOP/RESET；真接了
-                         * 触发源以后，trig_fired 一拍就会把它们清掉。 */
+                         * RUN=0 停写）。★ 2026-11-29 起板级（board_top_ps_rec）
+                         * 已把 trigger_unit 的 fired 接到本模块的 trig_fired，
+                         * 所以 armed/trig_wait 会在真触发的那一拍被清掉；
+                         * 写闸门那条 `run && (!trig_en || trig_fired)` 在
+                         * xadc_sampler 里（TRIG_GATE=1），不在这里。 */
                         if (wdata[3]) begin
                             gctl_armed_r <= 1'b1;
                             gctl_wait_r  <= 1'b1;
@@ -355,6 +357,10 @@ module rec_mmio (
 
     /* ------------------------------ S4 触发寄存器 ------------------------------
      * 只有 th/mode/en/clear 四个位域；没有"触发窗宽/迟滞"（11-22 就没有）。
+     * ★ 2026-11-29 起 idx45/46 不再是常量：trig_fired/trig_above/trig_cnt 由板级
+     *   （board_top_ps_rec 的 trigger_unit）给，是**真实**触发状态；
+     *   trig_clear 是单拍，板级把它（与 GCTL.RESET、RUN 下降沿）一起送进
+     *   trigger_unit.clear，同时清 fired 与 TRIG_CNT。
      * ---------------------------------------------------------------------- */
     always_ff @(posedge clk) begin
         if (rst) begin

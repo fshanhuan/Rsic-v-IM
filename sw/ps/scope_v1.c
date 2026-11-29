@@ -1178,7 +1178,11 @@ static void trig_flush(void)
      * （这条写从 state_defaults() 挪过来：state_defaults 必须保持"纯软件状态"，
      *   因为 banner 提前之后它要在**碰 MMIO 之前**调用。） */
     mmio_wr(IDX_TRIG_PRE, 0U);
-    mmio_wr(IDX_TRIG_LVL, g_lvl & 0x0FFFU);
+    /* ★ 2026-11-29 上板前修：FIFO 里是 **16 位左对齐** 码值（XADC 12 位码在 [15:4]，
+     * 温度约 0xA1xx），所以阈值也必须左对齐，否则 12 位的 2048 会被当成 0x0800，
+     * 一使能触发就立刻命中（真板表现："LVL 2048 一使能就触发"）。
+     * 与 SCOPE_ADC_SHIFT 同一口径：阈值 = g_lvl(12 bit) << 4。 */
+    mmio_wr(IDX_TRIG_LVL, (g_lvl & 0x0FFFU) << SCOPE_ADC_SHIFT);
     mmio_wr(IDX_TRIG_CTL,
             (g_trg_en != 0U ? TRIG_EN : 0U)
           | (((u32)g_trg_edge & 0x3U) << 2));
