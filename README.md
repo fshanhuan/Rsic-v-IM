@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v0.1.2）
+# EES331 示波器 / 记录仪（v0.2.0）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -10,18 +10,19 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
   名义值，只作固件兜底，见 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §7.3
 - 一帧 ≤1024 点。**实测**控制台吞吐 `11.16 KB/s`（115200 8N1 上限 11.25 KB/s）：
   整帧 1024 点 / 2060 B 线上数据 ≈ 5.6 fps，`ENV 1` 包络档 512 B ≈ 22 fps
-- 命令今天**既不走 JTAG 邮箱也不走 PS UART**：A9 跑着时 xsdb 停不下核，PS UART1 的 RX
+- 命令今天**仍不走 JTAG 邮箱也不走 PS UART**：A9 跑着时 xsdb 停不下核，PS UART1 的 RX
   读回来是噪声（SPEC H2）。命令只能在 `dow` 与 `con` 之间一次性写进 OCM 的启动脚本窗口
-  `0x1F000`；可选方案见 [`docs/决策_PL_UART命令通道.md`](docs/决策_PL_UART命令通道.md)
+  `0x1F000`；**2026-11-30 起发现 J8 跳线插到 PS 侧后该链路能传数据，交互式通道正在复查**
+  （可选方案见 [`docs/决策_PL_UART命令通道.md`](docs/决策_PL_UART命令通道.md)）
 - 接口契约是 [`SPEC.md`](SPEC.md)，**所有交付物与它冲突时以它为准**
 
 ---
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态**：v1 采集链已在 EES-331 真板上跑通（真板抓包重放 **10 PASS / 0 FAIL**），
-但档案的 22 项判据里有 **18 项在 v1 命令集内不可能 PASS**（要靠第二轮的 AWG / FFT /
-软核桥等功能），所以这里的“绿”只代表 v1 这条链站得住，不代表丢失项目做过的功能全都回来了。
+**当前诚实状态**：第二轮功能集（AWG / FFT / BODE / MEAS / RVLOAD / FEATX / 软核桥）已在
+EES-331 真板上跑通，档案 22 项判据 **19/22 已真板 PASS**；#4/#6 是契约黑名单，
+#15 在本硬件上物理不成立（环路上没有模拟低通）。七份真板夹具重放全部 0 FAIL。
 
 前置条件（缺了只影响对应步骤）：
 
@@ -42,21 +43,46 @@ python tools\capture.py --dry-run
 python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
 #    抓包落在 artifacts\logs\cap_<stamp>.bin / .txt（另有 ts_<stamp>.txt 行时间戳），artifacts/ 不入库
 
-# 4. 不接板子复现验收判据：重放真板抓包
+# 4. 不接板子复现验收判据：重放真板抓包（这一份是 v1 固件时代抓的）
 python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_153907.txt
 #    末行应为 10 PASS / 109 SKIP / 0 FAIL（退出码 0）：
-#    10 = 真板抓包能判过的判据（含 2 条 v1 原生判据）；
-#    109 = 22 项档案判据里 v1 没有对应功能的逐项 SKIP（其中 18 项要第二轮功能）；
-#    0 FAIL = 没有一条判据真的挂掉。
+#    10 = 这份抓包当时能判过的判据（含 2 条 v1 原生判据）；
+#    109 = 当时的固件没有 v2 功能（MEAS/FFT/BODE/RVLOAD/FEATX），逐项 SKIP；
+#    0 FAIL = 没有一条判据真的挂掉。要看 19/22 的真板证据，见下面的“真板证据”。
 
 # 5. 全套离线回归（不需要板子；缺工具的行标 SKIP，SKIP 不算 PASS）
 powershell -NoProfile -File scripts\offline_gate.ps1
 ```
 
-证据与细节：[`docs/交付_v0.1.2.md`](docs/交付_v0.1.2.md)（交付结论）、
-[`docs/上板记录_v1.md`](docs/上板记录_v1.md) §7（实测数字、两份夹具、P1/P2 记录）、
+证据与细节：[`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)（交付结论）、
+[`docs/上板记录_v1.md`](docs/上板记录_v1.md) §7（逐项实测数字、P1/P2 记录）、
 [`diag/evidence/p1_20261129.md`](diag/evidence/p1_20261129.md)（P1 原始记录；抓包本体在
 `artifacts/logs/`，未入库）。
+
+---
+
+## 真板证据（七份夹具，全部 0 FAIL）
+
+| 夹具（`diag/fixtures/`） | PASS / SKIP | 本夹具 PASS 的判据（去重） |
+|---|---|---|
+| `real_20261129_150312` | 8 / 111 | #3 #7 #8 #10 |
+| `real_20261129_153907` | 10 / 109 | #3 #7 #8 #10 #102 #103 |
+| `real_20261129_181716` | 9 / 110 | #3 #5 #9 #16 #17 #18 #101 |
+| `real_20261129_222209` | 16 / 103 | #2 #3 #5 #7 #9 #10 #11 #12 #13 #14 #16 #18 #101 |
+| `real_20261129_221837` | 3 / 116 | #7 #21 |
+| `real_20261129_222851` | 15 / 104 | #2 #3 #5 #7 #8 #9 #16 #17 #18 #101 #102 #103 |
+| `real_20261129_235014` | 12 / 107 | #1 #3 #5 #9 #16 #18 #19 #20 #22 #101 |
+
+复现一条（不需要板子）：
+
+```powershell
+python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_235014.txt
+```
+
+分数是本次重放的 PASS 总数（同一条判据在批处理与 inline 组里可能各判一次）；
+每份夹具另有一条 `#0` PLCHK 前置（不算档案 22 项）。19 项档案 PASS 的并集是
+#1 #2 #3 #5 #7 #8 #9 #10 #11 #12 #13 #14 #16 #17 #18 #19 #20 #21 #22；
+`#101`/`#102`/`#103` 是额外不变量。
 
 ---
 
@@ -109,22 +135,42 @@ python diag/chk_timing.py --selftest
 iverilog -g2012 -o nul board/rec_mmio.sv
 ```
 
-常用串口命令（`\n` 结尾，≤64 字节，回复以 `# ` 开头）：
+常用串口命令（`\n` 结尾，≤64 字节，回复以 `# ` 开头；下表按 `sw/ps/scope_v1.c` 的
+`CMDS[]` 顺序，共 **21 条**）：
 
-```
-VER                     # -> # VER fw=0.1.0 bit=b0 xdc=v1
-STAT                    # -> # STAT fclk=36111110 fs=115740 rate=1 ns=1024 ch=0 ...
-RATE 2                  # 采样率分频 -> fs=57870
-CAP                     # 取一帧（文本档 CSV / 二进制档见 SPEC §4）
-```
+| # | 命令 | 作用 |
+|---|---|---|
+| 1 | `HELP` | 列出命令表 |
+| 2 | `VER` | fw/bit/xdc 版本三元组 |
+| 3 | `STAT` | 一行给出全部状态 |
+| 4 | `PLCHK` | PL 活着没：SYS_ID/SYS_VER + ADC 链 |
+| 5 | `PLCLK` | FCLK0/SLCR 的 `clk/act/div/sel`（`+ TICK <ms>` 量窗口） |
+| 6 | `RATE <1..256>` | 采样率分频 |
+| 7 | `NS <16..1024>` | 每帧点数 |
+| 8 | `ENV <0\|1>` | 预览包络（256 点 MIN-MAX） |
+| 9 | `CH <0\|1\|2>` | 输入通道 |
+| 10 | `LVL <0..4095> [margin] [0\|1]` | 触发/报警电平 |
+| 11 | `TRG [0\|1] [R\|F]` | 触发开关与边沿 |
+| 12 | `CAP` | 按当前档取一帧 |
+| 13 | `MEAS` | 窗内 min/max/vpp/mean |
+| 14 | `FFT [128\|256\|512\|1024]` | 定点 FFT 峰值/THD |
+| 15 | `PRE <1..8>` | 连拍 n 帧 |
+| 16 | `PROD <0\|1\|2>` | 连续出帧；`2` = 触发 + 块门控 |
+| 17 | `DAC <0..255>` | 软件 DAC（清 `REC_DDS` 与使能） |
+| 18 | `AWG <hz> [amp] [off] [shape]` | DDS 波形：`0-3` / `sin` / `tri` / `sq` / `saw` |
+| 19 | `BODE [points]` | 扫 AWG->FFT，默认 12 点 |
+| 20 | `RVLOAD [hex...]` | 写 IROM 并启动 RV 软核 |
+| 21 | `FEATX` | 软核 10 项特征与 ARM 比对（打 mismatch） |
+
+> `STOP` = `PROD 0`、`EDGE` = `TRG`、`FMT` = `ENV` 是别名，不占 21 条名额。
 
 > `tools/`、`diag/`、`sw/` 下的脚本与固件由并行子任务产出；如果某个文件
 > 还不存在，说明对应子任务尚未合入，CI 里这些步骤会自动跳过。
 
 硬件红线（写代码前必须知道，细节见 `SPEC.md` §0）：
 `ADC_CTL`(idx38) **绝不能写 `0x2`**；`REC_CH`(idx39) 无读回；`REC_DDS`(idx51)
-非 0 时硬件接管 DAC；`dac_byte_eff`(idx58) 恒 `0xFF`；开机标志放 OCM
-`0x1FFF0` 而不是 `.bss`。
+非 0 时硬件接管 DAC（`AWG` 走的就是这条）；`dac_byte_eff`(idx58) 在 v1 位流里恒
+`0xFF`，`core_e1` 起是引脚锁存的那一字节；开机标志放 OCM `0x1FFF0` 而不是 `.bss`。
 
 ---
 
@@ -145,18 +191,20 @@ CAP                     # 取一帧（文本档 CSV / 二进制档见 SPEC §4�
 
 ## 当前状态
 
-**v0.1.2** —— 基于 2025-11-22 快照重建，并已在 EES-331 真板上跑通 v1 采集链（真板抓包重放 10 PASS / 0 FAIL，见 `docs/交付_v0.1.2.md`）：
+**v0.2.0** —— 第二轮功能集（AWG / FFT / BODE / MEAS / RVLOAD / FEATX + 软核桥）已在
+EES-331 真板上跑通：**22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3
+契约黑名单（永远不做），`#15 幅频滚降` 在本硬件上物理不成立。额外三条不变量
+`#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
+交付报告见 [`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)。
 
-- 代码/文档来自 11-22 快照，寄存器语义按 `board/rec_mmio_11-22.sv` 与
-  `docs/_legacy_11-22/` 反推，**没有新增硬件功能**
-- **已上板验证（2026-11-29）**：位流上板 → banner → 命令 → `STAT` 实测
-  `fshw == fclk/312`（116,424）→ `CAP` 真实帧 → `PROD`/`PRE` 出帧 CRC 全对；
-  触发 / RATE / NS / ENV / PRE 8 逐项过了一遍真板（`docs/上板记录_v1.md` §7.7）
-- 仍然**没有回归**的是：18 项档案判据要第二轮功能（AWG/FFT/BODE/MEAS/软核桥），
-  PS UART1 的 RX 在软件层面到头了（§7.8），core_c4 里 DAC 通路未接
-- 重建设想是把「一次能跑通的快照」先固化成可复现的仓库（治理文件、CI、
-  自检、备份），再往上加功能
-- 已知缺口：固件与 PC 工具仍在并行开发中；缺 Vivado 工程文件（只保留
-  `fpga/build_min.tcl` 脚本化构建）
-
-路线图（第二轮）：FFT / BODE / THD / 自动校准 / SD 卡记录 / 自启动镜像。
+- 固件 **21 条命令**（16 原有 + `MEAS` + `FFT` + `BODE` + `RVLOAD` + `FEATX`），
+  host 自测 **223 项** PASS
+- 位流 `artifacts/core_e4/soc_min_wrapper.bit`，4,045,691 B，
+  WNS 2.324 / WHS 0.028 / 0 failing
+- 门禁：`scripts/offline_gate.ps1` **21 项**、`diag/test_raw_replay.py` 32 项、
+  `tools/gui_smoke.py` 67 项
+- **已上板验证**：`fshw == fclk/312`（实测 `fclk=36,324,338`、`fshw=116,424`）、
+  触发/RATE/NS/ENV/PRE、DAC 13 根引脚、`PROD 2` 块门控、软核桥都有真板抓包
+- 已知缺口：PS UART1 的 RX 仍不可用（SPEC H2），命令只能 boot-script 预置；
+  三通道扫描 `{AD11, AD10, AD2}` 现在只开 AD11
+- 路线图：交互式命令通道 / 三通道对齐 / SD 卡记录 / 自启动镜像

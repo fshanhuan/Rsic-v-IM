@@ -3,10 +3,66 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列“未做”，避免把 SKIP 当成 PASS。
 
+## [v0.2.0] - 2026-11-29
+
+第二轮功能集落地：**22 项档案判据里 19 项在 EES-331 真板上 PASS**，其余 3 项各有明确理由
+（#4/#6 是 SPEC §3 契约黑名单，#15 在本硬件上物理不成立）。固件 **21 条命令**、host 自测
+**223 项**；位流 `core_e4`（4,045,691 B，WNS 2.324 / WHS 0.028 / 0 failing）；
+七份真板夹具（`diag/fixtures/`）全部 0 FAIL；`offline_gate` **21 项**、
+`test_raw_replay` 32 项、`gui_smoke` 67 项。
+交付报告见 [`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)。
+
+### 新增
+- `AWG <hz> [amp] [off] [shape]`：DDS 波形发生器（`0-3` / `sin` / `tri` / `sq` / `saw`）。
+- `BODE [points]`：扫 AWG->FFT 的幅频点，默认 12 点。
+- `RVLOAD`：写 IROM 并启动 RV 软核。
+- `FEATX`：软核 10 项帧内特征与 ARM 逐项比对（打 mismatch）。
+- 软核桥：`idx55 FEATVER` / `idx56 PLSEQ` / `idx57 RV_MAGIC` / `idx60..63` IROM 写窗口
+  （加两层安全门）。
+- `PROD 2` 真块门控：`STAT blk=` 影子不再被综合钉 0，`#21` 用真帧证明门控确实生效。
+- DAC 13 根引脚真正接出去：`board/dac0832.sv` 的引脚表落到 `fpga/dac_pins.xdc`。
+
+### 变更
+- `STAT` 尾部追加 `duty/gap/alm/almn/pst/cnt64h/cnt64l/blk/rv/plseq/featver`
+  （只追加、老字段顺序不动）。
+- `BODE` 的 `a=` 改成**时域峰峰值**（原来是 128 点 FFT 幅度，909 Hz bin 上纯泄漏，
+  实测非单调 43792…654）。
+- `AWG` 上限收到 `hz < fs/2`。
+- 命令表 16 -> 21；host 自测 -> 223 项；`offline_gate` -> 21 项。
+
+### 修复
+- **模拟前端从来没接上**：`board_top_ps_rec.sv` 把 `xadc_sampler` 的 `.ch0/.ch1` 硬接
+  `7'h00`、`INIT_48=0x0100`、`VAUXP/VAUXN=16'b0`，采到的是 XADC 片内温度 41.8 °C
+  （`mean=2561`），`CH`（idx39）写了也不生效；现在改走 XADC Wizard 的 `VAUXP11` 单通道
+  （AD11 = J5-9/10 = A18/A19）。
+- **`xadc_sampler.blk` 漏接**：`board_top_ps_rec.sv` 里 core_d1 的例化漏了 `.blk(adc_blk)`，
+  `PROD 2` 的块门控被综合钉 0（Vivado 只给一行 `[Synth 8-7071]` WARNING），位流照出、
+  判据假绿；补上 `.blk`，并加 `sim/check_ports.py` 静态查例化端口。
+- **A18/A19 与 13 根 DAC 脚同 bank 35、VCCO 冲突**：模拟脚不设 IOSTANDARD 会落
+  LVCMOS18，与 DAC 的 LVCMOS33 撞 `DRC BIVC-1`；`fpga/dac_pins.xdc` 里给
+  `Vaux11_0_v_p/Vaux11_0_v_n`（core_e1 时代叫 `adc_p11/adc_n11`）也约束
+  `IOSTANDARD LVCMOS33`。
+- **IBUF 夹在 IP 内部会切断模拟通路**（顶层 IBUF 无害）：core_e1 的 `adc_p11_IBUF_inst`
+  把 `VAUXP[11]` 顶到数字侧，采样恒 0；改用 XADC Wizard 的 `Vaux11` 接口，`VAUXP/VAUXN`
+  直接连模块边界端口，中间不放任何 buffer。
+- **XADC Wizard 的 `CONFIG.SINGLE_CHANNEL_SELECTION` 默认 `TEMPERATURE`**：生成的
+  `soc_min_xadc_0_0.v` 里没有 `vauxp11` 端口（`Synth 8-11365`）；
+  `fpga/build_min.tcl` 改成 `CONFIG.SINGLE_CHANNEL_SELECTION {VAUXP11_VAUXN11}`。
+- **`ps_ctrl.HOLD` 复位为 1 且无人清**：软核 CPU 一直在复位里，`plseq`/magic 从未可观测；
+  `board/ps_ctrl.sv` 加 `HOLD_INIT` 参数、`board_top_ps_rec` 传 `PS_HOLD_INIT=0`。
+
+### 未做
+- `#4 CALFS` / `#6 WIFI`：SPEC §3 契约黑名单，永远不做。
+- `#15 幅频滚降`：本硬件上物理不成立（环路 DAC->分压->XADC 直连、没有模拟低通，
+  实测 100 Hz…20 kHz 峰峰值 3174…3191 完全平）。
+- 交互式命令通道（PS UART1 RX）：命令仍只能 boot-script 预置。
+- 三通道扫描 `{AD11, AD10, AD2}`：现在只开 AD11。
+
 ## [v0.1.2] - 2026-11-29
 
 把 v1 从“真板能跑通”推到“换台机器也能复现、采集能力全量验收”：P0 可复现性收尾、
-P1 采集能力上板验收、P2 交互通道调研。交付报告见 [`docs/交付_v0.1.2.md`](docs/交付_v0.1.2.md)。
+P1 采集能力上板验收、P2 交互通道调研。交付报告见
+[`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)（`v0.1.2` 的原文见 git 历史）。
 
 ### 修复
 - **AXI 一访问就无响应的根因**：`fpga/build_min.tcl` 里 PS7 的 `C_AUX_RESET_HIGH` 由 `1`
@@ -66,7 +122,7 @@ P1 采集能力上板验收、P2 交互通道调研。交付报告见 [`docs/交
 ## [v0.1.1] - 2026-11-29
 
 **首次在 EES-331 真板上把 v1 采集链跑通**，并用原始抓包留下可复现的证据。
-当时的交付报告是 `docs/交付_v0.1.1.md`，已被 `docs/交付_v0.1.2.md` 取代。
+当时的交付报告是 `docs/交付_v0.1.1.md`，已被 `docs/交付_v0.2.0.md` 取代。
 
 ### 新增
 - 真板上电全链路：banner `# BOOT scope_v1 fw=0.1.1 bit=b0 xdc=v1` →
