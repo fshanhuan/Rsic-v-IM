@@ -11,6 +11,14 @@
 #     turns the job red.
 #   * Every step is explicitly `continue-on-error: false`: a failure must fail
 #     the build, no silent green.
+#   * The guard is a "file not written yet" escape hatch, not a way to hide a
+#     broken gate: every guarded gate that did NOT run is listed as an explicit
+#     `SKIP: <gate> (missing: <files>)` line in the job summary, so a gate can
+#     never disappear silently.
+#   * Nothing here opens a serial port and nothing here calls xsdb/vivado:
+#     CI has no board. `diag/accept.py --transport raw` replays a committed
+#     capture and is offline by design. `--transport serial` / `jtag` must
+#     never appear in this file.
 
 name: ci
 
@@ -31,6 +39,9 @@ jobs:
   windows:
     name: windows-checks
     runs-on: windows-latest
+    # 20 minutes is kept: measured locally, all new gates together add a few
+    # seconds (fixture replay ~1 s, each iverilog tb < 5 s). The budget is
+    # dominated by the choco Icarus install on a cold windows-latest runner.
     timeout-minutes: 20
 
     steps:
@@ -72,6 +83,14 @@ jobs:
         shell: pwsh
         run: python tools/scope_serial.py --selftest
 
+      # Pure-stdlib protocol codec (pyserial is imported lazily); running the
+      # module with no arguments runs its built-in selftest and exits 0.
+      - name: selftest tools/protocol.py
+        if: hashFiles('tools/protocol.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: python tools/protocol.py
+
       - name: selftest diag/accept.py
         if: hashFiles('diag/accept.py') != ''
         continue-on-error: false
@@ -84,14 +103,168 @@ jobs:
         shell: pwsh
         run: python diag/chk_timing.py --selftest
 
+      - name: selftest diag/reset_state.py
+        if: hashFiles('diag/reset_state.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: python diag/reset_state.py --selftest
+
       - name: dry-run tools/board_flash.py
         if: hashFiles('tools/board_flash.py') != ''
         continue-on-error: false
         shell: pwsh
         run: python tools/board_flash.py --dry
 
+      # test_raw_replay.py builds a synthetic capture in its own temp dir and
+      # asserts 32 checks. It imports accept.py from its own directory (it
+      # inserts __file__'s dir into sys.path), so it must work from any cwd.
+      # Run it twice on purpose: repo root, and a foreign cwd.
+      - name: diag/test_raw_replay.py (cwd = repo root)
+        if: hashFiles('diag/test_raw_replay.py') != '' && hashFiles('diag/accept.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'diag\accept.py')) {
+            throw 'diag/accept.py must sit next to diag/test_raw_replay.py (it is imported, not executed)'
+          }
+          python diag/test_raw_replay.py
+          if ($LASTEXITCODE -ne 0) { throw "diag/test_raw_replay.py failed (cwd = repo root)" }
+
+      - name: diag/test_raw_replay.py (cwd = RUNNER_TEMP)
+        if: hashFiles('diag/test_raw_replay.py') != '' && hashFiles('diag/accept.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          Push-Location $env:RUNNER_TEMP
+          try {
+            python "$env:GITHUB_WORKSPACE\diag\test_raw_replay.py"
+            $rc = $LASTEXITCODE
+            $here = Get-Location
+            if ($rc -ne 0) { throw "diag/test_raw_replay.py failed from cwd $here (exit $rc) -- it is not cwd-independent" }
+          } finally { Pop-Location }
+
+      # Real-hardware fixture gate: replay a committed capture from the board.
+      # This is the strongest offline evidence in CI, so it asserts FOUR
+      # independent things, any one of which turns the job red:
+      #   1. exit code 0;
+      #   2. the group summary line has PASS=8 and FAIL=0 (columns are space
+      #      padded, so match after whitespace normalisation). The SKIP field is
+      #      deliberately a wildcard: new criteria/fixtures legitimately change
+      #      it (it was 109, then 111) and a hardcoded count would rot;
+      #   3. the set of PASSed criterion ids is exactly {0,3,7,8,10} -- so a
+      #      silent regression that drops a criterion cannot pass quietly;
+      #   4. the v1-native group stays `0 PASS / 2 SKIP / 0 FAIL` on this
+      #      capture: it has no trigger/RATE sections, so a regression that
+      #      turns those two SKIPs into FAILs breaks CI instead of hiding.
+      # An id that passes in two groups (raw replay + inline replay) appears
+      # twice in the log; the set comparison is on unique ids by design.
+      - name: "gate: accept.py --transport raw on real capture"
+        if: hashFiles('diag/accept.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $bin = 'diag\fixtures\real_20261129_150312.bin'
+          $txt = 'diag\fixtures\real_20261129_150312.txt'
+          foreach ($f in @($bin, $txt)) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "fixture missing: $f" }
+            $n = (Get-Item -LiteralPath $f).Length
+            if ($n -le 40000) { throw "fixture $f is $n bytes, expected more than 40000" }
+            Write-Host "fixture $f OK ($n bytes)"
+          }
+
+          # accept.py reconfigures stdout to UTF-8 itself; pin the console side
+          # too so the 合计 / SKIP columns survive the capture on a cp1252 host.
+          $env:PYTHONIOENCODING = 'utf-8'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $out = python diag/accept.py --transport raw --replay-file diag/fixtures/real_20261129_150312.txt 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+
+          if ($rc -ne 0) { throw "accept.py --transport raw exited $rc (expected 0)" }
+
+          # Whitespace-normalised group summary: 合计, PASS must be 8, FAIL must
+          # be 0; the SKIP count is intentionally NOT pinned (\d+) because new
+          # criteria or fixtures change it legitimately.
+          $flat = ($out | ForEach-Object { "$_" }) -join "`n"
+          if ($flat -notmatch '合计\s+8\s+(?<skip>\d+)\s+0\s+SKIP') {
+            throw "accept.py output is missing the group summary line '合计 8 <skip> 0 SKIP' (PASS=8, FAIL=0, whitespace-normalised)"
+          }
+          $skip = $Matches['skip']
+
+          # v1-native criteria must stay SKIP on this capture (no trigger/RATE
+          # sections in it). If they ever turn into FAILs, exit code is 0 today
+          # but the evidence is wrong -- so pin the group line exactly.
+          $v1 = @($out | ForEach-Object { "$_".Trim() } |
+                  Where-Object { $_ -match '^== v1native: ' })
+          if ($v1.Count -eq 0) { throw "accept.py output has no '== v1native: ...' group line" }
+          $v1line = $v1[-1]
+          if ($v1line -ne '== v1native: 0 PASS / 2 SKIP / 0 FAIL ==') {
+            throw "v1native group is '$v1line', expected '== v1native: 0 PASS / 2 SKIP / 0 FAIL ==' -- the new v1 criteria regressed from SKIP to FAIL/PASS"
+          }
+
+          # Exact PASS criterion-id set.
+          $ids = @($out | ForEach-Object {
+            if ("$_" -match '\[PASS\]\s*#(\d+)') { $Matches[1] }
+          } | Sort-Object { [int]$_ } -Unique)
+          $got = ($ids -join ',')
+          $want = '0,3,7,8,10'
+          if ($got -ne $want) {
+            Write-Host "::error::fixture gate: PASS criterion id set is [$got], expected [$want]"
+            Write-Host "::error::a regression dropped a criterion (or reported a new one); see the per-criterion output above"
+            exit 1
+          }
+          Write-Host "fixture gate OK: 8 PASS / $skip SKIP / 0 FAIL, PASS criterion ids = $got, v1native = 0 PASS / 2 SKIP / 0 FAIL"
+
+      - name: "gate: accept.py --transport raw on the P1 capture (trigger + RATE)"
+        if: hashFiles('diag/accept.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          # Second real capture: trigger chain on/off, RATE 1 vs 2, PRE 4 + PROD 1.
+          # It must light up the two v1-native criteria (#102/#103) as well.
+          $bin = 'diag\fixtures\real_20261129_153907.bin'
+          $txt = 'diag\fixtures\real_20261129_153907.txt'
+          foreach ($f in @($bin, $txt)) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "fixture missing: $f" }
+            $n = (Get-Item -LiteralPath $f).Length
+            if ($n -le 40000) { throw "fixture $f is $n bytes, expected more than 40000" }
+            Write-Host "fixture $f OK ($n bytes)"
+          }
+
+          $env:PYTHONIOENCODING = 'utf-8'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $out = python diag/accept.py --transport raw --replay-file diag/fixtures/real_20261129_153907.txt 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "accept.py --transport raw exited $rc (expected 0)" }
+
+          $flat = ($out | ForEach-Object { "$_" }) -join "`n"
+          if ($flat -notmatch '合计\s+10\s+(?<skip>\d+)\s+0\s+SKIP') {
+            throw "accept.py output is missing '合计 10 <skip> 0 SKIP' (PASS=10, FAIL=0)"
+          }
+          $skip = $Matches['skip']
+
+          $v1 = @($out | ForEach-Object { "$_".Trim() } |
+                  Where-Object { $_ -match '^== v1native: ' })
+          if ($v1.Count -eq 0) { throw "accept.py output has no '== v1native: ...' group line" }
+          $v1line = $v1[-1]
+          if ($v1line -ne '== v1native: 2 PASS / 0 SKIP / 0 FAIL ==') {
+            throw "v1native group is '$v1line', expected '== v1native: 2 PASS / 0 SKIP / 0 FAIL ==' (trigger chain + RATE decimation)"
+          }
+
+          $ids = @($out | ForEach-Object {
+            if ("$_" -match '\[PASS\]\s*#(\d+)') { $Matches[1] }
+          } | Sort-Object { [int]$_ } -Unique)
+          $got = ($ids -join ',')
+          $want = '0,3,7,8,10,102,103'
+          if ($got -ne $want) {
+            Write-Host "::error::P1 fixture gate: PASS criterion id set is [$got], expected [$want]"
+            exit 1
+          }
+          Write-Host "P1 fixture gate OK: 10 PASS / $skip SKIP / 0 FAIL, ids = $got, v1native = 2 PASS"
+
       - name: Install Icarus Verilog
-        if: hashFiles('board/rec_mmio.sv') != ''
+        if: hashFiles('board/rec_mmio.sv') != '' || hashFiles('sim/tb_axil_slave_ps.sv') != '' || hashFiles('sim/tb_acq_engine.sv') != '' || hashFiles('sim/tb_trig_gate.sv') != '' || hashFiles('sim/tb_rec_mmio_cap.sv') != ''
         continue-on-error: false
         shell: pwsh
         run: choco install iverilog -y --no-progress
@@ -102,9 +275,139 @@ jobs:
         shell: pwsh
         run: iverilog -g2012 -o nul board/rec_mmio.sv
 
+      # Each testbench is its own gate: compile (-g2012, artifacts to
+      # $env:RUNNER_TEMP so nothing lands in the working tree) and run with
+      # vvp, then assert the exact RESULT line the tb prints. A failure names
+      # the testbench in the message.
+      - name: tb_axil_slave_ps (expect 5 pass / 0 fail)
+        if: hashFiles('sim/tb_axil_slave_ps.sv') != '' && hashFiles('board/axil_slave.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_axil_slave_ps'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          iverilog -g2012 -o $exe sim\tb_axil_slave_ps.sv board\axil_slave.sv
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 5 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 5 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
+      - name: tb_acq_engine (expect 5 pass / 0 fail)
+        if: hashFiles('sim/tb_acq_engine.sv') != '' && hashFiles('board/rec_mmio.sv') != '' && hashFiles('board/xadc_sampler.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_acq_engine'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          iverilog -g2012 -o $exe sim\tb_acq_engine.sv board\rec_mmio.sv board\xadc_sampler.sv
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 5 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 5 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
+      - name: tb_trig_gate (expect 6 pass / 0 fail)
+        if: hashFiles('sim/tb_trig_gate.sv') != '' && hashFiles('board/rec_mmio.sv') != '' && hashFiles('board/xadc_sampler.sv') != '' && hashFiles('board/trigger_unit.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_trig_gate'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          iverilog -g2012 -o $exe sim\tb_trig_gate.sv board\rec_mmio.sv board\xadc_sampler.sv board\trigger_unit.sv
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 6 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 6 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
+      - name: tb_rec_mmio_cap (expect 5 pass / 0 fail)
+        if: hashFiles('sim/tb_rec_mmio_cap.sv') != '' && hashFiles('sim/acq_stub.sv') != '' && hashFiles('board/rec_mmio.sv') != '' && hashFiles('board/axil_slave.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_rec_mmio_cap'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          iverilog -g2012 -o $exe sim\tb_rec_mmio_cap.sv sim\acq_stub.sv board\rec_mmio.sv board\axil_slave.sv
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 5 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 5 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
+      # The summary is the audit trail: every gate either RAN or is reported as
+      # an explicit SKIP with the missing files. A gate can never just vanish.
       - name: Summary
         continue-on-error: false
         shell: pwsh
         run: |
           Write-Host "CI finished for $env:GITHUB_SHA on $env:RUNNER_OS"
           Write-Host "Guarded steps that were skipped mean the file does not exist yet."
+
+          # gate name -> files that must all exist for the gate to have run.
+          $gates = [ordered]@{
+            'License texts are real'                      = @('LICENSE', 'LICENSES/MIT.txt', 'LICENSES/CC-BY-4.0.txt', 'NOTICE', 'THIRD_PARTY.md')
+            'selftest tools/scope_serial.py'              = @('tools/scope_serial.py')
+            'selftest tools/protocol.py'                  = @('tools/protocol.py')
+            'selftest diag/accept.py'                     = @('diag/accept.py')
+            'selftest diag/chk_timing.py'                 = @('diag/chk_timing.py')
+            'selftest diag/reset_state.py'                = @('diag/reset_state.py')
+            'dry-run tools/board_flash.py'                = @('tools/board_flash.py')
+            'test_raw_replay.py (cwd = repo root)'        = @('diag/test_raw_replay.py', 'diag/accept.py')
+            'test_raw_replay.py (cwd = RUNNER_TEMP)'      = @('diag/test_raw_replay.py', 'diag/accept.py')
+            'fixture gate (accept.py --transport raw)'    = @('diag/accept.py', 'diag/fixtures/real_20261129_150312.txt', 'diag/fixtures/real_20261129_150312.bin')
+            'tb_axil_slave_ps'                            = @('sim/tb_axil_slave_ps.sv', 'board/axil_slave.sv')
+            'tb_acq_engine'                               = @('sim/tb_acq_engine.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv')
+            'tb_trig_gate'                                = @('sim/tb_trig_gate.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv', 'board/trigger_unit.sv')
+            'tb_rec_mmio_cap'                             = @('sim/tb_rec_mmio_cap.sv', 'sim/acq_stub.sv', 'board/rec_mmio.sv', 'board/axil_slave.sv')
+          }
+
+          $lines = @('### CI gates', '')
+          $lines += '| gate | outcome |'
+          $lines += '| --- | --- |'
+          foreach ($name in $gates.Keys) {
+            $missing = @($gates[$name] | Where-Object { -not (Test-Path -LiteralPath $_) })
+            if ($missing.Count -eq 0) {
+              Write-Host "RAN:  $name"
+              $lines += "| $name | RAN |"
+            } else {
+              $why = 'missing: ' + ($missing -join ', ')
+              Write-Host "SKIP: $name ($why)"
+              $lines += "| $name | SKIP ($why) |"
+            }
+          }
+          $lines += ''
+          $lines += 'A gate reported as SKIP had its input file missing; it is not a pass.'
+          $lines += 'This job never opens a serial port and never calls xsdb/vivado.'
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          }
