@@ -257,3 +257,18 @@ v1 只保留 SPEC §3 的 14 条命令，`DDS`/`DACW` 都不在了、`AWG` 虽�
    的口径（不信仪表读数，见 §5 那条经验），届时直接用。
 6. **`fake` 传输不证明硬件**：它证明的是"帧格式、CRC、判定规则、复位流程、报告格式"没问题
    （`--selftest` 还会注入坏帧证明判据真的会红）。上板结论必须由 `--transport serial` 给出。
+
+## 8. 离线重放 `--transport replay`（2026-11-29 新增）
+
+板子不在手边时，用已经抓下来的会话日志把判据重跑一遍：
+
+```
+<python> diag\accept.py --transport replay --replay-file artifacts\logs\firstlight_XXXX.txt
+```
+
+- 日志来源：`tools/probe.py --log`、`post_power.py --phase all`（两者格式相同：banner + 若干 `[命令]` 小节）。
+- **日志里没记录的命令会判 SKIP**（`ReplayTransport.send` 抛 `SkipCheck`），不会误判成 FAIL。
+- CSV 帧（`CAP <seq> <n> v0,...`）会被重新编码成二进制帧喂给 `read_frames`，所以帧类判据也能跑。
+- **诚实性**：`replay` 的 PASS 只证明"这份日志通过了这套判据"，不等于板子现在通过；输出里的 `传输` 行会写明 `replay（离线重放 xxx）`。
+- 自检用的一份"理想首光"样例在 `artifacts/logs/firstlight_fixture.txt`（由 `D:\work\probe\make_fixture.py` 生成），
+  跑出来是 **3 PASS / 114 SKIP / 0 FAIL**（触发/波形/软核类因 v1 无对应功能而 SKIP）。

@@ -521,7 +521,101 @@ def _scratch_dir():
     return d
 
 
-def get_transport(kind, port=None):
+class ReplayTransport(Transport):
+    """离线重放：把 `tools/probe.py --log` / `post_power.py --phase all` 抓到的会话当成一台"设备"。
+
+    用途：**板子不在手边时**把已经抓下来的真实会话重新判一遍（改判据/改解析后不必再上板）。
+    它只回放抓到的内容：日志里没有的命令返回空串（判据会按 SKIP 处理），CSV 帧会被重新编码成
+    二进制帧喂给 read_frames，所以帧类判据也能跑。
+
+    诚实性：`--transport replay` 的 PASS 只证明"这份日志通过了这套判据"，
+    **不是**"板子现在通过"——README 与 print_header 里都会写明。
+    """
+
+    name = "replay"
+    supports_frames = True
+
+    SEC = re.compile(r"^\[([^\]]+)\]$")
+
+    def __init__(self, path):
+        if not path or not os.path.exists(path):
+            raise TransportError("replay 传输需要 --replay-file <日志路径>")
+        self.path = path
+        self.sections = {}
+        self.cursors = {}
+        self.frames_done = {}
+        cur = "__banner__"
+        self.sections[cur] = []
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.rstrip("\r\n")
+                m = self.SEC.match(line.strip())
+                if m:
+                    cur = m.group(1).strip().upper()
+                    self.sections.setdefault(cur, [])
+                    continue
+                self.sections[cur].append(line)
+        for k in self.sections:
+            self.cursors[k] = 0
+            self.frames_done[k] = 0
+
+    def _lines(self, cmd):
+        return self.sections.get(cmd.strip().upper(), [])
+
+    def send(self, cmd):
+        key = cmd.strip().upper()
+        if key not in self.sections:
+            # 这份日志里根本没记录过这条命令 ⇒ 判据无法判定（不是 FAIL）。
+            raise SkipCheck("replay 日志里没有 %r 的记录（抓日志时没发过这条命令）" % cmd.strip())
+        lines = self._lines(key)
+        i = self.cursors.get(key, 0)
+        while i < len(lines):
+            ln = lines[i].strip()
+            i += 1
+            if ln.startswith("#"):
+                self.cursors[key] = i
+                return ln
+        self.cursors[key] = i
+        return ""
+
+    def read_frames(self, count, timeout=5.0):
+        """把该小节里的 CAP CSV 行重新编成二进制帧，返回 scan_frames 的结果。"""
+        key = None
+        for k in ("CAP", "PRE"):
+            if self.sections.get(k):
+                key = k
+                break
+        if key is None:
+            return []
+        lines = self.sections[key]
+        start = self.frames_done[key]
+        buf = b""
+        got = 0
+        i = start
+        while i < len(lines) and got < max(count, 0):
+            ln = lines[i].strip()
+            i += 1
+            if not ln.upper().startswith("CAP "):
+                continue
+            try:
+                toks = ln.split()
+                seq = int(toks[1])
+                vals = [int(x) for x in toks[3].split(",")] if len(toks) > 3 else []
+            except (IndexError, ValueError):
+                continue
+            body = bytes([FRAME_VER]) + struct.pack("<IHB", seq, len(vals), 0) + bytes([0x00]) + \
+                b"".join(struct.pack("<H", v & 0xFFFF) for v in vals)
+            buf += SOF + body + struct.pack("<H", crc16_ccitt(body))
+            got += 1
+        self.frames_done[key] = i
+        frames, _errors, _off = scan_frames(buf, want=got)
+        return frames
+
+    def describe(self):
+        return "replay（离线重放 %s）" % os.path.basename(self.path)
+
+
+def get_transport(kind, port=None, replay_file=None):
     """按名字造传输；fake 可离线跑，serial/jtag 缺依赖或缺板时抛 TransportError。"""
     kind = (kind or "fake").lower()
     if kind == "fake":
@@ -530,7 +624,9 @@ def get_transport(kind, port=None):
         return SerialTransport(port)
     if kind == "jtag":
         return JtagTransport(port)
-    raise TransportError("未知传输 %r（只有 fake / serial / jtag）" % kind)
+    if kind == "replay":
+        return ReplayTransport(replay_file)
+    raise TransportError("未知传输 %r（只有 fake / serial / jtag / replay）" % kind)
 
 
 # ---------------------------------------------------------------------------
@@ -1270,9 +1366,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="accept.py",
         description="v1 门禁：9 套回归 + 22 项内联判据（判据原文来自 03_验收清单_P0-P5_重建.md）")
-    parser.add_argument("--transport", choices=("fake", "serial", "jtag"), default=None,
+    parser.add_argument("--transport", choices=("fake", "serial", "jtag", "replay"), default=None,
                         help="传输（默认 fake：离线自检用；上板用 serial/jtag）")
     parser.add_argument("--port", default=None, help="串口（如 COM13）；位置参数也接受")
+    parser.add_argument("--replay-file", dest="replay_file", default=None,
+                        help="--transport replay 的会话日志（probe.py --log 或 post_power --phase all 的产物）")
     parser.add_argument("port_positional", nargs="?", default=None, help="兼容 accept.py --all COM13 的写法")
     parser.add_argument("--all", action="store_true", help="兼容旧用法（= 跑全部，默认就是全部）")
     parser.add_argument("--profile", choices=("v1", "legacy"), default="v1",
@@ -1295,7 +1393,7 @@ def main(argv=None):
         if kind == "fake" and args.fault:
             transport = FakeTransport(faults=args.fault)
         else:
-            transport = get_transport(kind, port)
+            transport = get_transport(kind, port, args.replay_file)
     except TransportError as exc:
         print("错误：%s" % exc, file=sys.stderr)
         return 2
