@@ -22,13 +22,27 @@
  *   0xB0 / idx44  触发控制        WO  bit0 en bit1 clear bit3:2 mode
  *   0xB4 / idx45  触发状态        RO  bit0 fired bit1 above
  *   0xB8 / idx46  触发计数        RO  32 位
+ *   0xBC / idx47  PRE_DEPTH       RW  [9:0] 预留深度（★占位：v1 不做真预触发搬移）
+ *   0xC0 / idx48  RATE_DIV        RW  [8:0] 抽取比 1..256（写 0 当 1），fs = fclk/312/R
+ *   0xC4 / idx49  FRAME_NS        RW  [10:0] 帧长 16..1024（越界钳位）
+ *   0xC8 / idx50  GCTL            RW  写：bit0 RUN bit1 STOP bit2 RESET(单拍) bit3 ARM
+ *                                     读：bit0 run bit1 armed bit2 trig_wait
+ *   0xD8 / idx54  FRAME_ST        RO  {frame_cnt[15:0], sticky, 4'b0, frame_pos[10:0]}
+ *                                     边界脉冲的粘滞位 + 帧计数/帧内位置（v1 新增只读）
  *   0xE8 / idx58  单次同步读对    RO  {8'b0, dac_byte_eff, adc_last[7:0]}
  *   0xD0 / idx52  SYS_ID    ※v1 新增  RO  32'h5343_4F50 魔术
  *   0xD4 / idx53  SYS_VER   ※v1 新增  RO  {fw_major, fw_minor, bit_build, xdc_ver}
  *
+ * ★ 2026-11-29：idx47..50 从"仅占号"变成**真有 RTL**（v1 采集引擎的寄存器面）：
+ *   47/48/49 是纯配置影子（这里存，采样器用）；50 是命令/状态（单拍动作）；
+ *   54 是只读状态（帧边界粘滞位 + frame_cnt/frame_pos）。
+ *   ★ 读回：CSV 上 47/48/49 标 readback=N，本版**给它们加了读回**（调试必需，
+ *     固件还没用它们，所以不影响任何在跑的软件）；50 按 SPEC 读回 run/armed/trig_wait。
+ *   ★ 新增端口 adc_run / adc_rate_div / adc_frame_ns / adc_acq_reset 给采样器，
+ *     adc_frame_stb / adc_frame_cnt / adc_frame_pos 从采样器回来。
+ *
  * v1 已占号、但 RTL 本版未接（需在板级新增端口，见 docs/寄存器表_v1.md §5）：
- *   idx22 波形发生器 / idx51 REC_DDS / idx47 预触发深度 / idx48 采样率分频
- *   idx49 帧长 / idx50 全局控制 / idx60..63 IROM 写窗口
+ *   idx22 波形发生器 / idx51 REC_DDS / idx60..63 IROM 写窗口
  *   警告：写这些 idx 在本文件里**没有任何效力**（读恒 0、写丢弃），
  *        固件/上位机必须先用 idx52 魔术判"寄存器窗口是否为本版"。
  *
@@ -101,6 +115,18 @@ module rec_mmio (
     input  wire         adc_full,
     input  wire         adc_ovf,
     input  wire  [31:0] adc_cnt,
+
+    /* ---- v1 采集引擎（2026-11-29）：idx47..50 的寄存器面 ----
+     * 前 4 根送 xadc_sampler（抽取比/帧长/RUN 闸门/RESET 单拍）；
+     * 后 3 根从采样器回来，进 idx54 FRAME_ST（帧边界粘滞位 + 帧计数/帧内位置）。
+     * ★ 这些是**板级内部边带**，不改变 AXI 从口的端口形状。 */
+    output logic        adc_run,        // GCTL.run：1 = 允许写 FIFO
+    output logic [8:0]  adc_rate_div,   // idx48 RATE_DIV：1..256（0 当 1）
+    output logic [10:0] adc_frame_ns,   // idx49 FRAME_NS：16..1024
+    output logic        adc_acq_reset,  // GCTL.RESET：单拍清 FIFO+计数
+    input  wire         adc_frame_stb,  // 采样器：每收满 NS 个样本一拍
+    input  wire  [15:0] adc_frame_cnt,  // 采样器：已完成帧数
+    input  wire  [10:0] adc_frame_pos,  // 采样器：当前帧内位置
 
     /* ---- S4：触发单元配置与结果 ---- */
     output logic [15:0] trig_th,
@@ -226,6 +252,107 @@ module rec_mmio (
     assign adc_ch1      = adc_ch1_r;
     assign adc_ch1_en   = adc_ch1_en_r;
 
+    /* ------------------ v1 采集引擎寄存器：idx47/48/49/50/54 ------------------
+     * 本块只做"存配置 + 出单拍命令 + 收状态"，抽点/写闸门/帧边界全部在
+     * xadc_sampler 里（见该文件头"v1 采集引擎"）。所以这里**不碰数据通路**，
+     * ADC 的 DRP 序列一个节拍都不受影响。
+     *
+     * ★ idx47 PRE_DEPTH 的**占位语义**（v1 明确不做）：
+     *   只把"预留深度"记下来并给出状态位 bit10 = PRE_OK（pre_depth <= frame_ns，
+     *   即"这辈预留深度放得进一帧"）。**不**做真正的预触发搬移：不把触发前的
+     *   样本从 FIFO 搬到别处、不把 FIFO 分段、不因预触发而丢样本。
+     *   将来做真预触发时，PRE_DEPTH 就是"触发点前面留多少个样本"的配置。
+     *   固件不要拿它当"已经能预触发"的判据，只能当配置影子。
+     *
+     * ★ idx50 GCTL 是"写 1 动作 / 读状态"的双视图（与固件 GCTL_* 宏一致）：
+     *   写 bit0=RUN bit1=STOP bit2=RESET(单拍) bit3=ARM；
+     *   读 bit0=run bit1=armed bit2=trig_wait。
+     *   ★ 复位值 = **RUN=1（自由采样）**，不是 CSV 建议的 0：
+     *     这是本版唯一一处"不按 CSV 建议复位值"的地方，理由是**不破坏既有固件流程** ——
+     *     固件 `state_defaults()` 里 `g_run=1`，但只有 `PROD 1/2` 才写 GCTL_RUN；
+     *     `CAP`/`PRE` 上电后直接排 FIFO，从不先写 RUN。若复位改成 0，`CAP` 会立刻
+     *     `fifo_timeout`（FIFO 永远空），而 STAT 的 run= 读的是影子，界面还会显示
+     *     run=1 —— 看起来像硬件坏了。docs/寄存器表_v1.md §3 明说 47..50 的语义/复位值
+     *     是"建议"，这里按兼容性定 1；要"上电即停"就把下面这行改回 1'b0（一处）。
+     *   ★ ADC 转换本身不受 RUN 影响，所以 run=0 时 STAT 的 fshw 照样能测。
+     * ---------------------------------------------------------------------- */
+    logic [ 9:0] pre_depth_r;
+    logic [ 8:0] rate_div_r;
+    logic [10:0] frame_ns_r;
+    logic        gctl_run_r, gctl_armed_r, gctl_wait_r, acq_reset_r;
+    logic        frame_lat_r;
+    wire         pre_ok = (pre_depth_r <= frame_ns_r);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            pre_depth_r  <= 10'd0;
+            rate_div_r   <= 9'd1;        // fs = fclk/312
+            frame_ns_r   <= 11'd1024;    // 默认一整帧 1024 点
+            gctl_run_r   <= 1'b1;        // 自由采样上电（见上面 §GCTL 的取舍说明）
+            gctl_armed_r <= 1'b0;
+            gctl_wait_r  <= 1'b0;
+            acq_reset_r  <= 1'b0;
+            frame_lat_r  <= 1'b0;
+        end else begin
+            acq_reset_r <= 1'b0;         // 单拍，默认清
+            if (adc_frame_stb) frame_lat_r <= 1'b1;   // 帧边界粘滞位
+
+            if (we) begin
+                case (idx)
+                    6'd47: pre_depth_r <= wdata[9:0];    // 0..1023，占位记录
+                    6'd48: begin
+                        /* 1..256；写 0 当 1；超过 256 钳到 256（9 位能装 511） */
+                        if      (wdata[8:0] == 9'd0)   rate_div_r <= 9'd1;
+                        else if (wdata[8:0] > 9'd256)  rate_div_r <= 9'd256;
+                        else                           rate_div_r <= wdata[8:0];
+                    end
+                    6'd49: begin
+                        /* 16..1024；越界钳位（11 位能装 2047） */
+                        if      (wdata[10:0] < 11'd16)   frame_ns_r <= 11'd16;
+                        else if (wdata[10:0] > 11'd1024) frame_ns_r <= 11'd1024;
+                        else                             frame_ns_r <= wdata[10:0];
+                    end
+                    6'd50: begin
+                        /* RESET 单拍：清采集侧计数（FIFO 由采样器清）并收回 ARM；
+                         * **不改 run** —— 复位 ≠ 停，软件可以 RESET 后继续采。 */
+                        if (wdata[2]) begin
+                            acq_reset_r  <= 1'b1;
+                            frame_lat_r  <= 1'b0;
+                            gctl_armed_r <= 1'b0;
+                            gctl_wait_r  <= 1'b0;
+                        end
+                        /* STOP：停写 FIFO 并取消 ARM；与 RUN 同写时 STOP 优先 */
+                        if (wdata[1]) begin
+                            gctl_run_r   <= 1'b0;
+                            gctl_armed_r <= 1'b0;
+                            gctl_wait_r  <= 1'b0;
+                        end else if (wdata[0]) begin
+                            gctl_run_r   <= 1'b1;
+                        end
+                        /* ARM：只置"等触发"状态，**不参与写闸门**（SPEC 只要求
+                         * RUN=0 停写）。v1 板级 trig_fired 钉 0（没接触发器），
+                         * 所以 armed/trig_wait 会一直保持到 STOP/RESET；真接了
+                         * 触发源以后，trig_fired 一拍就会把它们清掉。 */
+                        if (wdata[3]) begin
+                            gctl_armed_r <= 1'b1;
+                            gctl_wait_r  <= 1'b1;
+                        end
+                    end
+                    default: ;
+                endcase
+            end else if (gctl_armed_r && trig_fired) begin
+                /* 触发到了：离开等待态 */
+                gctl_armed_r <= 1'b0;
+                gctl_wait_r  <= 1'b0;
+            end
+        end
+    end
+
+    assign adc_run       = gctl_run_r;
+    assign adc_rate_div  = rate_div_r;
+    assign adc_frame_ns  = frame_ns_r;
+    assign adc_acq_reset = acq_reset_r;
+
     /* ------------------------------ S4 触发寄存器 ------------------------------
      * 只有 th/mode/en/clear 四个位域；没有"触发窗宽/迟滞"（11-22 就没有）。
      * ---------------------------------------------------------------------- */
@@ -315,6 +442,18 @@ module rec_mmio (
             6'd41: rd_adc = {16'b0, adc_last};
             6'd45: rd_adc = {30'b0, trig_above, trig_fired};
             6'd46: rd_adc = trig_cnt;
+            /* v1 采集引擎（2026-11-29）。CSV 上 47/48/49 标 readback=N，
+             * 本版给读回是为了调试/自检；固件目前不读它们，行为不变。 */
+            6'd47: rd_adc = {16'b0, 5'b0, pre_ok, pre_depth_r};  // bit10=PRE_OK
+            6'd48: rd_adc = {23'b0, rate_div_r};
+            6'd49: rd_adc = {21'b0, frame_ns_r};
+            6'd50: rd_adc = {29'b0, gctl_wait_r, gctl_armed_r, gctl_run_r};
+            /* idx54 FRAME_ST（v1 新增只读状态，占"留号未用"的 54）：
+             *   [31:16] frame_cnt   已完成帧数
+             *   [15]    frame_lat   帧边界粘滞位（GCTL.RESET 清）
+             *   [14:11] 0
+             *   [10:0]  frame_pos   当前帧已收样本数（0..NS-1） */
+            6'd54: rd_adc = {adc_frame_cnt, frame_lat_r, 4'b0, adc_frame_pos};
             6'd58: rd_adc = {8'b0, dac_byte_eff, adc_last_b};
             default: rd_adc = 32'b0;
         endcase

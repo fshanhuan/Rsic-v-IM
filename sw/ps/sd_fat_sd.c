@@ -8,11 +8,14 @@
  *      被抽到 sw/ps/sd_record.c，**同一份代码在 PC 上也会跑**
  *      （tools/ps/host 里用 64 MB 假卡跑，所以它不是"只编译过"）。
  *
- * 样本来源：记录仪 MMIO（PS 侧 0x4001_0000，见 tools/ps/arm_drain.tcl 头注释）
- *   0x4001_008C  读一次 = 弹出一个 16 位样本（idx35）
- *   0x4001_0090  bit0 full / bit1 ovf / bit2 有数据（idx36）
- *   0x4001_0098  bit0 en / bit1 clr_ovf（idx38）
- *   0x4001_00A0  累计 ADC 样本数 adc_cnt（idx40），用来证明"抓的时候数据在动"
+ * 样本来源：记录仪 MMIO（PS 侧 0x4001_0000，见 tools/ps/arm_drain.tcl 头注释）。
+ * ★ 偏移与读写语义**只**在 sw/ps/rec_capture.h 定义一份（这里不再抄第二份）：
+ *   0x8C idx35 读 = **只窥视** FIFO 队头，弹出必须写 0x98 idx38 的 bit2；
+ *   0x90 idx36 bit2 = 有数据（**状态位**）；0x94 idx37 是深度**数值**，不能当状态字；
+ *   0xA0 idx40 = 累计**转换次数**（每次转换 +1，FIFO 满也照样涨）。
+ *   2026-11-29 之前这里抄的是"读 0x8C 就弹出一个"和"0x94 bit2 = 有数据"，
+ *   两条都是错的：前者让 1024 个样本全是同一个值，后者在 level=1024 时把满 FIFO
+ *   判成空。两处都已收敛到 rec_capture.h（同一份代码在 PC 上也有测试）。
  * 注意：这组地址要求 PL 烧的是带记录仪 MMIO 的位流（如 board_top_ps_rec_S5.bit）。
  *       如果 PL 没配对，读 MMIO 会触发 AXI 解码错误 -> 数据中止，异常处理器会打印
  *       "*** CPU FAULT type=3 DFSR=... DFAR=0x40010090 ***"，而不是假装采到了数据。
@@ -29,10 +32,6 @@
 #include "sleep.h"
 
 #define REC_MMIO     0x40010000U
-#define REC_DATA     (REC_MMIO + 0x8CU)
-#define REC_ST       (REC_MMIO + 0x90U)
-#define REC_CTL      (REC_MMIO + 0x98U)
-#define REC_CNT      (REC_MMIO + 0xA0U)
 
 #define CSV_BUF      0x00020000U      /* link_ps_sd.ld 预留的 16 KB */
 #define CSV_CAP      0x00004000U

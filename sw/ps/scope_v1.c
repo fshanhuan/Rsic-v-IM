@@ -205,12 +205,29 @@ static int parse_u32(const char *s, u32 *out)
  *    host 自测时整层换成内存假模型（同一份命令代码，两边都跑）。
  * ============================================================================= */
 #ifdef SCOPE_HOST_TEST
-/* --- 3a. 假 MMIO：64 个 idx 的数组 + 一个"会自己出数"的 FIFO 模型 ------- */
+/* --- 3a. 假 MMIO：64 个 idx 的数组 + 一个"会自己出数"的 FIFO 模型 -------
+ * ★ 2026-11-29：idx40(ADC_CNT) 的语义按新 RTL 改了 ——
+ *   board/xadc_sampler.sv 里 sample_cnt 在**每次转换**那一拍 +1（cap_now），
+ *   与 FIFO 满 / RATE_DIV / RUN 都无关；只有"写进 FIFO"那一步才带 !full 闸门。
+ *   旧假模型把 +1 放在 POP 上（"弹一个才算一个"），于是"测速率必须先抽干 FIFO"
+ *   这条错结论在 host 上永远测不出来（两边一起错 ⇒ 绿）。
+ *   现在：host_adc_convert() = 一次转换（idx40 必 +1；满则只置 overflow）；
+ *         POP               = 只搬读指针，不产生样本、不动 idx40。
+ *   没建模的（故意）：RUN/STOP 写闸门、RATE_DIV 抽点、FRAME_NS 帧边界 —— host 上
+ *   没有时间基，转换由测试显式驱动（host_fifo_fill()/host_adc_convert()）；
+ *   这里只保证"寄存器写进去以后读回来是什么"与 RTL 一致。
+ *   GCTL.RESET(bit2) 照 RTL 做：清 FIFO 指针/level/ovf/idx40，**不动 run**。 */
+#define HOST_FIFO_DEPTH 1024U     /* board/xadc_sampler.sv FIFO_AW=10 ⇒ 1024 深 */
+
 static u32 g_mm[64];              /* 256 B 假寄存器窗口 */
 static u32 g_wave_phase;          /*   4 B 假波形相位 */
 static char g_out[4096];          /* 4 KB 自测输出捕获（只在 host 里用） */
 static u32 g_out_len;             /*   4 B */
 static u32 g_tx_bytes;            /*   4 B */
+/* 假 FIFO 本体：wp/rp 是**累计**计数，level = wp - rp（等价 RTL 的 cnt） */
+static u32 g_host_fifo[HOST_FIFO_DEPTH];
+static u32 g_host_wp;
+static u32 g_host_rp;
 /* 开机顺序断言用：记录"第一次 MMIO 访问"发生的那一刻已经打印了什么。 */
 static u32 g_mmio_ops;                  /*   4 B 假 MMIO 访问次数 */
 static u32 g_out_len_at_first_mmio;     /*   4 B 第一次 MMIO 时的 g_out_len */
@@ -223,6 +240,38 @@ static u32 host_wave(void)
 
     if ((g_wave_phase & 0x400U) != 0U) { v = 0x3FFU - v; }
     return (v & SCOPE_ADC_MASK) << SCOPE_ADC_SHIFT;
+}
+
+static u32 host_level(void) { return g_host_wp - g_host_rp; }
+
+/* 0x90 ADC_ST / 0x94 ADC_LVL 是组合出来的：bit2 只看 "level != 0"，与 level 的
+ * 数值无关（rec_capture.h 那个 0x94/bit2 的 bug 就是栽在"把数值当状态位"上）。 */
+static void host_st_refresh(void)
+{
+    u32 lvl = host_level();
+
+    g_mm[IDX_ADC_LVL] = lvl;
+    g_mm[IDX_ADC_ST]  = (g_mm[IDX_ADC_ST] & ADC_ST_OVF)
+                      | ((lvl != 0U) ? ADC_ST_LEVEL : 0U)
+                      | ((lvl >= HOST_FIFO_DEPTH) ? ADC_ST_FULL : 0U);
+}
+
+/* 一次 XADC 转换（= xadc_sampler 的 S_CAP 那一拍）：
+ *   idx40 无条件 +1；只有 !full 才写 FIFO；想写但满 ⇒ 置 overflow。
+ * 这就是"FIFO 满了 idx40 也不再停"的那条新语义。 */
+static void host_adc_convert(void)
+{
+    u32 raw = host_wave();
+
+    g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
+    g_mm[IDX_ADC_LAST] = raw;
+    if (host_level() < HOST_FIFO_DEPTH) {
+        g_host_fifo[g_host_wp % HOST_FIFO_DEPTH] = raw;
+        g_host_wp++;
+    } else {
+        g_mm[IDX_ADC_ST] |= ADC_ST_OVF;
+    }
+    host_st_refresh();
 }
 
 /* 第一次 MMIO 访问时把串口输出快照下来：banner 必须在它之前就打完
@@ -254,21 +303,35 @@ static inline void mmio_wr(u32 idx, u32 v)
     g_mm[idx & 63U] = v;
     if (idx == IDX_ADC_CTL) {
         if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
-        if (((v & ADC_CTL_POP) != 0U) && (g_mm[IDX_ADC_LVL] > 0U)) {
-            g_mm[IDX_ADC_LVL]--;
-            g_mm[IDX_ADC_DATA] = host_wave();
-            g_mm[IDX_ADC_CNT] = g_mm[IDX_ADC_CNT] + 1U;
+        if ((v & ADC_CTL_POP) != 0U) {
+            if (host_level() != 0U) {
+                /* 队头 = 最早写进去的那个；弹出只搬读指针（不再"顺产生一个样本"） */
+                g_mm[IDX_ADC_DATA] = g_host_fifo[g_host_rp % HOST_FIFO_DEPTH];
+                g_host_rp++;
+            }
         }
-        g_mm[IDX_ADC_ST] = (g_mm[IDX_ADC_ST] & ADC_ST_OVF)
-                         | ((g_mm[IDX_ADC_LVL] != 0U) ? ADC_ST_LEVEL : 0U)
-                         | ((g_mm[IDX_ADC_LVL] >= 1024U) ? ADC_ST_FULL : 0U);
+        host_st_refresh();
+    } else if (idx == IDX_GCTL) {
+        /* GCTL.RESET 单拍：清 FIFO 指针/level/ovf/ADC_CNT，**不动 run**
+         * （rec_mmio.sv:315-323 + xadc_sampler.sv:269-277）。 */
+        if ((v & GCTL_RESET) != 0U) {
+            g_host_rp = g_host_wp;               /* level = 0 */
+            g_mm[IDX_ADC_CNT] = 0U;
+            g_mm[IDX_ADC_ST]  = 0U;
+            host_st_refresh();                   /* 同时把 ADC_LVL 归 0 */
+        }
     }
 }
 
+/* 测试驱动：先清空 FIFO，再跑 n 次"转换"（idx40 因此 +n）。
+ * ★ 它**不是** POP：POP 只搬读指针，永远不产生样本/计数。 */
 static void host_fifo_fill(u32 n)
 {
-    g_mm[IDX_ADC_LVL] = n;
-    g_mm[IDX_ADC_ST]  = (n != 0U) ? ADC_ST_LEVEL : 0U;
+    u32 i;
+
+    g_host_rp = g_host_wp;                       /* 清空：level = 0（mem 不清，同 RTL） */
+    host_st_refresh();
+    for (i = 0U; i < n; i++) { host_adc_convert(); }
 }
 
 static void host_out(char c)
@@ -534,10 +597,15 @@ static u32 elapsed_ms(u32 since)
  * 做法（每条都有上板理由，别简化）：
  *   ① 两次读 idx40，间隔 ≥200 ms，用 g_ms 计时；u64 中间量算差值防溢出。
  *   ② 节流：结果缓存，最多每 500 ms 重算一次 —— STAT 只读缓存，零阻塞。
- *   ③ ★ 窗口里**必须把 FIFO 抽干并丢弃**：board/xadc_sampler.sv 里
- *      sample_cnt 只在 `S_CAP && !full` 时 +1，FIFO 一满计数就停（上板症状
- *      就是 adc_cnt 停在 1024）。不抽干的话空闲态测出来永远是 0 —— 一上板
- *      就会误判成"采集链死了"，而这恰恰是要避免的假结论。
+ *   ③ ★ 窗口里**不再抽干 FIFO**（2026-11-29 改）。旧代码必须先抽干，是因为
+ *      旧 RTL 把 sample_cnt 的 +1 放在"写进 FIFO"那一拍：FIFO 一满计数就停
+ *      （上板症状"adc_cnt 卡在 1024"）。2026-11-29 起的 board/xadc_sampler.sv
+ *      把 sample_cnt 挪到了**每次转换**（cap_now）上：与 FIFO 满、RATE_DIV、
+ *      RUN 都无关，只有 do_wr 还带 !full 闸门。所以现在**只读 idx40 差分**就能
+ *      测到真实转换率，抽干动作纯属多余 —— 而且有害：它把 FIFO 抽空，
+ *      `CAP` 随后只能取到几毫秒里新填的点（板上表现是短帧/点数不足）。
+ *      不抽干 ⇒ 空闲态 FIFO 保持满（1024 点），`CAP` 拿到的就是完整一帧。
+ *      测量期间 FIFO 满不满都不影响 idx40，所以这条对 fshw 没有副作用。
  *   ④ 计数字段不可信（读回 0xFFFFFFFF，或窗口里一点没涨）⇒ fshw=0 且
  *      fsbad=1。宁可报"测不到"，也不拿一个看起来正常的假数糊过去。
  *   ⑤ 出帧（PROD）期间不开窗口：那时写进 FIFO 的速率由 UART 吞吐和取数节奏
@@ -553,21 +621,6 @@ static u32 elapsed_ms(u32 since)
 static int fs_cnt_ok(u32 c)
 {
     return (c != SCOPE_CNT_INVALID) ? 1 : 0;
-}
-
-/* 抽干 FIFO 并丢弃样本。唯一目的：让 idx40 继续涨（见上面 ③）。
- * 空闲时 1024 深的 FIFO 只要 8.8 ms 就满（1024 / 115.7 kSa/s），所以窗口里
- * 每圈都得抽一次；抽出来的样本这里用不上（CAP 会另外重新取）。 */
-static void fs_fifo_discard(void)
-{
-    u32 guard = 0U;
-
-    while (((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) != 0U)
-           && (guard < SCOPE_FIFO_GUARD)) {
-        (void)mmio_rd(IDX_ADC_DATA);          /* 只窥视，随后的 POP 才真的弹出 */
-        mmio_wr(IDX_ADC_CTL, ADC_CTL_POP);    /* 单拍弹出，不动 en（H3） */
-        guard++;
-    }
 }
 
 /* 每圈调一次（housekeeping 里）。不阻塞：窗口没满 200 ms 就直接返回。 */
@@ -591,8 +644,7 @@ static void fs_meas_poll(void)
     }
 
     if (g_fs_win_on == 0U) {                 /* 开窗口：记起点，200 ms 后再读 */
-        fs_fifo_discard();
-        cnt = mmio_rd(IDX_ADC_CNT);
+        cnt = mmio_rd(IDX_ADC_CNT);           /* ③ 只读计数，不碰 FIFO */
         g_fs_win_cnt = cnt;
         g_fs_win_ms  = g_ms;
         g_fs_win_on  = 1U;
@@ -606,8 +658,7 @@ static void fs_meas_poll(void)
         return;
     }
 
-    fs_fifo_discard();                       /* ③ 窗口里一直保持 FIFO 不满 */
-    cnt = mmio_rd(IDX_ADC_CNT);
+    cnt = mmio_rd(IDX_ADC_CNT);              /* ③ 只读计数，FIFO 满着也一样在涨 */
     dms = elapsed_ms(g_fs_win_ms);
     if (dms < SCOPE_FS_WIN_MS) { return; }   /* 窗口还没满 200 ms */
 
@@ -629,8 +680,9 @@ static void fs_meas_poll(void)
 }
 
 /* 1 = fshw 不可信（没测到，或与理论值偏差 >2%）⇒ STAT 追加 fsbad=1。
- * 注意：理论值用 **当前 rate**（fs = fclk/312/rate），这样 RATE 分频要是没生效
- * （idx48 在 CSV 里是 [todo]），差异会自己暴露出来，不用另写一条判据。 */
+ * 注意：理论值用 **当前 rate**（fs = fclk/312/rate），这样 idx48(RATE_DIV) 的
+ * 抽点要是没生效（2026-11-29 起该寄存器有 RTL：xadc_sampler 的 rate_ph 抽点），
+ * 差异会自己暴露出来，不用另写一条判据。 */
 static int fs_meas_bad(void)
 {
     u32 th;
@@ -987,8 +1039,24 @@ static void frame_csv_env(u32 pairs)
 static void adc_prepare(void)
 {
     /* H3：0x3 = en=1 + clr_ovf=1，**绝不是 0x2**（0x2 会顺手关掉 ADC）。
-     * 块门控 v1 固定 0；要门控就用 ADC_CTL_EN_CLR | ADC_CTL_BLK(b)。 */
+     * 块门控 v1 固定 0；要门控就用 ADC_CTL_EN_CLR | ADC_CTL_BLK(b)。
+     * ★ 这里**只**动 ADC_CTL：本函数每帧都调（frame_send），要是顺手写
+     *   GCTL.RESET，等于每帧先把 FIFO 清空再去取 —— CAP 恒 0 点。
+     *   开机那次清空见 acq_start_clean()。 */
     mmio_wr(IDX_ADC_CTL, ADC_CTL_EN_CLR);
+}
+
+/* 开机把采集引擎拉到**确定**的起点：先 en|clr（ADC_CTL=0x3），再打一拍
+ * idx50(0xC8) GCTL.RESET（bit2）。RTL 的 RESET 清 wp/rp/level/overflow/
+ * sample_cnt/帧状态，**不动 run**（rec_mmio.sv / xadc_sampler.sv），所以：
+ *   · 开机从"空 FIFO + idx40=0"开始 ⇒ 第一帧的时间点和点数都是确定的；
+ *   · 必须在 fs_meas_prime() **之前**：RESET 会清 sample_cnt，若在测量窗口
+ *     中间/之后打，会把刚测到的速率清掉（窗口末端 cnt==win_cnt ⇒ 误判坏）。
+ * 只在开机调一次；CAP/PRE 每帧走 adc_prepare()，不碰 GCTL。 */
+static void acq_start_clean(void)
+{
+    adc_prepare();
+    mmio_wr(IDX_GCTL, GCTL_RESET);
 }
 
 /* 从 FIFO 取 want 个样本；返回实际拿到的个数（FIFO 空了就提前收工）。
@@ -1103,9 +1171,10 @@ static void ok_begin(void)
 /* 把触发配置写下去（电平 + 控制）。H5：这两个寄存器都没有读回，只能影子。 */
 static void trig_flush(void)
 {
-    /* 预触发深度（idx47）v1 **不用**：硬件触发定位还没做（CSV 标 todo），
-     * PRE 命令的语义是"连发 n 帧"，跟这个寄存器无关。这里显式写 0，
-     * 免得上一颗位流/上次运行留下的值影响第二轮。
+    /* 预触发深度（idx47）v1 **不用**：RTL 里它只是配置影子 + PRE_OK 状态位
+     * （2026-11-29 起有 RTL，但不做真正的预触发搬移），PRE 命令的语义是
+     * "连发 n 帧"，跟这个寄存器无关。这里显式写 0，免得上一颗位流/上次运行
+     * 留下的值影响第二轮。
      * （这条写从 state_defaults() 挪过来：state_defaults 必须保持"纯软件状态"，
      *   因为 banner 提前之后它要在**碰 MMIO 之前**调用。） */
     mmio_wr(IDX_TRIG_PRE, 0U);
@@ -1929,7 +1998,10 @@ int main(void)
     trig_flush();
     mmio_wr(IDX_FRAME_NS, g_ns);
     mmio_wr(IDX_RATE_DIV, g_rate);
-    adc_prepare();                    /* 一上电就自由采样（安全值 0x3） */
+    /* 一上电就自由采样（安全值 0x3），并把采集引擎清到"空 FIFO + idx40=0"。
+     * ★ 必须在下面的 fs_meas_prime() **之前**：GCTL.RESET 清 sample_cnt，
+     *   放到测量窗口之后就等于把刚测到的速率清掉。 */
+    acq_start_clean();
 
     /* 先用一个 200 ms 窗口把 fshw 真的量出来（只此一次）：这样第一条 STAT
      * 报的就是实测值，而不是 0 或"fclk/312 的常量"。硬件不可信时
@@ -1989,8 +2061,9 @@ int main(void)
     state_defaults();
 
     /* 固件 main 开机第一件事就是 fs_meas_prime()（先量一次 fshw 再打 banner）：
-     * 这里照做，保证这条路径在 host 上也被执行到一次。此时 idx40 还是 0
-     * （假 MMIO 里没有样本被 POP），prime 会立刻判坏返回 —— 正合"不许假装正常"。*/
+     * 这里照做，保证这条路径在 host 上也被执行到一次。假 MMIO 没有时间基 ⇒
+     * 窗口里一次转换都没有，idx40 原地不动，prime 会判坏返回（fshw=0/fsbad=1）
+     * —— 正合"不许假装正常"。*/
     fs_meas_prime();
 
     printf("== scope_v1 host selftest ==\n");
@@ -2141,13 +2214,16 @@ int main(void)
 
     /* =========================================================================
      * 实测采样率（任务 A）：fshw= 必须**真的**从 idx40 差分算出来。
-     * 假 MMIO 里 idx40 只在 POP 时 +1，所以这里直接给计数器赋值来模拟"200 ms
-     * 内产生了 23148 个样本"，期望 23148 × 1000 / 200 = 115740（= fclk/312）。
+     * 假 MMIO 的 idx40 是"每次转换 +1"（与 FIFO 满/POP 无关），但 host 上没有
+     * 时间基，转换由测试显式驱动 ⇒ 这里直接给计数器赋值来模拟"200 ms 内产生了
+     * 23148 个样本"，期望 23148 × 1000 / 200 = 115740（= fclk/312）。
+     * ★ 窗口里**不再抽干 FIFO**（2026-11-29）：所以这里也不需要先把 FIFO 清空，
+     *   清空只是让 STAT 的 dbg= 看起来干净。抽干/不抽干都不该影响 115740。
      * ====================================================================== */
     {
         u32 i;
 
-        host_fifo_fill(0U);              /* FIFO 空 ⇒ 抽干函数不会去动 idx40 */
+        host_fifo_fill(0U);              /* 清 FIFO（不影响 idx40 的差值算法） */
         hsend("RATE 1");                 /* 前面的 RATE 测试把它改成了 2；理论值按 1 算 */
         g_mm[IDX_ADC_CNT] = 0U;
         g_fs_win_on  = 0U;               /* 白盒复位：清掉可能残留的窗口状态 */
@@ -2317,7 +2393,9 @@ int main(void)
                   && (g_out_len_at_first_mmio > 0U)
                   && (strstr(g_out_at_first_mmio, "# BOOT scope_v1") != NULL)
                   && (strstr(g_out_at_first_mmio, "# PL lvl=") != NULL));
-    adc_prepare();
+    /* 与固件 main 同序：en|clr → GCTL.RESET（空 FIFO + idx40=0）→ 量一次 fshw。
+     * 假 MMIO 也照 RTL 实现 RESET（清 level/idx40），所以这条路径不是空操作。 */
+    acq_start_clean();
     fs_meas_prime();
     magic = mmio_rd(IDX_MAGIC);
     bad += hcheck("magic readable after banner", magic == SCOPE_RTL_MAGIC);

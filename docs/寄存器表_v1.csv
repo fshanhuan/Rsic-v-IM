@@ -6,16 +6,16 @@ idx,offset_hex,name,rw,reset,readback,desc
 37,0x94,ADC_LVL,R,-,Y,[impl] [10:0] samples currently in FIFO (0..1024)
 38,0x98,ADC_CTL,W,0x00000001,N,[impl] bit0=en bit1=clr_ovf(1shot) bit2=pop(1shot; en NOT updated when bit2=1); NEVER write 0x2 (H3: kills en); clear-and-keep = 0x3; pop = 0x4 or 0x5
 39,0x9C,ADC_CH,W,0x0000161B,N,[impl] {ch1_en[15] ch1[14:8] ch0[6:0]} XADC DRP addrs; NO READBACK (H5) read returns 0
-40,0xA0,ADC_CNT,R,-,Y,[impl] 32-bit accumulated sample count; wraps after 10.3 h at 115.74 kSa/s
+40,0xA0,ADC_CNT,R,-,Y,[impl] 32-bit count of EVERY XADC conversion (cap_now); independent of FIFO full / RATE_DIV / RUN; old RTL counted per FIFO write and froze when full; wraps after 10.3 h at 115.74 kSa/s
 41,0xA4,ADC_LAST,R,-,Y,[impl] {16'h0 adc_last} latest conversion; updates even when FIFO is full
 43,0xAC,TRIG_TH,W,0x00000800,N,[impl] trigger level [15:0]; NO READBACK (read returns 0)
 44,0xB0,TRIG_CTL,W,0x00000000,N,[impl] bit0=en bit1=clear(1shot) bit3:2=mode 0=rise/1=fall/2=any/3=level; NO READBACK
 45,0xB4,TRIG_ST,R,-,Y,[impl] bit0=fired bit1=above
 46,0xB8,TRIG_CNT,R,-,Y,[impl] 32-bit trigger count
-47,0xBC,TRIG_PRE,RW,0x00000000,N,[todo] pre-trigger depth [9:0] 0..1023 and <= NS; NO RTL YET (11-22 idx47 = MEAS_MIN)
-48,0xC0,RATE,RW,0x00000001,N,[todo] sample rate divider [7:0] 1..256 (0 treated as 1); fs = fclk/312/rate; NO RTL YET (11-22 idx48 = MEAS_MAX)
-49,0xC4,NS,RW,0x00000400,N,[todo] samples per frame [10:0] 16..1024; NO RTL YET (11-22 idx49 = MEAS_MEAN)
-50,0xC8,GCTL,RW,0x00000000,N,[todo] write-1-to-act: bit0=RUN bit1=STOP bit2=RESET(1shot) bit3=ARM; read view: bit0=run bit1=armed bit2=trig_wait; NO RTL YET (11-22 idx50 = MEAS_CNT)
+47,0xBC,TRIG_PRE,RW,0x00000000,Y,[impl] pre-trigger depth [9:0] 0..1023 (config shadow only - v1 does NOT move pre-trigger samples); readback bit10 = PRE_OK (pre_depth <= NS); RTL implemented 2026-11-29 (11-22 idx47 = MEAS_MIN)
+48,0xC0,RATE,RW,0x00000001,Y,[impl] sample-rate divider RATE_DIV [8:0] 1..256 (write 0 -> 1 and >256 -> 256); decimation sits between conversion and FIFO write so fs = fclk/312/rate; readback = stored divisor; RTL implemented 2026-11-29 (11-22 idx48 = MEAS_MAX)
+49,0xC4,NS,RW,0x00000400,Y,[impl] samples per frame FRAME_NS [10:0] 16..1024 (out-of-range clamped); readback = stored value; RTL implemented 2026-11-29 (11-22 idx49 = MEAS_MEAN)
+50,0xC8,GCTL,RW,0x00000001,partial (run/armed/trig_wait),[impl] write-1-to-act: bit0=RUN bit1=STOP bit2=RESET(1shot: clears wp/rp/level/ovf/sample_cnt and drops ARM - does NOT change run) bit3=ARM; read view: bit0=run bit1=armed bit2=trig_wait; RTL reset value = run=1 (free running); RTL implemented 2026-11-29 (11-22 idx50 = MEAS_CNT)
 51,0xCC,REC_DDS,W,0x00000000,N,[todo] 32-bit DDS tuning word; non-zero = HW takes over DAC so idx34 writes are ignored (H4); write 0 to hand DAC back; NO RTL YET (11-22 idx51 = TEXT_PUT)
 52,0xD0,SYS_ID,R,0x53434F50,Y,[impl] magic 32'h53434F50 = v1 register window online
 53,0xD4,SYS_VER,R,0x00010001,Y,[impl] {fw_major[31:24] fw_minor[23:16] bit_build[15:8] xdc_ver[7:0]} = 0.1 / b0 / v1 (patch not encoded; software appends .0)

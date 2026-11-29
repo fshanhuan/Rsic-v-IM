@@ -28,11 +28,33 @@
  *   第一版把 FIFO 写指针同时放在状态机和 FIFO 块里，两个 always 抢同一个 wp ——
  *   综合会报多驱动，仿真里表现为指针乱跳。现在状态机只产生"该写了"这个**条件**
  *   （do_wr 组合自 st），指针与计数全部交给下面的 FIFO 块。
+ *
+ * ★ 2026-11-29 v1 采集引擎（`ACQ_EN=1` 时启用；板级 board_top_ps_rec 传 1）
+ *   ── 采样节拍：tick 仍是 `PERIOD = CLK_HZ/POLL_HZ` 拍一次。板级现在传
+ *      `CLK_HZ=36_111_000`（PS FCLK_CLK0 实测值）/ `POLL_HZ=115_740`，
+ *      整数除法 36_111_000/115_740 = **312** ⇒ fs = 36_111_000/312
+ *      = 115,740.4 Sa/s（STAT 实测报 115740，与 SPEC I2 的 fclk/312 一致）。
+ *      312 = 4（DCLK→ADCCLK）× 3（序列通道）× 26（ADCCLK/conv），见 SPEC H1。
+ *      ★ 这里只改"多久轮询一次"，DRP 的 4 步状态机与 XADC 序列器配置一个字没动。
+ *   ── `RATE_DIV` 抽取：抽点放在**转换结果 → FIFO 写**之间：第 1、1+R、1+2R…
+ *      个转换结果进 FIFO，其余丢弃（不进 FIFO、不增 level），有效采样率 fs/R。
+ *   ── `FRAME_NS` 帧边界：每收满 NS 个**真正入 FIFO 的样本**打一拍 `frame_stb`；
+ *      边界样本本身照常写入，所以第 NS+1 个样本不会丢（FIFO 仍是环形）。
+ *   ── `GCTL.RUN`：0 时真的不写 FIFO；转换照常跑，`sample_cnt` 照常涨。
+ *   ── `GCTL.RESET`：单拍清 FIFO 指针/level/overflow/sample_cnt/帧计数。
+ *   ── `sample_cnt`（idx40 ADC_CNT）从 v1 起按**真实转换次数**计（cap_now 一次 +1），
+ *      与 RATE_DIV / RUN / FIFO 满无关 —— 固件读 idx40 的差分就是硬件实际采样率 fs。
+ *      旧语义是"每写一次 FIFO +1"，RATE_DIV>1 时会把它报小 RATE 倍、FIFO 满时会停住。
+ * ★ `ACQ_EN=0`（默认）**完全保持 2026-11-28 之前的旧行为**：每个转换结果都写 FIFO。
+ *   为什么留这个开关：`sim/tb_xadc_sampler.sv` / `sim/tb_recorder.sv` 不传新参数，
+ *   它们验证的是"轮询/通道交替/FIFO 满与溢出"本身，不该被 v1 的抽取语义改红。
+ *   板级（board_top_ps_rec）是唯一的 v1 实例，显式 `.ACQ_EN(1'b1)`。
  * ============================================================================= */
 module xadc_sampler #(
     parameter int CLK_HZ  = 50_000_000,
     parameter int POLL_HZ = 200_000,
-    parameter int FIFO_AW = 10          // 1024 深 × 16 位 = 2 KB
+    parameter int FIFO_AW = 10,         // 1024 深 × 16 位 = 2 KB
+    parameter bit ACQ_EN  = 1'b0        // 0 = 旧行为（兼容老 TB）；1 = v1 采集引擎
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -67,7 +89,19 @@ module xadc_sampler #(
     output logic [15:0] last_data,
 
     /* 每拿到一次新转换结果给一拍（给 trigger_unit 用：触发判定必须踩在样本节拍上） */
-    output logic        sample_stb
+    output logic        sample_stb,
+
+    /* ---- v1 采集引擎（ACQ_EN=0 时以下输入全部被忽略、输出无意义）----
+     * 控制全部来自 rec_mmio 的 idx47..50；抽点/写闸门/帧边界都做在这颗模块里，
+     * 因为 FIFO 就在这里 —— 把 FIFO 搬出去反而多一层握手，还容易踩"一个寄存器
+     * 两个 always 抢着赋值"的老坑。 */
+    input  logic        run,            // GCTL.RUN：0 = 停止写 FIFO（转换不停）
+    input  logic [8:0]  rate_div,       // idx48 RATE_DIV：1..256，写 0 当 1
+    input  logic [10:0] frame_ns,       // idx49 FRAME_NS：16..1024（这里再钳一次）
+    input  logic        acq_reset,      // GCTL.RESET 单拍：清 FIFO/计数/帧状态
+    output logic        frame_stb,      // 每收满 NS 个入队样本打一拍
+    output logic [15:0] frame_cnt,      // 已完成的帧数（16 位回绕）
+    output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
 );
 
     localparam int PERIOD = (CLK_HZ / POLL_HZ < 2) ? 2 : (CLK_HZ / POLL_HZ);
@@ -106,8 +140,62 @@ module xadc_sampler #(
 
     /* 状态机只做"该不该写"这个决定，不碰指针 */
     wire cap_now = (st == S_CAP);            // 本拍刚拿到一次转换结果
-    wire do_wr  = (st == S_CAP) && !full;
-    wire wr_ovf = (st == S_CAP) &&  full;   // 想写但满了 —— 溢出就是这么丢的
+
+    /* ---------------------- v1 采集引擎：抽取 / RUN 闸门 / 帧边界 ----------------------
+     * ★ 位置纪律：抽点与写闸门都放在**这里**（cap_now 之后、FIFO 之前）。
+     *   上面的 DRP 状态机与 XADC 序列器一波不动 ⇒ 采样节拍永远是 312 拍；
+     *   RATE_DIV 只决定"哪些转换结果进 FIFO"，不改 ADC 的转换率。
+     * ★ ACQ_EN=0 时把控制输入换成常数，老 TB 的行为与改前逐拍相同。
+     * ---------------------------------------------------------------------------- */
+    wire [8:0]  rate_div_i = ACQ_EN ? rate_div  : 9'd1;
+    wire [10:0] frame_ns_i = ACQ_EN ? frame_ns  : 11'd1024;
+    wire        acq_run    = ACQ_EN ? run       : 1'b1;   // 1 = 允许写
+    wire        acq_rst    = ACQ_EN ? acq_reset : 1'b0;   // 单拍清空
+
+    wire [8:0]  rate_n = (rate_div_i == 9'd0)  ? 9'd1   :
+                         (rate_div_i > 9'd256) ? 9'd256 : rate_div_i;
+    wire [10:0] ns_n   = (frame_ns_i < 11'd16)   ? 11'd16   :
+                         (frame_ns_i > 11'd1024) ? 11'd1024 : frame_ns_i;
+
+    /* 抽取相位：0 = 本拍的转换结果入选。每来一次转换结果，要么"写并重装 R-1"，
+     * 要么"跳过并减 1"。R=1 时永远为 0（每个转换结果都进 FIFO）。
+     * 相位在 GCTL.RESET 时归零；RUN=0 时**不推**（停了就不该偷偷吃掉抽取相位），
+     * 这样 RUN 恢复后的第一个入选点仍按 R 的节拍来。 */
+    logic [8:0] rate_ph;
+    wire        dec_sel = !ACQ_EN || (rate_ph == 9'd0);
+
+    always_ff @(posedge clk) begin
+        if (rst || acq_rst) begin
+            rate_ph <= 9'd0;
+        end else if (cap_now && acq_run) begin
+            rate_ph <= dec_sel ? (rate_n - 9'd1) : (rate_ph - 9'd1);
+        end
+    end
+
+    wire do_wr  = cap_now && dec_sel && acq_run && !full;   // 真的写进 FIFO
+    wire wr_ovf = cap_now && dec_sel && acq_run &&  full;   // 想写但满了 —— 溢出就是这么丢的
+
+    /* 帧边界：只在"样本真的进了 FIFO"时推进，所以 RATE_DIV / FIFO 满 / RUN=0
+     * 都不会让帧长和实际收到的点数对不上。边界那个样本本身照常写入
+     * （do_wr 与 frame_stb 同拍），因此 FIFO 里的样本一个不少。 */
+    always_ff @(posedge clk) begin
+        if (rst || acq_rst) begin
+            frame_pos <= 11'd0;
+            frame_cnt <= 16'd0;
+            frame_stb <= 1'b0;
+        end else begin
+            frame_stb <= 1'b0;                       // 默认单拍
+            if (do_wr) begin
+                if (frame_pos == (ns_n - 11'd1)) begin
+                    frame_pos <= 11'd0;
+                    frame_cnt <= frame_cnt + 16'd1;
+                    frame_stb <= 1'b1;               // 第 NS 个样本处打一拍
+                end else begin
+                    frame_pos <= frame_pos + 11'd1;
+                end
+            end
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -178,13 +266,28 @@ module xadc_sampler #(
             overflow   <= 1'b0;
             sample_cnt <= 32'd0;
             last_data  <= 16'd0;
+        end else if (acq_rst) begin
+            /* GCTL.RESET：清 FIFO 指针/level/溢出/ADC_CNT。
+             * ★ mem 不清：它不参与"空/非空"判定（level 才是判据），
+             *   也绝不能为了清内容去动 RAM 的推断模板（[Synth 8-7186] 的坑）。 */
+            wp         <= '0;
+            rp         <= '0;
+            cnt        <= '0;
+            overflow   <= 1'b0;
+            sample_cnt <= 32'd0;
         end else begin
             if (cap_now) last_data <= rx;    // 最新值，与 FIFO 是否满无关
+
+            /* ★ ADC_CNT(idx40) 按**真实转换次数**计：cap_now 一次 +1，
+             *   与 RATE_DIV / RUN / FIFO 满都无关。固件读 idx40 的差分
+             *   就是硬件实际转换率（fclk/312），这正是 STAT fshw= 的判据。
+             *   旧写法（只在 do_wr 里 +1）在 RATE_DIV>1 时会把实测速率报小
+             *   RATE 倍，FIFO 满时还会停住（老上板症状"adc_cnt 卡在 1024"）。 */
+            if (cap_now) sample_cnt <= sample_cnt + 32'd1;
 
             if (do_wr) begin
                 mem[wp]    <= rx;
                 wp         <= wp + 1'b1;
-                sample_cnt <= sample_cnt + 32'd1;
             end
             if (do_rd) rp <= rp + 1'b1;
 

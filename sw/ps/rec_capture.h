@@ -13,11 +13,23 @@
  *     · PC 上：tools/ps/host/rec_capture_test.c 用假的 rec_mmio 模型调它
  *   —— 同一份代码，两边都跑，协议错了 PC 上立刻红。
  *
+ * ★ 2026-11-29 修掉第 3 个真 bug（**满 FIFO 被当成空**）：
+ *   这里原来写的是 `REC_OFF_ST = 0x94`，而 0x94 是 **ADC_LVL（[10:0] 深度数值）**，
+ *   不是状态字；状态字在 **0x90 ADC_ST**（bit0 full / bit1 ovf / bit2 有数据）。
+ *   拿 `0x94 & 0x4`（bit2）去判"有数据"，等价于判"深度 == 4 的倍数且 bit2 置位"：
+ *     · level=1024（满）时 `1024 & 4 == 0` ⇒ 判成**空**
+ *     · level=4/5/6/7 时又恰好为 1 ⇒ 判成"有数据"（偶然正确）
+ *   结果 rec_capture() 在 FIFO 满的时候空转到 REC_GUARD 圈再返回 0 ——
+ *   板上症状是插卡记录报 FAIL_no_samples，而 STAT 里 lvl=1024 明明有 1024 个点。
+ *   偏移改回 0x90 之后，判据就是 RTL 的 bit2 本身，与 level 数值彻底解耦。
+ *
  * 寄存器（PS 侧 0x4001_0000 + 偏移，见 board/rec_mmio.sv）：
- *   0x8C  读 = FIFO 队头（**只窥视**，不弹）
- *   0x90  bit2 写 1 = 弹出一个；bit0 = en（bit2=1 时 bit0 被忽略）
- *   0x94  bit2 = 有数据可读
- *   0xA0  累计样本数（用来证明"取的时候数据在动"）
+ *   0x8C  idx35 ADC_DATA  读 = FIFO 队头（**只窥视**，不弹）
+ *   0x90  idx36 ADC_ST    bit0 full / bit1 ovf / **bit2 有数据**（level != 0）
+ *   0x94  idx37 ADC_LVL   [10:0] FIFO 现有样本数（0..1024）——**数值，不是状态位**
+ *   0x98  idx38 ADC_CTL   写 bit2 = 弹出一个；bit0 = en（bit2=1 时 bit0 被忽略）
+ *   0xA0  idx40 ADC_CNT   累计**转换次数**（每次转换 +1，与 FIFO 满/抽点/RUN 无关；
+ *                         2026-11-29 的 RTL 语义，用来证明"取的时候数据在动"）
  *
  * 用法见 sd_fat_sd.c 与 host/rec_capture_test.c。
  * ============================================================================= */
@@ -25,11 +37,16 @@
 #define REC_CAPTURE_H
 
 #define REC_OFF_DATA  0x8CU
-#define REC_OFF_ST    0x94U
+#define REC_OFF_ST    0x90U       /* ADC_ST（★ 不是 0x94：那是 ADC_LVL 深度值） */
+#define REC_OFF_LVL   0x94U       /* ADC_LVL：[10:0] 深度（本文件只读 ST，不用它） */
 #define REC_OFF_CTL   0x98U
 #define REC_OFF_CNT   0xA0U
 
-#define REC_ST_LEVEL_MASK 0x4U    /* bit2: FIFO 里有数据 */
+/* bit2: FIFO 里有数据。名字里不要出现 "LEVEL" —— 它跟 level 的**数值**无关，
+ * 只跟"level != 0"这个状态有关（这正是 0x94 那个 bug 的认知根源）。 */
+#define REC_ST_DATA_MASK  0x4U
+/* 旧名保留：只为不打断既有调用方；语义已经是 ADC_ST 的 bit2。 */
+#define REC_ST_LEVEL_MASK REC_ST_DATA_MASK
 #define REC_CTL_EN        0x1U    /* bit0: 启动轮询 */
 #define REC_CTL_POP       0x4U    /* bit2: 弹出一个（与 en 同拍写时 en 被忽略） */
 
@@ -56,7 +73,8 @@ static inline unsigned int rec_capture(const rec_io_ops *io, unsigned int base,
 
     while (n < max) {
         guard = 0U;
-        while (((io->rd(base + REC_OFF_ST) & REC_ST_LEVEL_MASK) == 0U) && (guard < REC_GUARD)) {
+        /* 只读 ADC_ST(0x90) 的 bit2：level=1024 也照样是"有数据"。 */
+        while (((io->rd(base + REC_OFF_ST) & REC_ST_DATA_MASK) == 0U) && (guard < REC_GUARD)) {
             guard++;
         }
         if (guard >= REC_GUARD) {

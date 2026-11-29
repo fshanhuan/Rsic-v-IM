@@ -15,22 +15,33 @@
  *   1. **CPU 不进这个回路**：board_top 用 EXT_MMIO=0，记录仪寄存器只由 PS 访问，
  *      避免"CPU 和 PS 同时写同一个寄存器"的仲裁问题。IROM 里放 v18 的小程序（prog.hex），
  *      IROM_BOOT=0，CPU 跑它自己的演示，不影响 AXI。
- *   2. **ADC 用假 DRP**（方波码值），不接 XADC 原语：这样不占模拟引脚、不需要 DMA，
- *      也能稳定产生 200 kHz 的样本流供 ARM 排空。真器件接法见 board_top_rec.sv。
+ *   2. **ADC 用真 XADC**（片内温度通道），不占模拟引脚、不需要 DMA。
+ *      假 DRP（方波码值）留在 `ifdef REC_FAKE_DRP 后面，默认不定义。
  *
  * 时钟/复位（**S5 的硬约束**）：fclk 与 periph_resetn 都来自 PS。
  *   必须先让 PS 把 FCLK0 打开、把 peripheral_aresetn 释放，ARM 才能访问 —— 否则
  *   从端不出响应。axil_slave 现在有 64 拍超时保护（回 SLVERR），不会再锁死 PS 互连。
+ *
+ * ★ 2026-11-29 采样率修正：`CLK_HZ/POLL_HZ` 现在按 **PS 实测 fclk = 36,111,000 Hz**
+ *   来算，并且整数除法必须正好是 312：
+ *       36_111_000 / 115_740 = 312（余 120，整数除法 = 312）
+ *   ⇒ 采样节拍 = 312 拍 = SPEC H1 的 4(DCLK→ADCCLK) × 3(序列通道) × 26(conv/ADCCLK)，
+ *     fs = 36_111_000/312 = 115,740.4 Sa/s ⇒ `STAT fshw=` 应为 115740。
+ *   旧值 50_000_000/200_000 = 250 拍 ⇒ 真板上实际写 FIFO 是 ~144.4 kHz（fclk=36.111M），
+ *   比 115.74 kHz 快 25%，这就是固件判 `fsbad=1` 的根因。
+ *   ★ `board/board_top.sv` 的 CLK_HZ 默认值**不动**（仍是 50 MHz ——
+ *     tb_board_top_uart / tb_console / tb_boot / tb_irq / tb_clint 都依赖它）；
+ *     36.111 MHz 只从这里传下去，且**只影响采样器分频**，不影响 board_top 内部。
  * ============================================================================= */
 module board_top_ps_rec #(
     parameter IROM_WORDS = 16384,
     parameter DRAM_WORDS = 32768,
     parameter IROM_INIT  = "prog.hex",
     parameter IROM_BOOT  = 0,
-    parameter int CLK_HZ  = 50_000_000,   // = PS 的 FCLK_CLK0
-    parameter int POLL_HZ = 200_000
+    parameter int CLK_HZ  = 36_111_000,   // = PS FCLK_CLK0 实测值（JTAG 启动档）
+    parameter int POLL_HZ = 115_740       // = CLK_HZ/312（整数除法正好 312）
 ) (
-    input  logic        fclk,             // PS FCLK_CLK0（本设计按 50 MHz 约束）
+    input  logic        fclk,             // PS FCLK_CLK0（XDC 按 36.36 MHz 约束；实测 36.111 MHz）
     input  logic        periph_resetn,    // PS peripheral_aresetn
 
     input  logic        uart_rx,
@@ -171,7 +182,7 @@ module board_top_ps_rec #(
     assign m_rvalid = mmio_rvalid_q;
     assign m_rdata  = mmio_rdata_q;
 
-    /* ================= 3. 记录仪 MMIO + 采样 + 假 DRP ================= */
+    /* ================= 3. 记录仪 MMIO + 采样（真 XADC） ================= */
     logic [15:0] adc_rd_data, adc_last;
     logic [10:0] adc_level;
     logic        adc_full, adc_ovf;
@@ -179,6 +190,14 @@ module board_top_ps_rec #(
     logic        adc_en, adc_clr_ovf, adc_rd_en;
     logic [6:0]  adc_ch0, adc_ch1;
     logic        adc_ch1_en;
+
+    /* v1 采集引擎边带：rec_mmio（idx47..50 的寄存器面）↔ xadc_sampler */
+    logic        adc_run, adc_acq_reset;
+    logic [8:0]  adc_rate_div;
+    logic [10:0] adc_frame_ns;
+    logic        adc_frame_stb;
+    logic [15:0] adc_frame_cnt;
+    logic [10:0] adc_frame_pos;
 
     logic [6:0]  drp_daddr;
     logic        drp_den, drp_dwe;
@@ -214,6 +233,12 @@ module board_top_ps_rec #(
         .adc_level (adc_level), .adc_full (adc_full), .adc_ovf (adc_ovf),
         .adc_cnt (adc_cnt),
 
+        // v1 采集引擎：idx47 PRE_DEPTH / idx48 RATE_DIV / idx49 FRAME_NS / idx50 GCTL
+        .adc_run (adc_run), .adc_rate_div (adc_rate_div),
+        .adc_frame_ns (adc_frame_ns), .adc_acq_reset (adc_acq_reset),
+        .adc_frame_stb (adc_frame_stb),
+        .adc_frame_cnt (adc_frame_cnt), .adc_frame_pos (adc_frame_pos),
+
         // 触发/测量：不做
         .trig_th (), .trig_mode (), .trig_en (), .trig_clear (),
         .trig_fired (1'b0), .trig_above (1'b0), .trig_cnt (32'h0),
@@ -228,9 +253,13 @@ module board_top_ps_rec #(
     );
 
     xadc_sampler #(
-        .CLK_HZ  (CLK_HZ),
-        .POLL_HZ (POLL_HZ),
-        .FIFO_AW (10)
+        .CLK_HZ  (CLK_HZ),      // 36_111_000（PS 实测 fclk）
+        .POLL_HZ (POLL_HZ),     // 115_740 ⇒ PERIOD = 312 拍 = fclk/312
+        .FIFO_AW (10),
+        /* ★ 打开 v1 采集引擎：RATE_DIV 抽取 / FRAME_NS 帧边界 /
+         *   GCTL.RUN 写闸门 / GCTL.RESET 清空。老 TB 不传这个参数（默认 0），
+         *   行为与 2026-11-28 的版本逐拍一致。 */
+        .ACQ_EN  (1'b1)
     ) u_adc (
         .clk (fclk), .rst (rst),
         /* ★★ 2026-11-19 23:20 修：**`.en` 这一根被漏掉了**。
@@ -252,7 +281,16 @@ module board_top_ps_rec #(
         .rd_en (adc_rd_en), .clr_ovf (adc_clr_ovf),
         .rd_data (adc_rd_data), .level (adc_level),
         .full (adc_full), .overflow (adc_ovf), .sample_cnt (adc_cnt),
-        .last_data (adc_last), .sample_stb ()
+        .last_data (adc_last), .sample_stb (),
+
+        /* v1 采集引擎：配置来自 rec_mmio 的 idx47..50，状态回 idx54 */
+        .run       (adc_run),
+        .rate_div  (adc_rate_div),
+        .frame_ns  (adc_frame_ns),
+        .acq_reset (adc_acq_reset),
+        .frame_stb (adc_frame_stb),
+        .frame_cnt (adc_frame_cnt),
+        .frame_pos (adc_frame_pos)
     );
 
 `ifdef REC_FAKE_DRP

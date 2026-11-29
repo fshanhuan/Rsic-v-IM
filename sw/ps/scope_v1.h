@@ -93,13 +93,16 @@ typedef signed int         s32;
  *   45 / 0xB4  TRIG_ST    R    -           Y  bit0 fired bit1 above
  *   46 / 0xB8  TRIG_CNT   R    -           Y  32 位累计触发次数
  *
- *  v1 新增（11-22 的 MEAS_* 已删除，这四个号重新分配；CSV 标 todo = RTL 未实现）
- *   47 / 0xBC  TRIG_PRE   RW   0x00000000  N  [9:0] 预触发深度 0..1023
- *   48 / 0xC0  RATE       RW   0x00000001  N  [7:0] 分频 1..256（0 视作 1）
- *   49 / 0xC4  NS         RW   0x00000400  N  [10:0] 每帧点数 16..1024
- *   50 / 0xC8  GCTL       RW   0x00000000  N  写 1 动作：bit0 RUN bit1 STOP
+ *  v1 采集引擎（11-22 的 MEAS_* 已删除，这四个号重新分配；**2026-11-29 起 RTL 已实现**）
+ *   47 / 0xBC  TRIG_PRE   RW   0x00000000  Y  [9:0] 预触发深度 0..1023（v1 只存配置，
+ *                                              不做真预触发搬移）；读回 bit10 = PRE_OK
+ *   48 / 0xC0  RATE_DIV   RW   0x00000001  Y  [8:0] 抽点比 1..256（写 0 当 1，>256 钳 256）
+ *   49 / 0xC4  FRAME_NS   RW   0x00000400  Y  [10:0] 每帧点数 16..1024（越界钳位）
+ *   50 / 0xC8  GCTL       RW   0x00000001  Y* 写 1 动作：bit0 RUN bit1 STOP
  *                                              bit2 RESET(单拍) bit3 ARM
  *                                              读视图：bit0 run bit1 armed bit2 trig_wait
+ *                                              ★ RTL 复位 run=1（自由采样，不是 CSV 写的 0）
+ *                                              ★ RESET 清 wp/rp/level/ovf/sample_cnt，**不动 run**
  *   52 / 0xD0  SYS_ID     R    0x53434F50  Y  "SCOP"：读到它就说明 AXI 活着
  *   53 / 0xD4  SYS_VER    R    0x00010001  Y  {fw_major, fw_minor, bit_build, xdc_ver}
  *                                              缺省 = 0.1 / b0 / v1（patch 由软件补 .0）
@@ -128,10 +131,10 @@ typedef signed int         s32;
 #define IDX_TRIG_CTL     44   /* csv: TRIG_CTL W, 无读回 */
 #define IDX_TRIG_ST      45   /* csv: TRIG_ST  R */
 #define IDX_TRIG_CNT     46   /* csv: TRIG_CNT R */
-#define IDX_TRIG_PRE     47   /* csv: TRIG_PRE RW, [todo] 无 RTL */
-#define IDX_RATE_DIV     48   /* csv: RATE     RW, [todo] 无 RTL */
-#define IDX_FRAME_NS     49   /* csv: NS       RW, [todo] 无 RTL */
-#define IDX_GCTL         50   /* csv: GCTL     RW, [todo] 无 RTL */
+#define IDX_TRIG_PRE     47   /* csv: TRIG_PRE RW, RTL 已实现（11-29），有读回 */
+#define IDX_RATE_DIV     48   /* csv: RATE_DIV RW, RTL 已实现（11-29），有读回 */
+#define IDX_FRAME_NS     49   /* csv: FRAME_NS RW, RTL 已实现（11-29），有读回 */
+#define IDX_GCTL         50   /* csv: GCTL     RW, RTL 已实现（11-29），部分读回 */
 #define IDX_REC_DDS      51   /* csv: REC_DDS  W,  ★H4：非 0 硬件接管 DAC */
 #define IDX_SYS_ID       52   /* csv: SYS_ID   R, 魔术 0x53434F50 */
 #define IDX_MAGIC        IDX_SYS_ID    /* 旧名兼容 */
@@ -210,9 +213,11 @@ typedef signed int         s32;
  *     · 窗口 ≥200 ms（1 kHz tick 量化 ⇒ 约 0.5% 分辨率）
  *     · 最多每 500 ms 重算一次（STAT 只读缓存，绝不阻塞 200 ms）
  *     · 与理论值 fclk/(312*rate) 偏差 >2% ⇒ STAT 追加 `fsbad=1`
- * ★ idx40 的语义坑（board/xadc_sampler.sv）：sample_cnt 只在 `S_CAP && !full`
- *   时 +1 —— **FIFO 满的时候计数停住**（上板表现就是"adc_cnt 停在 1024"）。
- *   所以测量窗口里必须把 FIFO 抽干，否则空闲态永远测到 0；这一条写进 §5b。
+ * ★ idx40 的语义（board/xadc_sampler.sv，2026-11-29 起）：sample_cnt 在**每次
+ *   转换**上 +1，与 FIFO 满、RATE_DIV、RUN 都无关（只有"写进 FIFO"才带 !full 闸门）。
+ *   所以测量窗口**只读 idx40 差分**，不需要（也不许）抽干 FIFO —— 抽干只会让紧接着
+ *   的 CAP 取不到完整一帧。旧 RTL 是"每写一次 FIFO +1"、FIFO 满就停（上板症状
+ *   "adc_cnt 停在 1024"），那条老办法已随 RTL 一起作废；细节见 scope_v1.c §5b。
  * -------------------------------------------------------------------------- */
 #define SCOPE_FS_WIN_MS     200U    /* 测量窗口 ≥ 200 ms */
 #define SCOPE_FS_PERIOD_MS  500U    /* 重算节流：最多 500 ms 一次 */
