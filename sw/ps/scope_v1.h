@@ -22,8 +22,11 @@
  *
  *   ② idx22(AWG_CFG) 和 idx51(REC_DDS) 在 11-22 版里原本是 I2C_A_TX / TEXT_PUT
  *      （I2C 与文本层在 v1 已整体删除），v1 **重新分配**给波形发生器 / DDS。
- *      写这两个号不会打到别的功能上 —— 但 v1 位流里它们**还没实现**（CSV 标
- *      todo），所以 AWG/DDS 类命令一律回 `# ERR 501`，不许假装成功。
+ *      写这两个号不会打到别的功能上。
+ *      ★ 2026-11-29（v2.1）：board/rec_mmio.sv 已经译码这两个号（→ board/awg_dds.sv），
+ *      所以 `AWG` 命令真的能出波形；但**两个号仍然只写**（读回 0，和 idx34/38/39/43/44
+ *      一样），固件必须自己留影子（§2b）。再老的 v1 位流上写进去只是被丢弃 ——
+ *      `AWG` 仍回 OK（回包里有 inc/div 可对账），"位流有没有 AWG"由 `BODE` 探测。
  *
  *   ③ 5 个常用寄存器**没有读回通路**（34 DAC / 38 ADC_CTL / 39 ADC_CH /
  *      43 TRIG_TH / 44 TRIG_CTL，CSV 的 readback 列 = N）。所以 STAT 里所有
@@ -112,9 +115,9 @@ typedef signed long long   s64;
  *   53 / 0xD4  SYS_VER    R    0x00010001  Y  {fw_major, fw_minor, bit_build, xdc_ver}
  *                                              缺省 = 0.1 / b0 / v1（patch 由软件补 .0）
  *
- *  波形发生器（CSV 标 todo：RTL 未实现，v1 只留号）
+ *  波形发生器 / DDS（v2.1：RTL 已实现，见 board/awg_dds.sv 与 §2b）
  *   22 / 0x58  AWG_CFG    RW   0x00000000  N  [1:0]shape [2]en [7:4]div [15:8]amp
- *                                              [23:16]offset [31:24]duty
+ *                                              [23:16]offset [31:24]duty（只写，无读回）
  *
  *  IROM 热加载窗口（v1 不做 RVLOAD，只留号防撞）
  *   60 / 0xF0  IROM_WDATA W    ...        N
@@ -142,7 +145,7 @@ typedef signed long long   s64;
 #define IDX_ALM_CTL      20   /* v2: bit0=en bit1=clr [15:8]=margin（固件影子） */
 #define IDX_ALM_ST       32   /* v2: bit0=alm [31:16]=almn 低 16 位（固件影子） */
 #define IDX_PST_CNT      33   /* v2: 保护态（pst）粘滞计数（固件影子） */
-#define IDX_AWG_CFG      22   /* csv: AWG_CFG  [todo] 无 RTL ⇒ AWG 命令 501 */
+#define IDX_AWG_CFG      22   /* csv: AWG_CFG  v2.1 RTL 已译码（只写，无读回，见 §2b） */
 #define IDX_DAC          34   /* csv: DAC      W, 复位 0xFF */
 #define IDX_ADC_DATA     35   /* csv: ADC_DATA R, 只窥视不弹 */
 #define IDX_ADC_ST       36   /* csv: ADC_ST   R */
@@ -161,7 +164,7 @@ typedef signed long long   s64;
 #define IDX_RATE_DIV     48   /* csv: RATE_DIV RW, RTL 已实现（11-29），有读回 */
 #define IDX_FRAME_NS     49   /* csv: FRAME_NS RW, RTL 已实现（11-29），有读回 */
 #define IDX_GCTL         50   /* csv: GCTL     RW, RTL 已实现（11-29），部分读回 */
-#define IDX_REC_DDS      51   /* csv: REC_DDS  W,  ★H4：非 0 硬件接管 DAC */
+#define IDX_REC_DDS      51   /* csv: REC_DDS  W,  ★H4：非 0 硬件接管 DAC（v2.1 RTL 已译码） */
 #define IDX_SYS_ID       52   /* csv: SYS_ID   R, 魔术 0x53434F50 */
 #define IDX_MAGIC        IDX_SYS_ID    /* 旧名兼容 */
 #define IDX_SYS_VER      53   /* csv: SYS_VER  R */
@@ -226,6 +229,68 @@ typedef signed long long   s64;
 #define SCOPE_FFT_MID     512U
 #define SCOPE_FFT_MAX     1024U
 #define SCOPE_FFT_MAXPTS  SCOPE_FFT_MAX   /* 工作区按最大档开 */
+
+/* =============================================================================
+ * 2b. v2.1：AWG_CFG(22) / REC_DDS(51) 的位域与频率律
+ * -----------------------------------------------------------------------------
+ * 位域**逐字**抄 docs/寄存器表_v1.md 表 B（也是 board/rec_mmio.sv 的译码）：
+ *   [1:0] shape 0=正弦 1=三角 2=方波 3=锯齿
+ *   [2]   en          1 = DDS 拥有 DAC（**赢过** idx34）
+ *   [7:4] div         1..15（写 0 当 1）；**只影响粗调**频率
+ *   [15:8] amp        幅度，128 = 单位增益（code = offset + ((raw−128)·amp)>>7）
+ *   [23:16] offset    直流偏置（码值），128 = 中点
+ *   [31:24] duty      方波占空比 = duty/256（正弦/三角/锯齿不用）
+ *
+ * ★ 频率律（唯一来源：board/awg_dds.sv 的 `inc = tuning != 0 ? tuning :
+ *   2^32/(2·div)`，相位**每个 sample_tick 推进一步**，sample_tick = 每次 XADC
+ *   转换 = fclk/312）：
+ *     细调（idx51 ≠ 0）：f = inc × fs_conv / 2^32     ← 固件主用这条
+ *     粗调（idx51 == 0）：inc = 2^32/(2·div)，f = fs_conv/(2·div)（div 1..15）
+ *   fs_conv = fclk/312（**不除 RATE_DIV**：抽点只决定进 FIFO 的样本数，DAC/DDS
+ *   仍按每个转换更新；RATE_DIV>1 时帧里"每周期样本数"会 ×rate，判据 #11/#13 要求 R=1）。
+ *   ★ 这**不是**"相位每个 sample_tick/div 推进一步"：那种写法配上
+ *   inc=2^32/(2·div) 会得到 fs/(2·div²)，与契约的 fout=fs/(2·div) 差一个 div，
+ *   也凑不出 #11 的 256 周期。RTL 的实现（本固件按它写）与契约公式一致。
+ * ========================================================================== */
+#define AWG_SHAPE_SINE    0U
+#define AWG_SHAPE_TRI     1U
+#define AWG_SHAPE_SQUARE  2U
+#define AWG_SHAPE_SAW     3U
+#define AWG_CFG_SHAPE(s)  (((u32)(s)) & 0x3U)
+#define AWG_CFG_EN        0x4U
+#define AWG_CFG_DIV(d)    ((((u32)(d)) & 0x0FU) << 4)
+#define AWG_CFG_AMP(a)    ((((u32)(a)) & 0xFFU) << 8)
+#define AWG_CFG_OFF(o)    ((((u32)(o)) & 0xFFU) << 16)
+#define AWG_CFG_DUTY(d)   ((((u32)(d)) & 0xFFU) << 24)
+#define AWG_DIV_MIN       1U
+#define AWG_DIV_MAX       15U
+#define AWG_AMP_DEF       128U    /* 单位增益 */
+#define AWG_OFF_DEF       128U    /* 量程中点 */
+#define AWG_DUTY_DEF      128U    /* 方波 50%，其它形状不用 */
+#define AWG_SHAPE_DEF     AWG_SHAPE_SINE
+
+/* ---- v2.1：BODE 扫频（docs/SPEC_v2_增量.md §2.3；docs/协议_v1.md §2.5 第 19 条）--
+ * 默认 12 点 = 档案 `_t6csv/bode.csv` 的 12 个频点（100 Hz … 19,953 Hz，等比）。
+ * ★ 每个频点两套口径（**故意不同，别混**；2026-11-29 晚按真板结果改过）：
+ *   `a=`   = 测量帧的**时域峰峰值**（12 位码，`max−min`，与 `MEAS` 的 vpp 同口径）。
+ *            测量帧长度 = `max(NS,128)`（默认 1024）：100 Hz 覆盖 0.88 个周期，
+ *            1.1 kHz 以上 ≥1 个周期 ⇒ 峰峰值 = 该频点的真实摆幅，与 FFT bin 对齐无关。
+ *            （用 128 点时 100 Hz 只有 0.11 个周期，峰峰值最坏只剩 ~34%，会假 FAIL。）
+ *   `re=`/`im=` = 同一帧**前 128 点**的 128 点 Hann + Q15 FFT 的实部/虚部（未归一化）。
+ *            低频点必然落在 DC/低 bin（100/162/262/424 Hz → bin 0，686/1110 → bin 1），
+ *            被频谱泄漏主导 —— 这是 128 点分辨率的上限，**不是 bug**，别拿它算 #15。
+ * 两者都不是新数学：vpp 就是一遍 min/max，FFT 复用 `fft_prepare()+fft_run()`。 */
+#define SCOPE_BODE_PTS_DEF      12U
+#define SCOPE_BODE_PTS_MIN      4U
+#define SCOPE_BODE_PTS_MAX      16U
+#define SCOPE_BODE_N            128U   /* re/im 的 FFT 点数（档案档位）；也是 vpp 窗口下限 */
+#define SCOPE_BODE_AMP          AWG_AMP_DEF   /* 固定幅度：单位增益 */
+#define SCOPE_BODE_OFF          AWG_OFF_DEF   /* 固定偏置：中点 */
+#define SCOPE_BODE_SETTLE_PRD   5U     /* settle ≥5 个周期 */
+#define SCOPE_BODE_SETTLE_MINMS 10U    /* 另见 scope_v1.c §10c 的 FIFO 深度论证 */
+#define SCOPE_BODE_F_LO         100U
+#define SCOPE_BODE_F_HI         19953U
+#define SCOPE_BODE_ARCH_PTS     12U    /* 档案频点个数 */
 
 /* 触发控制位（idx44） */
 #define TRIG_EN           0x1U

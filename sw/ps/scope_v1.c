@@ -58,6 +58,32 @@
  *     188,416 B 的链接区余量 ≈ 147 KB。**v2 的 8 KB FFT 工作区是有意从余量里拿的**
  *     （OCM 比 DDR 快且不占 MMU 配置；1024 点两次 4 KB 数组刚好放得下）。
  *
+ *   ★ v2.1（2026-11-29，第二轮：AWG + BODE）实测账单，`arm-none-eabi-size -A`：
+ *     .text   15,976 B   （比 v2.0 +2,272：AWG 频率律/探测/命令 + BODE 频点表/三行回包
+ *                          + fft_prepare() 抽取给 BODE 复用）
+ *     .rodata  5,844 B   （+432：BODE 的 12 点档案表 + 13 个 Q16 等比常量 + HELP/错误串）
+ *     .data       72 B   （不变）
+ *     .bss    11,064 B   （+8：AWG 影子 g_awg_cfg/g_awg_inc）
+ *     .stack 6,144 / .irq_stack 2,048（链接脚本，不变）
+ *     段末尾 = 0xA0C0（41,152 B）；`.sd_buf` 基址按 4 KB 对齐到 0xB000，
+ *     可用 SD 缓冲 = 0x1FFF0 − 0xB000 = 86,000 B ≥ 16 KB（链接期 ASSERT 兜底）；
+ *     188,416 B 的链接区余量 = **143,360 B（≈140 KB）**。新加的 2,704 B 代码/常量
+ *     全部来自余量（v2.0 之后 .sd_buf 还剩 90 KB），没有挪栈、没有动 0x1FFF0。
+ *
+ *   ★ v2.2（2026-11-29，第二轮：AWG 形状参数 + PROD 2 块门控 + STAT blk=）实测账单：
+ *     .text   16,648 B   （比 v2.1 +672：shape 解析/回包、blk 武装/保持/关闭、STAT blk=）
+ *     .rodata  5,920 B   （+76：新 HELP/错误串）
+ *     .data       72 B   （不变）
+ *     .bss    11,072 B   （+8：g_blk / g_blk_mode）
+ *     .stack 6,144 / .irq_stack 2,048（链接脚本，不变）
+ *     段末尾 = 0xA3B0（41,904 B）；`.sd_buf` 基址仍对齐到 0xB000，
+ *     可用 SD 缓冲 = 86,000 B ≥ 16 KB；链接区余量仍是 **143,360 B**（0xB000 之前没跨页）。
+ *
+ *   ★ v2.3（2026-11-29 晚，BODE 的 `a=` 改成时域峰峰值）实测账单：
+ *     .text   16,728 B（+80：vpp 的 min/max 扫描 + bode_win_len）
+ *     .rodata  5,920 B（不变）  .data 72 B  .bss 11,072 B（不变）
+ *     段末尾 = 0xA400（41,984 B），`.sd_buf` 基址仍 0xB000，链接区余量 143,360 B。
+ *
  * 本文件的每一个全局量（全部静态分配，无 malloc）：
  *   g_jtag_line[64]  char         64 B   JTAG 命令邮箱的数据区（非 static，见 §8）
  *   g_jtag_len       u32           4 B   邮箱长度（非 static）
@@ -68,6 +94,8 @@
  *   g_env[256]       u16         512 B   128 对 MIN/MAX（存全 12 位）
  *   实测 fshw/fclk 状态 u32×10      40 B   g_fshw_meas / g_fclk_meas / g_fs_win_*（见 §1.6）
  *   其余状态/计数器  u32×~20      80 B   g_rate/g_ns/g_ch/...（见 §1）
+ *   g_awg_cfg/g_awg_inc u32×2       8 B   idx22/idx51 的软件影子（两个寄存器都只写，见 §1.8）
+ *   g_blk/g_blk_mode u32×2          8 B   idx38.bit3 影子 + 块循环标志（见 §1.4b）
  *   ------------------------------------------------------------------------
  *   合计 2,872 B（.data 72 + .bss 2,800，不含栈）。.text 10,040 B（-Os）。整包远小于 180 KB 预算
  *   ⇒ 剩下的空间全部留给栈 + 将来的缓冲，不再出现 11-22 那种"余量 1,304 B"。
@@ -130,7 +158,21 @@ static u32 g_trg_edge;  /* 4 B  边沿：0=上升 1=下降 */
 static u32 g_run;       /* 4 B  运行标志（STAT 的 run=） */
 static u32 g_env_on;    /* 4 B  预览包络（ENV） */
 static u32 g_fmt;       /* 4 B  输出档：0=CSV 1=二进制（FMT） */
-static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控 */
+static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控（v2.1 起 2 还开块门控） */
+
+/* --- 1.4b v2.1：块门控影子（idx38.bit3 = ADC_CTL blk）---------------------
+ * 为什么需要两个变量：
+ *   g_blk      当前**应该**写进 idx38.bit3 的电平。`adc_prepare()`/`fifo_drain()`
+ *              每次写 ADC_CTL 都必须带上它 —— rec_mmio 对 idx38 的译码是
+ *              `blk_r <= wdata[3]` 无条件执行，所以哪怕写一个 0x4（POP）也会把
+ *              blk 清掉；不带这个位重写就等于"取第一个样本时把块门控关了"。
+ *   g_blk_mode 1 = 正在 `PROD 2` 的块循环里（每个帧要 GCTL.RESET 重新武装一块）。
+ *              `CAP`/`PRE`/`MEAS`/`FFT`/`BODE`/`PROD 0|1` 都会把它清 0 —— 块模式
+ *              是一次性的连续出帧模式，一次性命令不该被上一条命令留下的 blk 卡住。
+ * 硬件侧：rec_mmio 里 idx38 的读回只给 bit3（其余位 0），所以 STAT 的 `blk=`
+ * 取"硬件读回 OR 影子"：新位流看到真值，老位流读 0 时退回影子。 */
+static u32 g_blk;        /* 4 B  idx38.bit3 影子（0/1） */
+static u32 g_blk_mode;   /* 4 B  1 = PROD 2 块循环进行中 */
 
 /* --- 1.5 计数器/节拍 ------------------------------------------------------ */
 static u32 g_seq;         /* 4 B 帧序号（二进制包里的 seq） */
@@ -203,6 +245,16 @@ static u32 g_fft_us;         /* 4 B  最近一次 FFT 的纯计算耗时（µs�
 /* FFT 工作区：1024 点 32 位实/虚部。放在 .bss（不占 .text），共 8 KB。 */
 static s32 g_fft_re[SCOPE_FFT_MAX];   /* 4,096 B */
 static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
+
+/* --- 1.8 v2.1：AWG 影子 ---------------------------------------------------
+ * idx22(AWG_CFG) 与 idx51(REC_DDS) **都是只写**（board/rec_mmio.sv 2026-11-29
+ * 的译码不给读回，与 idx34/38/39/43/44 一致）⇒ 固件必须自己记着写了什么：
+ *   g_awg_cfg  最近一次写进 idx22 的 32 位字（含 en/shape/div/amp/off/duty）
+ *   g_awg_inc  最近一次写进 idx51 的相位增量（0 = 交还软件 DAC，H4）
+ * 没有这两个影子，`AWG 0` 就不知道该保留哪些位/清哪些位，`DAC n` 之后的
+ * "DDS 到底还开不开"也无从判断。 */
+static u32 g_awg_cfg;        /* 4 B */
+static u32 g_awg_inc;        /* 4 B */
 
 /* 前向声明（host 自测要用） */
 static void host_early_init(void);
@@ -280,6 +332,15 @@ static int parse_u32(const char *s, u32 *out)
 
 static u32 g_mm[64];              /* 256 B 假寄存器窗口 */
 static u32 g_wave_phase;          /*   4 B 假波形相位 */
+/* v2.1：1 = 假模型按 v2.1 位流建模 idx22/idx51（idx58 高字节 = 真正送 DAC 的字节）；
+ * 0 = 按 v1 位流建模（idx22/idx51 没译码，idx58 高字节硬接 8'hFF）。BODE 的
+ * "位流里没有 AWG ⇒ 501" 那条判据就靠把它拨到 0 来测。 */
+static u32 g_host_awg_present = 1U;
+/* v2.1：1 = GCTL.RESET 之后自动补一帧假样本（模拟"真板上采样器一直在转"）。
+ * 假模型只在测试显式调 host_fifo_fill()/host_adc_convert() 时才产生样本，
+ * 而 PROD 2 的块模式天然是"RESET 重新武装 → 采样器填满一块"；默认 0（不改变
+ * 老测试的 FIFO 语义），只有块门控那条测试会临时打开它。 */
+static u32 g_host_refill = 0U;
 static char g_out[4096];          /* 4 KB 自测输出捕获（只在 host 里用） */
 static u32 g_out_len;             /*   4 B */
 static u32 g_tx_bytes;            /*   4 B */
@@ -295,6 +356,9 @@ static char g_out_at_first_mmio[192];   /* 192 B 第一次 MMIO 之前的输出�
 /* 开机脚本窗口（0x1F000 起，见 scope_v1.h §4b）的假内存：真板上是 OCM，
  * host 上必须是普通数组 —— 否则 boot_script_run() 会去解引用 0x1F000。 */
 static u32 g_host_script[(SCOPE_SCRIPT_MAX_LEN + 8U + 3U) / 4U];   /* 752 words */
+
+/* 前向声明：定义在 §3a 末尾（mmio_wr 的 GCTL.RESET 分支要用它补块模式那一帧）。 */
+static void host_fifo_fill(u32 n);
 
 /* 方波 + 锯齿，12 位码，按 XADC 的**左对齐 16 位**摆放（[15:4] 是码） */
 static u32 host_wave(void)
@@ -402,6 +466,27 @@ static inline void mmio_wr(u32 idx, u32 v)
             g_mm[IDX_ADC_CNT] = 0U;
             g_mm[IDX_ADC_ST]  = 0U;
             host_st_refresh();                   /* 同时把 ADC_LVL 归 0 */
+            /* v2.1：块模式（PROD 2）每次都靠 GCTL.RESET 重新武装一块，而真板的
+             * 采样器在 RESET 之后会继续转换、把新的一块填满。假模型不会自己跑，
+             * 所以测试要打开 g_host_refill 让 RESET 顺手补满 FIFO。 */
+            if (g_host_refill != 0U) { host_fifo_fill(1024U); }
+        }
+    } else if (idx == IDX_AWG_CFG) {
+        /* v2.1 假模型：idx22 **只写**，但它通过板级 mux 驱动 DAC；idx58 的高字节
+         * 就是真正送进 DAC 的那个字节（board_top_ps_rec §3c 的 dac_mux_data）。
+         * raw = f(shape, phase)：这里不建模波形，只建模固件**探测**用的 amp=0 常量
+         * 情形（code = clamp(offset)）；amp≠0 时给个中点 0x80 占位（探测不看它）。
+         * en=0 ⇒ mux 选 idx34 的软件 DAC 影子（与 RTL 的 dac_src_awg 一致）。
+         * g_host_awg_present=0 时模拟 v1 位流：idx22 写丢弃，idx58 高字节恒 0xFF（H6）。 */
+        if (g_host_awg_present != 0U) {
+            u32 hi;
+
+            if ((v & AWG_CFG_EN) != 0U) {
+                hi = ((((v >> 8) & 0xFFU) == 0U) ? ((v >> 16) & 0xFFU) : 0x80U);
+            } else {
+                hi = g_mm[IDX_DAC] & 0xFFU;
+            }
+            g_mm[IDX_ADC_PAIR] = (g_mm[IDX_ADC_PAIR] & 0xFFU) | (hi << 8);
         }
     }
 }
@@ -695,6 +780,16 @@ static void tick_poll(void)
 static u32 elapsed_ms(u32 since)
 {
     return (g_ms >= since) ? (g_ms - since) : 0U;
+}
+
+/* 忙等 ms 毫秒，只喂节拍（与 PLCLK TICK 同一条路径：GT 在跑就用 GT，host/兜底
+ * 用循环计数）。**不碰 MMIO、不喂狗** —— 调用者都是短等待（AWG 探测 1 ms、
+ * BODE 每点 settle ≤51 ms，整条 BODE 最坏 ~320 ms « 2 s 看门狗超时）。 */
+static void wait_ms(u32 ms)
+{
+    u32 t0 = g_ms;
+
+    while (elapsed_ms(t0) < ms) { tick_poll(); }
 }
 
 /* =============================================================================
@@ -1196,6 +1291,17 @@ static void frame_csv_env(u32 pairs)
 /* =============================================================================
  * 10. 采样：FIFO 排空 + 包络
  * ============================================================================= */
+/* ---- v2.1 块门控：**所有** idx38 写都走这里，带上当前的 blk 电平 ----------
+ * 为什么每一笔 ADC_CTL 写都要带 bit3：rec_mmio 对 idx38 的译码是
+ *   `blk_r <= wdata[3]`（**无条件**，与 bit2/en 的特判无关），所以写 0x3
+ *   （en|clr_ovf）或 0x4（POP）都会顺手把 blk 清 0。块模式下取一帧要 POP
+ *   ns 次（最多 1024 次），不带这个位等于"第一个样本就把块门控关了"。
+ * 反过来，非块模式（g_blk=0）时这个函数与原写法逐字节一致（0x3 / 0x4）。 */
+static u32 adc_ctl_word(u32 base)
+{
+    return base | ((g_blk != 0U) ? ADC_CTL_BLK(1) : 0U);
+}
+
 static void adc_prepare(void)
 {
     /* H3：0x3 = en=1 + clr_ovf=1，**绝不是 0x2**（0x2 会顺手关掉 ADC）。
@@ -1203,7 +1309,7 @@ static void adc_prepare(void)
      * ★ 这里**只**动 ADC_CTL：本函数每帧都调（frame_send），要是顺手写
      *   GCTL.RESET，等于每帧先把 FIFO 清空再去取 —— CAP 恒 0 点。
      *   开机那次清空见 acq_start_clean()。 */
-    mmio_wr(IDX_ADC_CTL, ADC_CTL_EN_CLR);
+    mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_EN_CLR));
 }
 
 /* 开机把采集引擎拉到**确定**的起点：先 en|clr（ADC_CTL=0x3），再打一拍
@@ -1217,6 +1323,43 @@ static void acq_start_clean(void)
 {
     adc_prepare();
     mmio_wr(IDX_GCTL, GCTL_RESET);
+}
+
+/* 关块门控。`PROD 0|1`、`STOP`、`CAP`/`PRE`、`MEAS`/`FFT`/`BODE` 都先调它：
+ * 块模式是"连续出帧 + 每帧 RESET 重新武装"的一次性模式，一次性命令不该被
+ * 上一条命令留下的 blk 卡住（否则 block 已收满、再取就是 0 个样本 ⇒ 503）。 */
+static void blk_off(void)
+{
+    u32 was = g_blk;
+
+    g_blk      = 0U;
+    g_blk_mode = 0U;
+    /* ★ 只在**原本开着**的时候才写寄存器：ADC_CTL 的 bit1 是 clr_ovf，随手多写
+     * 一次会把"上一帧之后攒下的溢出"提前清掉，`pst` 就永远数不到它（host 自测
+     * 的 "pst counts ovf frames" 就是这么抓到这条的）。关着的状态下这是纯 no-op。 */
+    if (was != 0U) {
+        mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_EN_CLR));   /* = 0x3，bit3 = 0 */
+    }
+}
+
+/* 武装块门控（`PROD 2`）。顺序是**硬要求**：
+ *   1) GCTL.RESET      清 FIFO/帧内位置，重新武装一块（RTL 里 acq_reset 清 blk_stop）
+ *   2) ADC_CTL = 0xB   = en|clr_ovf|blk —— blk 的上升沿才是"新块开始"
+ *   3) GCTL.RUN        最后才让采样器跑
+ * ★ 为什么 blk 必须在 RUN 之前：反过来的话采样器先自由跑了几拍，块会多收样本；
+ *   RTL 正在把"上升沿那一拍"也闸掉，但固件按**最安全**的顺序走，不赌 RTL 的细节。
+ * ★ 绝不能只写 0x8：H3 的连带效应是 bit2=0 时 en 被写成 wdata[0]=0 ⇒ 采样停。 */
+static void blk_arm(void)
+{
+    g_blk      = 1U;
+    g_blk_mode = 1U;
+    /* 0) 先停写：如果上一条是 PROD 1（run=1），RESET 之后到置 blk 之间会有几个
+     *    样本漏进 FIFO（AXI 写之间 ~几百 ns，@116 kSa/s 约 0~1 个），块就不再"正好
+     *    frame_ns 个"。先 RUN=0 从根上关掉这个窗口，等 blk 就位再 RUN。 */
+    mmio_wr(IDX_GCTL, GCTL_STOP);
+    mmio_wr(IDX_GCTL, GCTL_RESET);                        /* 1) 重新武装块（清 FIFO/帧内位置） */
+    mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_EN_CLR));   /* 2) = 0xB：en|clr_ovf|blk */
+    mmio_wr(IDX_GCTL, GCTL_RUN);                          /* 3) 最后 RUN */
 }
 
 /* 从 FIFO 取 want 个样本；返回实际拿到的个数（FIFO 空了就提前收工）。
@@ -1234,7 +1377,7 @@ static u32 fifo_drain(u32 want, u16 *dst)
 
         /* XADC 左对齐：12 位码在 [15:4]（& 0x0FFF 会取成低 12 位，历史 bug） */
         dst[n] = (u16)((mmio_rd(IDX_ADC_DATA) >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
-        mmio_wr(IDX_ADC_CTL, ADC_CTL_POP);               /* 只弹，不动 en */
+        mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));  /* 只弹，不动 en/blk */
         n++;
     }
     return n;
@@ -1422,6 +1565,11 @@ static int frame_send(int trig_only)
     u8 flags = 0U;
     int trig_fired;
 
+    /* v2.1 块模式（PROD 2）：每帧前 GCTL.RESET 重新武装一块。
+     * RTL 语义：blk=1 时只填 frame_ns 个样本就停写，直到 acq_reset；RESET 不动
+     * run/blk，只清 FIFO/帧内位置。所以"一帧 = 一个块"在这里是逐帧成立的。 */
+    if (g_blk_mode != 0U) { mmio_wr(IDX_GCTL, GCTL_RESET); }
+
     n = frame_grab(g_ns);                 /* v2: 取帧 + pst/alm/cnt64 观察（§10b） */
 
     trig_fired = ((mmio_rd(IDX_TRIG_ST) & 0x1U) != 0U) ? 1 : 0;
@@ -1460,6 +1608,168 @@ static int frame_send(int trig_only)
     frame_note_tx(t0, g_tx_bytes_all - b0);
     g_seq++;
     return 0;
+}
+
+/* =============================================================================
+ * 10c. v2.1：AWG 频率律 / 编程 / "位流里到底有没有 AWG" 探测
+ * -----------------------------------------------------------------------------
+ * 频率律的**唯一来源**是 board/awg_dds.sv（同事正在写的那份 RTL），三个事实：
+ *   ① 相位**每个 sample_tick 推进一步**，sample_tick = 每次 XADC 转换 = fclk/312；
+ *      不除 div，也不除 RATE_DIV（RATE_DIV 只抽点进 FIFO 的样本）。
+ *   ② 细调：idx51(REC_DDS) ≠ 0 ⇒ 用它当每拍相位增量，div 完全不参与：
+ *        f = inc × fs_conv / 2^32
+ *   ③ 粗调：idx51 == 0 ⇒ inc 来自 idx22.div 的常量表（2^32/(2·div)）：
+ *        f = fs_conv / (2·div)      div = 1..15  ⇒  fs/30 … fs/2
+ *   ⇒ 固件策略：**能精确就精确**（细调写 idx51）；只有请求的频率正好落在粗调
+ *   网格上（hz == fs_conv/(2·div) 的整数部分）才走 div-only（idx51 写 0），这样
+ *   老/半成品位流只要译码了 idx22 也能出正确频率，且粗调律可被独立验到。
+ *
+ * ★ 与任务书"increment is applied once per sample tick / div"的差异（如实记录）：
+ *   若真按 fs/div 推进、inc 又按 2^32/(2·div) 算，合成频率是 fs/(2·div²)，
+ *   与 docs/SPEC_v2_增量.md §3 的 fout = fs/(2·div) 差一个 div 因子，#11 的
+ *   "1024 点 = 256 个周期"也凑不出来。RTL 选的是与契约公式一致的那条，本固件
+ *   按 RTL 写；**这个差异要报给 lead**（见本条 + docs/协议_v1.md §2.5 第 15 条）。
+ * ========================================================================== */
+
+/* DDS 节拍频率：fs_conv = fclk/312。fclk 用**实测值**（g_fclk_meas，与 STAT/FFT
+ * 同源），老位流没有 idx42 时才退回常量 —— 这是 11-22 的老坑"拿编译期常数算 DDS"。*/
+static u32 awg_fs_conv(void)
+{
+    u32 fclk = (g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ;
+    u32 fs   = fclk / SCOPE_FS_DEN;
+
+    return (fs != 0U) ? fs : 1U;
+}
+
+/* 帧内有效采样率（FFT/BODE 用）：fs_frame = fclk/(312×rate)。与 fn_fft 的 fs=
+ * 完全同一式子（抽点后每帧收的样本率）。 */
+static u32 frame_fs_hz(void)
+{
+    u32 fclk = (g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ;
+
+    return fclk / (SCOPE_FS_DEN * (u32)g_rate);
+}
+
+/* 最近的粗调分频：div = round(fs/(2·hz))，钳到 1..15（RTL 的 div 是 4 位）。 */
+static u32 awg_div_for(u32 hz, u32 fs)
+{
+    u32 div;
+
+    if (hz == 0U) { return AWG_DIV_MIN; }
+    div = (fs + hz) / (2U * hz);          /* +hz 再整除 = 四舍五入 */
+    if (div < AWG_DIV_MIN) { div = AWG_DIV_MIN; }
+    if (div > AWG_DIV_MAX) { div = AWG_DIV_MAX; }
+    return div;
+}
+
+/* 粗调增量：**逐位等于 awg_dds.sv 的常量表**（2^32/(2·div) 向下取整）。
+ * 不查表：div 只有 1..15，2^31/div 就是表里的值（host 自测逐档比对过）。 */
+static u32 awg_inc_coarse(u32 div)
+{
+    if ((div < AWG_DIV_MIN) || (div > AWG_DIV_MAX)) { div = AWG_DIV_MIN; }
+    return 0x80000000UL / div;
+}
+
+/* 细调增量：inc = round(hz × 2^32 / fs)，四舍五入（+fs/2 再整除）。 */
+static u32 awg_inc_fine(u32 hz, u32 fs)
+{
+    u64 num = (((u64)hz) << 32) + ((u64)fs / 2ULL);
+
+    return (u32)(num / (u64)fs);
+}
+
+/* 反过来：这个增量在硬件上到底出多少 Hz（四舍五入到 1 Hz）。
+ * 回包必须打这个值而不是用户请求值 —— 32 位相位量化会让 1000.0 Hz 变成 999.99…。 */
+static u32 awg_f_from_inc(u32 inc, u32 fs)
+{
+    return (u32)(((((u64)inc) * (u64)fs) + 0x80000000ULL) >> 32);
+}
+
+/* 算频率 → 写 idx22 + idx51 → 更新影子。out_* 可为 NULL（BODE 不关心）。
+ * mode: 0 = 粗调（只靠 div，idx51 写 0）；1 = 细调（idx51 = 相位增量）。
+ * shape: 0 正弦 / 1 三角 / 2 方波 / 3 锯齿（idx22[1:0]，见 board/awg_dds.sv）。 */
+static void awg_program(u32 hz, u32 amp, u32 off, u32 shape,
+                        u32 *out_div, u32 *out_inc, u32 *out_f, u32 *out_mode)
+{
+    u32 fs    = awg_fs_conv();
+    u32 div   = awg_div_for(hz, fs);
+    u32 inc_c = awg_inc_coarse(div);
+    u32 inc_f = awg_inc_fine(hz, fs);
+    u32 fc    = fs / (2U * div);          /* 粗调网格上最接近的那个频率 */
+    u32 inc, f_act, cfg, mode;
+
+    if ((hz != 0U) && (hz == fc)) {
+        /* 请求值正好落在粗调网格上：走 div-only（idx51 = 0）。
+         * ★ 写 0 而不是写 inc_c：只有 0 才让 RTL 用 idx22.div 的常量表 ——
+         *   这是 H4（"写 0 交还软件 DAC"）之外，粗调路径存在的唯一理由。 */
+        inc  = inc_c;
+        mode = 0U;
+    } else {
+        inc  = inc_f;
+        mode = 1U;
+    }
+    if (inc == 0U) { inc = 1U; }          /* fs 异常大时的下限，正常不可达 */
+    f_act = awg_f_from_inc(inc, fs);
+
+    cfg = AWG_CFG_SHAPE(shape) | AWG_CFG_EN | AWG_CFG_DIV(div)
+        | AWG_CFG_AMP(amp) | AWG_CFG_OFF(off) | AWG_CFG_DUTY(AWG_DUTY_DEF);
+
+    /* 先写配置（en/amp/off 就位）再写频率字：反过来的话 DDS 会先用旧 amp 跑几拍。 */
+    mmio_wr(IDX_AWG_CFG, cfg);
+    mmio_wr(IDX_REC_DDS, (mode == 0U) ? 0U : inc);
+    g_awg_cfg = cfg;
+    g_awg_inc = (mode == 0U) ? 0U : inc;
+
+    if (out_div  != NULL) { *out_div  = div; }
+    if (out_inc  != NULL) { *out_inc  = inc; }
+    if (out_f    != NULL) { *out_f    = f_act; }
+    if (out_mode != NULL) { *out_mode = mode; }
+}
+
+/* `AWG 0`：关 DDS、交还软件 DAC。**两条都要写**（board/awg_dds.sv 头注释）：
+ *   idx22.en=0 **且** idx51=0 —— 只清一条，另一条还会让 DDS 拥有 DAC（H4）。
+ * 保留 shape/div/amp/off/duty，下一次 `AWG <hz>` 只改频率时人眼还能看出上次的配置。 */
+static void awg_off(void)
+{
+    u32 cfg = g_awg_cfg & ~AWG_CFG_EN;
+
+    mmio_wr(IDX_AWG_CFG, cfg);
+    mmio_wr(IDX_REC_DDS, 0U);
+    g_awg_cfg = cfg;
+    g_awg_inc = 0U;
+}
+
+/* -----------------------------------------------------------------------------
+ * "位流里到底有没有 AWG" —— BODE 的 501 判据（AWG 命令自己**不**判，
+ * 见 fn_awg 头注释：它只写两个只写寄存器，老位流上写了也是丢弃，回 OK 不撒谎 ——
+ * 回包里明确写了 inc/div，硬件在不在由 PLCHK/BODE 判）。
+ *
+ * 探测手段只有一个可用观测口：**idx58 的高字节 = 真正送进 DAC 的那个字节**
+ * （board_top_ps_rec §3c：v2 起 dac_byte_eff = dac_mux_data；v1 里它硬接 8'hFF，H6）。
+ * 做法：amp=0 ⇒ code = clamp(offset) 与相位/波形无关，于是"只改 offset"必须让
+ * idx58 高字节跟着变（0x00 → 0x4D）。
+ *   · v2.1 位流：idx22 被译码、DDS 拥有 DAC ⇒ 读到 0x00 / 0x4D ⇒ 有 AWG；
+ *   · v1 位流（含 core_c4）：idx22 写丢弃、idx58 高字节恒 0xFF ⇒ 读到 0xFF/0xFF ⇒ 没有。
+ * 探测结束**一定**把 idx22.en 清掉 + idx51 写 0，把 DAC 交还软件（不留下副作用）。
+ * 注意：这条探测不依赖 §7.1 的那根 DAC→XADC 跳线 —— idx58 取的是寄存器输出，
+ * 不是模拟回采；跳线只影响 BODE 的**数值**是否有意义。
+ * -------------------------------------------------------------------------- */
+static int awg_probe(void)
+{
+    u32 base = AWG_CFG_EN | AWG_CFG_SHAPE(AWG_SHAPE_SINE) | AWG_CFG_DIV(1U)
+             | AWG_CFG_AMP(0U);
+    u32 v0, v1;
+
+    mmio_wr(IDX_REC_DDS, 0U);                 /* 先确保不是 DDS 细调在跑 */
+    mmio_wr(IDX_AWG_CFG, base | AWG_CFG_OFF(0x00U));   /* code = 0x00 */
+    wait_ms(1U);                              /* ≥1 ms = ≥116 个 sample_tick */
+    v0 = (mmio_rd(IDX_ADC_PAIR) >> 8) & 0xFFU;
+    mmio_wr(IDX_AWG_CFG, base | AWG_CFG_OFF(0x4DU));   /* code = 0x4D */
+    wait_ms(1U);
+    v1 = (mmio_rd(IDX_ADC_PAIR) >> 8) & 0xFFU;
+
+    awg_off();                                /* 复原：DAC 交还软件 */
+    return ((v0 == 0x00U) && (v1 == 0x4DU)) ? 1 : 0;
 }
 
 /* =============================================================================
@@ -1542,13 +1852,22 @@ static int fn_plclk(int argc, char **argv);
 static int fn_meas(int argc, char **argv);
 static int fn_fft(int argc, char **argv);
 
+/* ---- 11.13 BODE（v2.1 新增的第 19 条；依赖 AWG，实现放在 fft_run 之后）--- */
+static int fn_bode(int argc, char **argv);
+
 /* -----------------------------------------------------------------------------
- * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条**（docs/SPEC_v2_增量.md §5）。
- * v2.0 只加了两条：`MEAS`（窗内测量）与 `FFT`（帧内频谱），插在 `CAP` 后面
- * —— 因为它俩和 `CAP` 一样是"取一帧然后做点事"，排在一起读 HELP 最顺。
+ * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条**（docs/协议_v1.md
+ * §2.4 / docs/SPEC_v2_增量.md §2/§5）。
+ *   v2.0 加了 `MEAS`（窗内测量）与 `FFT`（帧内频谱），插在 `CAP` 后面 ——
+ *   它俩和 `CAP` 一样是"取一帧然后做点事"，排在一起读 HELP 最顺；
+ *   v2.1 加了 `BODE`（扫频），**追加在最后**（紧跟 `AWG`，因为它必须先有 AWG；
+ *   也守住"只在末尾追加、v1/v2.0 的顺序一个都不动"）。
  * v1 的 16 条**名字、顺序、参数个数、回包原文一个都没动**（除了 `LVL` 多了两个
  * 可省略的位置参数，见 §11.6 的 fn_lvl 注释）。
- * 仍然不允许出现：BODE/THD/CAL/AUTOCAL/WIFI/SDxxx/RVLOAD（第二轮其他阶段）。
+ * 仍然不允许出现：RVLOAD/FEATX（第二轮其他阶段）、THD/CAL/AUTOCAL/WIFI/SD*。
+ * 条数口径：16 + MEAS + FFT + BODE = **19**；契约的 21 条还差 RVLOAD/FEATX 两条
+ * （16+5=21，见 docs/SPEC_v2_增量.md §2 的标题）。门禁 diag/accept.py 的
+ * CMD_COUNT 同值。
  * argc = 参数个数（不含命令名）；-1 = 变长（由 fn 自己校验）。
  * help = 一行 ASCII（走串口，不用中文，免得 PC 端编码猜错）。
  * -------------------------------------------------------------------------- */
@@ -1575,9 +1894,10 @@ static const struct cmd CMDS[] = {
     { "MEAS",  0, "measure min/max/vpp/mean of one frame",    fn_meas },
     { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
     { "PRE",   1, "<1..8> capture n frames back-to-back",     fn_pre  },
-    { "PROD", -1, "<0|1|2> continuous frames 0=stop",         fn_prod },
-    { "DAC",   1, "<0..255> software DAC (clears REC_DDS)",   fn_dac  },
-    { "AWG",  -1, "<hz> [amp] [off] -- not implemented in v1", fn_awg },
+    { "PROD", -1, "<0|1|2> frames; 2 = trig + block gating",  fn_prod },
+    { "DAC",   1, "<0..255> software DAC (clears REC_DDS+en)", fn_dac  },
+    { "AWG",  -1, "<hz> [amp] [off] [0-3|sin|tri|sq|saw]",    fn_awg  },
+    { "BODE", -1, "[4..16] sweep AWG->FFT, 12 points default", fn_bode },
 };
 
 /* 别名：不占命令表位（v1 硬上限 16 条），但用户输入的这三个名字都要能用。
@@ -1656,6 +1976,17 @@ static char *fmt_num(char *p, u32 v)
     return p;
 }
 
+/* 有符号十进制（BODE 的 re/im 可以为负；幅度 ≤ 2.1e6，不会碰到 INT32_MIN 的
+ * "取负溢出"边界）。与 fmt_num 一样只往调用者的缓冲里写，不发串口。 */
+static char *fmt_snum(char *p, s32 v)
+{
+    if (v < 0) {
+        *p++ = '-';
+        return fmt_num(p, (u32)(-v));
+    }
+    return fmt_num(p, (u32)v);
+}
+
 /* -------------------------------- 11.3 STAT ------------------------------
  * 必须出现：fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run（SPEC §3），**顺序不动**。
  *   fclk = **实测值**（§5b 同一窗口的 idx42 差分）；只有老位流没有 idx42 时
@@ -1672,10 +2003,12 @@ static char *fmt_num(char *p, u32 v)
  *   SPEC_v2_增量.md §1；这里只重复三条最容易混的：
  *     · duty 是"最近 ~1 s 交给 TX 的字节折算成的链路忙比例"（整数 %，不是浮点）；
  *     · gap 是"上一帧末字节 → 本帧首字节"的空闲毫秒，用字节数+线速回推发送时长；
- *     · pst 只在"帧捕获期间 ADC_ST.ovf 置过位"时 +1，粘滞、永不清零。 */
+ *     · pst 只在"帧捕获期间 ADC_ST.ovf 置过位"时 +1，粘滞、永不清零。
+ * ★ v2.1 再在**最后**追加 ` blk=<0|1>`（块门控影子，判据 #2）：只追加、前面
+ *   七个字段的顺序一个都不动；`PROD 2` 之后它是 1，`PROD 1`/`STOP`/`CAP` 之后回 0。 */
 static int fn_stat(int argc, char **argv)
 {
-    u32 cnt, st, lvl;
+    u32 cnt, st, lvl, blk;
     char tail[224];
     char *p = tail;
 
@@ -1733,7 +2066,10 @@ static int fn_stat(int argc, char **argv)
      * ` duty=<pct> gap=<ms> alm=<0|1> almn=<n> pst=<n> cnt64h=<h> cnt64l=<l>`
      * 七个字段全部来自 §10b 的观察量，STAT 不现场测量、不阻塞。
      * 整段先拼进 tail 再**一次** uart_puts：PC 侧不会抓到半行。
-     * cnt64l 打的就是上面那一次读到的 cnt（不是重新读的），保证逐位相等。 */
+     * cnt64l 打的就是上面那一次读到的 cnt（不是重新读的），保证逐位相等。
+     * ★ v2.1 在**最后**追加 ` blk=<0|1>`（块门控影子，判据 #2）：只追加、不动前七个
+     *   的顺序。取"idx38 的读回 bit3 OR 软件影子"：rec_mmio 2026-11-29 起 idx38
+     *   读回只给 bit3（新位流），老位流读 0 时退回 g_blk（软件影子）。 */
     p = fmt_str(p, " duty=");   p = fmt_num(p, g_duty_pct);
     p = fmt_str(p, " gap=");    p = fmt_num(p, g_gap_ms);
     p = fmt_str(p, " alm=");    p = fmt_num(p, (g_alm != 0U) ? 1U : 0U);
@@ -1741,6 +2077,9 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, " pst=");    p = fmt_num(p, g_pst);
     p = fmt_str(p, " cnt64h="); p = fmt_num(p, g_cnt64_h);
     p = fmt_str(p, " cnt64l="); p = fmt_num(p, cnt);
+    p = fmt_str(p, " blk=");
+    blk = (((mmio_rd(IDX_ADC_CTL) >> ADC_CTL_BLK_SHIFT) & 1U) != 0U) ? 1U : 0U;
+    p = fmt_num(p, blk | ((g_blk != 0U) ? 1U : 0U));
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -1973,6 +2312,7 @@ static int fn_cap(int argc, char **argv)
 
     (void)argc;
     (void)argv;
+    blk_off();                    /* 一次性取帧：退出块模式（见 blk_off 注释） */
     rc = frame_send(0);
     if (rc < 0) {
         err_reply(-rc, (-rc == (int)ERR_TIMEOUT) ? "fifo_timeout" : "hw_error");
@@ -1990,6 +2330,7 @@ static int fn_pre(int argc, char **argv)
         err_reply(ERR_BAD_ARG, "bad_arg (PRE 1..8)");
         return ERR_BAD_ARG;
     }
+    blk_off();                    /* 一次性连发：退出块模式 */
     for (i = 0U; i < n; i++) {
         rc = frame_send((g_trg_en != 0U) ? 1 : 0);
         if (rc < 0) {
@@ -2000,6 +2341,14 @@ static int fn_pre(int argc, char **argv)
     return 0;
 }
 
+/* PROD —— 连续出帧。v2.1 起 `PROD 2` 还负责**块门控**（判据 #2/#21）：
+ *   PROD 0 / STOP  停；块门控清 0
+ *   PROD 1         自由连续出帧（CSV 档）；块门控清 0（v1 行为不变）
+ *   PROD 2         触发门控 + **块门控**：按 STOP → RESET → ADC_CTL=0xB → RUN 的顺序武装，
+ *                  之后每帧由 frame_send() 再 RESET 一次重新武装一块（见 §10 的
+ *                  blk_arm/frame_send 注释）。这样一帧恰好 = 一个 frame_ns 块、
+ *                  `ovf` 保持 0，PC 侧看 `STAT blk=1`（或 idx38.bit3 读回）即可判 #2。
+ * ★ 顺序不能反（先 RUN 后置 blk 会多收样本），也绝不能只写 0x8（H3 会关 en）。 */
 static int fn_prod(int argc, char **argv)
 {
     u32 v;
@@ -2008,6 +2357,7 @@ static int fn_prod(int argc, char **argv)
     if (is_stop != 0) {
         g_prod = 0U;
         g_run  = 0U;
+        blk_off();                        /* STOP：块门控回 0 */
         mmio_wr(IDX_GCTL, GCTL_STOP);
         ok_begin();
         uart_puts("STOP");
@@ -2026,7 +2376,12 @@ static int fn_prod(int argc, char **argv)
     g_prod = v;
     g_run  = (v != 0U) ? 1U : 0U;
     g_last_frame_ms = g_ms;
-    mmio_wr(IDX_GCTL, (v != 0U) ? GCTL_RUN : GCTL_STOP);
+    if (v == 2U) {
+        blk_arm();                        /* 块模式：RESET → 0xB → RUN（顺序见上） */
+    } else {
+        blk_off();                        /* PROD 0|1：块门控回 0 */
+        mmio_wr(IDX_GCTL, (v != 0U) ? GCTL_RUN : GCTL_STOP);
+    }
     ok_begin();
     uart_puts("PROD ");
     uart_put_u32(v);
@@ -2045,8 +2400,16 @@ static int fn_dac(int argc, char **argv)
     }
     /* H4：REC_DDS(idx51) 非 0 时硬件接管 DAC，MMIO 写 idx34 无效。
      * 所以软件写 DAC 之前**必须先写 0**。不写这一句的话，行为是
-     * "命令返回 OK，但 DAC 输出纹丝不动"，极难查。 */
+     * "命令返回 OK，但 DAC 输出纹丝不动"，极难查。
+     * ★ v2.1 追加：**AWG_CFG.en（idx22 bit2）同样赢过 idx34**（board/awg_dds.sv
+     *   §H4 + board_top_ps_rec §3a：dac_src_awg = en | (tuning != 0)）。
+     *   只清 idx51 是不够的 —— `AWG <hz>` 之后直接 `DAC n` 会仍然被 DDS 压着。
+     *   既然 `DAC n` 的语义是"交还给软件 DAC"，这里把 en 一起清（保留 shape/div/
+     *   amp/off，下次 `AWG <hz>` 不用重配）。 */
+    mmio_wr(IDX_AWG_CFG, g_awg_cfg & ~AWG_CFG_EN);
+    g_awg_cfg &= ~AWG_CFG_EN;
     mmio_wr(IDX_REC_DDS, 0U);
+    g_awg_inc = 0U;
     mmio_wr(IDX_DAC, v & 0xFFU);
     ok_begin();
     uart_puts("DAC ");
@@ -2056,20 +2419,140 @@ static int fn_dac(int argc, char **argv)
     return 0;
 }
 
-/* AWG：CSV 里 idx22 = AWG_CFG，**编码已经有定义**：
- *   [1:0] shape 0=sine/1=tri/2=square/3=saw, [2] en, [7:4] div,
- *   [15:8] amp, [23:16] offset, [31:24] duty
- * 但 CSV 同时标了 **[todo] NO RTL YET** —— v1 位流里没有这个发生器。
- * 所以这里**明确返回未实现**，而不是"写进去然后回 OK"：回 OK 的话使用者会去
- * 示波器上找波形，找不到时根本分不清是固件没写、还是 RTL 没做（11-22 就这么
- * 浪费过半天）。等 RTL 落地，把 SCOPE_AWG_IMPL 打开再填 write 那两行即可。
- * （注：idx22 在 11-22 是 I2C_A_TX，v1 已删除音频 I2C，所以这个号现在是安全的。） */
+/* AWG — 硬件波形发生器（v2.1 起**真的有硬件**：board/awg_dds.sv + idx22/idx51）
+ *
+ * 语法   AWG <hz> [amp] [off] [shape]
+ *            shape = 0|1|2|3 或 sin|tri|sq|saw（大小写不敏感；缺省 0 = 正弦）
+ *        配好并打开 DDS（amp/off 缺省 128/128）
+ *        AWG 0                    关掉（idx22.en=0 且 idx51=0，DAC 回 idx34/`DAC n`）
+ * 成功   # OK AWG hz=1000 f=1000 div=15 inc=0x02363c13 shape=0 amp=128 off=128 mode=fine
+ *        # OK AWG hz=2000 f=2000 div=15 inc=0x046c7826 shape=1 amp=128 off=128 mode=fine
+ *        # OK AWG off
+ * 失败   # ERR 400 bad_arg (AWG hz=1..fs/2-1)   ← hz ≥ fs/2（Nyquist 边界退化，见下）
+ *        # ERR 400 bad_arg (AWG <hz> [amp] [off] [shape])
+ *        # ERR 400 bad_arg (AWG amp=0..255) / (AWG off=0..255)
+ *        # ERR 400 bad_arg (AWG shape=0|1|2|3|sin|tri|sq|saw)
+ *
+ * ★ hz 的上限是 **fs/2 − 1**（不是 fs/2）：hz = fs/2 时 div=1、inc=0x40000000，
+ *   正弦表在相位 0 与 0x80 两格上都取 128 ⇒ 输出是**恒定直流**（RTL 就这么退化）。
+ *   与其回 OK 让人在示波器上找一个平线，不如直接 400。RTL 侧这一点不修。
+ * ★ shape 直接进 idx22[1:0]（board/awg_dds.sv 的 shape_raw）：0 正弦（256 点表）、
+ *   1 三角、2 方波（占空比 = duty/256，固件固定 128 = 50%）、3 锯齿。
+ *   判据 #11 要的就是 shape=1（三角，div=2 时一帧 1024 点正好 256 个周期）；
+ *   档案 `DACW 0` 是锯齿 ⇒ shape=3。
+ *
+ * ★ 回包打的是**硬件真的会出的频率** f=，不是请求值：32 位相位量化 + 粗调网格
+ *   都会让请求值变一点点（1000.0 Hz 走细调，量化后仍是 1000；但 19290 Hz 正好
+ *   落在 div=3 的粗调网格上，走粗调，inc 是表里的 0x2aaaaaaa）。
+ * ★ 为什么 AWG 自己**不**做"位流里有没有 AWG"的探测、不返回 501：idx22/idx51
+ *   都是只写寄存器，老位流上写进去就是丢弃，命令本身没有任何可以被判坏的读回；
+ *   而"硬件在不在"由 BODE（需要真的从帧里看到 DDS 波形）与 PLCHK 判。这里回 OK
+ *   但把 inc/div/mode 全打在行上 —— 用户拿示波器一看就知道有没有波形，不回
+ *   501 是为了让老位流上也能先把"命令/影子"这条路径验通（任务书允许）。
+ * ★ 状态影子：g_awg_cfg/g_awg_inc（两个寄存器都只写，见 §1.8）。
+ * ★ 不碰 DAC 的其它语义：AWG 只写 22/51 两个号；`DAC n` 会自己把两条都交还。
+ */
+/* 大小写不敏感比较。命令名在分派时已被转成大写，但**参数**保持用户输入的原样，
+ * 所以 shape 的名字（sin/tri/sq/saw）必须自己忽略大小写。 */
+static int str_eq_ci(const char *a, const char *b)
+{
+    while ((*a != '\0') && (*b != '\0')) {
+        if (up_char(*a) != up_char(*b)) { return 0; }
+        a++;
+        b++;
+    }
+    return (*a == '\0') && (*b == '\0');
+}
+
+/* AWG 的 shape 参数：接受 0..3 或名字 sin/tri/sq/saw（大小写不敏感）。
+ * 名字↔数字的映射与 board/awg_dds.sv 的 shape_raw() 一一对应。 */
+static int parse_awg_shape(const char *s, u32 *out)
+{
+    u32 v;
+
+    if (parse_u32(s, &v) == 0) {
+        if (v > 3U) { return -1; }
+        *out = v;
+        return 0;
+    }
+    if (str_eq_ci(s, "sin") != 0) { *out = AWG_SHAPE_SINE;   return 0; }
+    if (str_eq_ci(s, "tri") != 0) { *out = AWG_SHAPE_TRI;    return 0; }
+    if (str_eq_ci(s, "sq")  != 0) { *out = AWG_SHAPE_SQUARE; return 0; }
+    if (str_eq_ci(s, "saw") != 0) { *out = AWG_SHAPE_SAW;    return 0; }
+    return -1;
+}
+
 static int fn_awg(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
-    err_reply(ERR_NOT_IMPL, "not_impl (AWG_CFG idx22 has no RTL in v1)");
-    return ERR_NOT_IMPL;
+    u32 hz, amp = AWG_AMP_DEF, off = AWG_OFF_DEF, shape = AWG_SHAPE_DEF;
+    u32 fs, div = AWG_DIV_MIN, inc = 0U, f_act = 0U, mode = 1U;
+
+    if ((argc < 2) || (argc > 5)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (AWG <hz> [amp] [off] [shape])");
+        return ERR_BAD_ARG;
+    }
+    if (parse_u32(argv[1], &hz) != 0) {
+        err_reply(ERR_BAD_ARG, "bad_arg (AWG <hz> [amp] [off] [shape])");
+        return ERR_BAD_ARG;
+    }
+    if (argc >= 3) {
+        if ((parse_u32(argv[2], &amp) != 0) || (amp > 255U)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (AWG amp=0..255)");
+            return ERR_BAD_ARG;
+        }
+    }
+    if (argc >= 4) {
+        if ((parse_u32(argv[3], &off) != 0) || (off > 255U)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (AWG off=0..255)");
+            return ERR_BAD_ARG;
+        }
+    }
+    if (argc >= 5) {
+        if (parse_awg_shape(argv[4], &shape) != 0) {
+            err_reply(ERR_BAD_ARG, "bad_arg (AWG shape=0|1|2|3|sin|tri|sq|saw)");
+            return ERR_BAD_ARG;
+        }
+    }
+
+    /* AWG 0 = 关。**先判 0**：hz=0 不能走下面的范围检查（fs/2 检查会把它当"太小"）。 */
+    if (hz == 0U) {
+        awg_off();
+        ok_begin();
+        uart_puts("AWG off");
+        uart_nl();
+        return 0;
+    }
+
+    /* 范围：0 < hz < fs/2（fs = fclk/312，DAC 的转换节拍，不是帧内 fs）。
+     * ★ 上限是 fs/2 **减一**：hz = fs/2 时 div=1、inc=0x40000000，相位每拍只在
+     *   0/0x80 两格跳，正弦表那两格都取 128 ⇒ 输出恒定直流（Nyquist 边界退化）。
+     *   RTL 那一点不修，固件直接拒掉，免得回 OK 让用户在示波器上找平线。 */
+    fs = awg_fs_conv();
+    if (hz >= (fs / 2U)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (AWG hz=1..fs/2-1)");
+        return ERR_BAD_ARG;
+    }
+
+    awg_program(hz, amp, off, shape, &div, &inc, &f_act, &mode);
+
+    ok_begin();
+    uart_puts("AWG hz=");
+    uart_put_u32(hz);
+    uart_puts(" f=");
+    uart_put_u32(f_act);
+    uart_puts(" div=");
+    uart_put_u32(div);
+    uart_puts(" inc=");
+    uart_put_hex(inc);
+    uart_puts(" shape=");
+    uart_put_u32(shape);
+    uart_puts(" amp=");
+    uart_put_u32(amp);
+    uart_puts(" off=");
+    uart_put_u32(off);
+    uart_puts((mode == 0U) ? " mode=coarse" : " mode=fine");
+    uart_nl();
+    return 0;
 }
 
 /* -------------------------------- 11.9 PLCHK ----------------------------
@@ -2280,6 +2763,7 @@ static int fn_meas(int argc, char **argv)
         err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
         return ERR_HW;
     }
+    blk_off();                      /* 一次性测量：退出块模式 */
 
     n = frame_grab(g_ns);
     if (n < g_ns) {
@@ -2560,9 +3044,25 @@ static u64 fft_pow2(u32 k)
     return (u64)(r * r) + (u64)(m * m);
 }
 
+/* 去中点 + Hann 窗（Q15）：g_samp[0..n) → g_fft_re/im。
+ * ★ v2.1：从 fn_fft 里**原样**抽出来给 BODE 复用 —— 频谱的数学只有这一份
+ *   （去中点口径、Hann 表、Q15 移位全在这里），BODE 不许再抄一遍。 */
+static void fft_prepare(u32 n)
+{
+    u32 i;
+
+    for (i = 0U; i < n; i++) {
+        s32 x = (s32)g_samp[i] - 2048;
+        s32 w = fft_hann_q15(i, n);
+
+        g_fft_re[i] = (s32)(((s64)x * (s64)w) >> 15);
+        g_fft_im[i] = 0;
+    }
+}
+
 static int fn_fft(int argc, char **argv)
 {
-    u32 n, nc, i, k, bin, mag, dc, thd, fs_hz, f_hz;
+    u32 n, nc, k, bin, mag, dc, thd, fs_hz, f_hz;
     u64 best, sum2;
     u64 t0 = 0ULL;
 
@@ -2592,6 +3092,7 @@ static int fn_fft(int argc, char **argv)
         err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
         return ERR_HW;
     }
+    blk_off();                      /* 一次性频谱：退出块模式 */
 
     nc = frame_grab(n);
     if (nc < n) {
@@ -2599,14 +3100,8 @@ static int fn_fft(int argc, char **argv)
         return ERR_TIMEOUT;
     }
 
-    /* ---- 2. 去中点 + Hann 窗（Q15）---- */
-    for (i = 0U; i < n; i++) {
-        s32 x = (s32)g_samp[i] - 2048;
-        s32 w = fft_hann_q15(i, n);
-
-        g_fft_re[i] = (s32)(((s64)x * (s64)w) >> 15);
-        g_fft_im[i] = 0;
-    }
+    /* ---- 2. 去中点 + Hann 窗（Q15）：与 BODE 共用 fft_prepare() ---- */
+    fft_prepare(n);
 
     /* ---- 3. FFT（计时：只用 Global Timer，host 上没有时基 ⇒ 不打）---- */
     if (g_time_src == 1U) { t0 = gt_read(); }
@@ -2637,8 +3132,7 @@ static int fn_fft(int argc, char **argv)
                       : (u32)(((u64)100ULL * (u64)isqrt_u64(sum2)) / (u64)mag);
 
     /* ---- 6. 回包 ---- */
-    fs_hz = ((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ)
-            / (SCOPE_FS_DEN * (u32)g_rate);
+    fs_hz = frame_fs_hz();     /* 与 STAT fs= 同源：fclk/(312×rate) */
     /* f = bin×fs/N **向上取整**到 1 Hz（docs/SPEC_v2_增量.md §2.2 原文：
      * "向上取整到 1 Hz"）。所以分子加 N−1 再整除，不是四舍五入。 */
     f_hz = (u32)((((u64)bin * (u64)fs_hz) + (u64)(n - 1U)) / (u64)n);
@@ -2665,6 +3159,243 @@ static int fn_fft(int argc, char **argv)
  *   N=1024 → **5,645 µs**（≈5.6 ms）      N=512 → **2,564 µs**（≈2.6 ms）
  *   N=128  → **512 µs**（≈0.5 ms）        （≈ N·log2N 的线性缩放，符合预期）
  * 任务上限 100 ms ⇒ N=1024 只用掉 5.6%，余量 ~18×。 */
+
+
+/* =============================================================================
+ * 11.13 BODE —— 扫频幅频/相频（v2.1 第 19 条命令；契约 docs/SPEC_v2_增量.md §2.3）
+ * -----------------------------------------------------------------------------
+ * 语法   BODE [points]        缺省 12；允许 4..16
+ * 成功   # BODE n=12 f=100,162,…,19953 a=<mag>,…
+ *        # BODE re=<s32>,… im=<s32>,…
+ *        # BODE done=<0|1>
+ * 失败   # ERR 400 bad_arg (BODE points=4..16)
+ *        # ERR 500 hw_fail (adc regs unreadable)
+ *        # ERR 501 not_impl (AWG_CFG idx22 not decoded: idx58 unchanged)
+ *        # ERR 503 fifo_timeout
+ *
+ * 逐点：`AWG <f>`（固定 amp=128/off=128/正弦）→ settle ≥5 个周期 → 丢一帧
+ *       → 取一帧 `nv` 点（`bode_win_len()` = max(NS,128)，默认 1024）→ 对这一帧
+ *       直接扫 min/max 得 **`a=` 的时域峰峰值**；同一帧的**前 128 点**再做
+ *       `fft_prepare()` + `fft_run()`（**与 fn_fft 同一份数学**）取"最近 bin"的 re/im。
+ * 三行**只在最后打一次**（PC 侧把它们当一组解析），每条一次 uart_puts 拼完。
+ * 结束一定 `awg_off()`：DAC 交还软件（idx22.en=0 + idx51=0），后续 `DAC n` 生效。
+ *
+ * ★★ 两套刻度**故意不同**，别混（2026-11-29 晚按 lead 口径改）★★
+ *   1) `a=` = **时域峰峰值（12 位码值，0..4095）**：测量帧的 `max − min`，即
+ *      `MEAS` 的 `vpp` 同一个口径。为什么不用 |X[bin]|：128 点 FFT 的 bin 宽
+ *      fs/128 ≈ 909.55 Hz，默认 12 个频点几乎都不落在 bin 整数倍上（12328/909.55
+ *      = 13.6），`|X[bin]|` 的大小取决于"离最近 bin 多远"，不是真实增益 —— 真板
+ *      实测出现过 4707 Hz→6073、7618 Hz→11247 的假"回升"。峰峰值对 bin 对齐
+ *      **完全不敏感**，且物理意义就是"这一频点的增益"，正是 #15 要判的量。
+ *      `a=0`（平线/没波形）仍照打，同时 `done=0`，不会出现除零。
+ *   2) `re=`/`im=` = X[bin] 的实部/虚部，**未归一化**（去中点 + Hann 窗 + Q15
+ *      旋转因子后的 128 点 FFT，与 `FFT mag` 同刻度）。低频点必然落在 DC/低 bin、
+ *      被泄漏主导（`im=0` 之类），这是 128 点分辨率的上限，**不是 bug、不要修**；
+ *      相位/db_rel 要用就自己算：phase_deg = atan2(im, re)·180/π（本变换
+ *      X[k]=Σp·e^(−j2πnk/N)，纯正弦正频率 bin 上 im<0，即约 −90°）。
+ *      正弦峰值 A 码时 |X[bin]| ≈ A·N/4 = 32·A（N=128），可与 `a` 互相校验量级。
+ *
+ * ★ 默认 12 点 = 档案 `_t6csv/bode.csv` 的那 12 个（100 162 262 424 686 1110 1797
+ *   2908 4707 7618 12328 19953）。它们正好是 **round(100·10^(2.3·i/11))**，i=0..11
+ *   （逐点核对过；档案末点 19953 = round(100·10^2.3)）。所以 n=12 **直接抄表**，
+ *   不经过定点递推 —— 递推的 Q16 累计误差会把 12328 变成 12324、末点变成 19945。
+ * ★ 其它 n（4..16）：同一条等比规则，f_i = round(f_{i-1}·r_n)，r_n = 10^(2.3/(n-1))
+ *   的 Q16 常量（13 个；离线算好，固件不做开方/对数），首点 100、末点**钉死** 19953。
+ *   这 13 个常量是"档位表"，不是"数学"：n 只有 13 种取值，查表比引入 libm 稳。
+ * ========================================================================== */
+
+static const u16 BODE_F_ARCH[SCOPE_BODE_ARCH_PTS] = {
+    100U, 162U, 262U, 424U, 686U, 1110U, 1797U, 2908U, 4707U, 7618U, 12328U, 19953U
+};
+
+/* n = 4..16 的等比因子（Q16）。index = n − 4；值 = round(10^(2.3/(n−1)) × 65536)。 */
+static const u32 BODE_RATIO_Q16[13] = {
+    382956U,   /* n=4  */  246310U,   /* n=5  */  189009U,   /* n=6  */
+    158422U,   /* n=7  */  139654U,   /* n=8  */  127052U,   /* n=9  */
+    118042U,   /* n=10 */  111296U,   /* n=11 */  106065U,   /* n=12 */
+    101894U,   /* n=13 */   98493U,   /* n=14 */   95668U,   /* n=15 */
+     93285U    /* n=16 */
+};
+
+/* 频点表：n 点、严格递增、首 100 Hz、末 19953 Hz。n=12 走档案表（逐字一致）。 */
+static void bode_freq_list(u32 n, u16 *f)
+{
+    u32 i, r;
+
+    if ((n < SCOPE_BODE_PTS_MIN) || (n > SCOPE_BODE_PTS_MAX)) { return; }
+    if (n == SCOPE_BODE_ARCH_PTS) {
+        for (i = 0U; i < n; i++) { f[i] = BODE_F_ARCH[i]; }
+        return;
+    }
+    r = BODE_RATIO_Q16[n - SCOPE_BODE_PTS_MIN];
+    f[0] = (u16)SCOPE_BODE_F_LO;
+    for (i = 1U; i < n; i++) {
+        f[i] = (u16)((((u32)f[i - 1U] * r) + 32768U) >> 16);
+    }
+    f[n - 1U] = (u16)SCOPE_BODE_F_HI;   /* 端点钉死：Q16 递推的末点会低几 Hz */
+}
+
+/* 每点 settle：≥5 个周期，向上取整到 1 ms；**再兜一个 10 ms 下限**。
+ * 为什么下限是 10 ms（这条同时就是"跳过 settle 前的老帧"）：
+ *   采集 FIFO 深 1024 个样本，按 fs_conv ≤ 116,424 Sa/s 计 ≈ 8.8 ms。等满 10 ms 之后，
+ *   FIFO 里**每一个**样本都是改频率之后采的，所以接下来取的第一帧不可能混进旧
+ *   样本 —— 这比"数帧丢掉前 N 帧"更严格，也不消耗样本、不动 GCTL（idx40/帧计数
+ *   不会被清）。之后再丢一帧，是给"改频那一拍正好跨在帧边界上"留的余地。 */
+static u32 bode_settle_ms(u32 hz)
+{
+    u32 ms;
+
+    if (hz == 0U) { return SCOPE_BODE_SETTLE_MINMS; }
+    ms = ((SCOPE_BODE_SETTLE_PRD * 1000U) + (hz - 1U)) / hz;
+    if (ms < SCOPE_BODE_SETTLE_MINMS) { ms = SCOPE_BODE_SETTLE_MINMS; }
+    return ms;
+}
+
+/* BODE 每个频点的**测量帧长度**（点）：`a=` 的时域峰峰值就在这 nv 个样本上算。
+ *   nv = max(NS, 128)，上限 1024（= FIFO 深度 = NS 上限）。
+ * 为什么不是固定 128：
+ *   `a=` 要的是"这个频点的增益"，就必须让窗口覆盖至少一个完整周期，否则 100 Hz
+ *   的 128 点（@116.4 kSa/s = 1.1 ms）只有 **0.11 个周期**，峰峰值最坏只剩真实摆幅
+ *   的 ~34%，还随窗口相位乱跳 —— #15 的"首点最大"会假 FAIL。
+ *   取 NS（默认 1024）后：100 Hz 覆盖 0.88 周期（峰峰值 ≥ ~97% 真实值），
+ *   1.1 kHz 以上覆盖 ≥1 个周期（峰峰值 = 真实摆幅，与相位无关）。
+ *   同时 ≥128 保证 128 点 FFT（re/im）有数据可用 —— 该 FFT 只取这帧的**前 128 点**，
+ *   所以 re/im 的口径一个字节都没变。
+ * ★ 仍然只是"丢一帧 + 测一帧"，没有多取一帧（见 fn_bode 的循环）。 */
+static u32 bode_win_len(void)
+{
+    u32 nv = (g_ns < SCOPE_BODE_N) ? SCOPE_BODE_N : (u32)g_ns;
+
+    if (nv > SCOPE_NS_MAX) { nv = SCOPE_NS_MAX; }
+    return nv;
+}
+
+static int fn_bode(int argc, char **argv)
+{
+    u32 npts = SCOPE_BODE_PTS_DEF, i, n, nv, fs, bin, all = 1U, rc = 0U;
+    u32 vpp[SCOPE_BODE_PTS_MAX] = { 0U };
+    s32 res[SCOPE_BODE_PTS_MAX]  = { 0 };
+    s32 ims[SCOPE_BODE_PTS_MAX]  = { 0 };
+    u16 f[SCOPE_BODE_PTS_MAX]    = { 0U };
+    char b[320];
+    char *p;
+
+    if (argc > 2) {
+        err_reply(ERR_BAD_ARG, "bad_arg (BODE [points])");
+        return ERR_BAD_ARG;
+    }
+    if (argc >= 2) {
+        if ((parse_u32(argv[1], &npts) != 0)
+            || (npts < SCOPE_BODE_PTS_MIN) || (npts > SCOPE_BODE_PTS_MAX)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (BODE points=4..16)");
+            return ERR_BAD_ARG;
+        }
+    }
+
+    /* 先判寄存器可读（与 MEAS/FFT 同序：绝不拿垃圾样本算频响），再判 AWG 在不在。 */
+    if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
+        || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
+        err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
+        return ERR_HW;
+    }
+    blk_off();                      /* 一次性扫频：退出块模式（每点只取一帧） */
+    if (awg_probe() == 0) {
+        err_reply(ERR_NOT_IMPL,
+                  "not_impl (AWG_CFG idx22 not decoded: idx58 unchanged)");
+        return ERR_NOT_IMPL;
+    }
+
+    fs = frame_fs_hz();              /* 帧内采样率：FFT/BODE 的 bin 宽 = fs/128 */
+    nv = bode_win_len();             /* 测量帧点数（见 bode_win_len 注释） */
+    bode_freq_list(npts, f);
+
+    for (i = 0U; i < npts; i++) {
+        u32 mn = 0xFFFFU, mx = 0U, j;
+
+        awg_program((u32)f[i], SCOPE_BODE_AMP, SCOPE_BODE_OFF, AWG_SHAPE_SINE,
+                    NULL, NULL, NULL, NULL);
+        wait_ms(bode_settle_ms((u32)f[i]));
+
+        n = frame_grab(nv);                  /* 丢掉 settle 后的第一帧 */
+        if (n < nv) { rc = (u32)ERR_TIMEOUT; break; }
+        n = frame_grab(nv);                  /* 测量帧（同一帧同时给 vpp 和 128 点 FFT） */
+        if (n < nv) { rc = (u32)ERR_TIMEOUT; break; }
+
+        /* ★ a= 的**时域峰峰值**（12 位码）：对测量帧直接扫 min/max，与 MEAS 的 vpp
+         *   同一个口径、同一份代码。对 bin 对齐完全不敏感 —— 这正是 #15 要的
+         *   "这一频点的增益"，不会像 |X[bin]| 那样被频谱泄漏带着跑。 */
+        for (j = 0U; j < n; j++) {
+            u32 c = (u32)g_samp[j];
+
+            if (c < mn) { mn = c; }
+            if (c > mx) { mx = c; }
+        }
+        vpp[i] = (mn <= mx) ? (mx - mn) : 0U;
+
+        /* re/im 仍按档案口径：128 点 FFT 的实部/虚部（用同一帧的**前 128 点**）。
+         * ★ 低频点（100/162/…）的最近 bin 落在 DC/低 bin、必然被泄漏主导，这是
+         *   128 点频域分辨率的上限，**不是** bug；别拿它去修（#15 看 vpp，不看它）。 */
+        fft_prepare(SCOPE_BODE_N);
+        fft_run(g_fft_re, g_fft_im, SCOPE_BODE_N);
+
+        /* 最近 bin：round(f×N/fs)。f < fs/(2N) 时落到 bin 0（纯 DC）。 */
+        bin = (u32)((((u64)f[i] * (u64)SCOPE_BODE_N) + ((u64)fs / 2ULL)) / (u64)fs);
+        if (bin > (SCOPE_BODE_N / 2U)) { bin = SCOPE_BODE_N / 2U; }
+
+        res[i] = g_fft_re[bin];
+        ims[i] = g_fft_im[bin];
+        if (vpp[i] == 0U) { all = 0U; }      /* 平线/没波形 ⇒ done=0（a=0 仍照打） */
+    }
+
+    awg_off();                       /* 恢复：DAC 回 idx34，`DAC n` 立刻生效 */
+
+    if (rc != 0U) {
+        err_reply(ERR_TIMEOUT, "fifo_timeout");
+        return (int)rc;
+    }
+
+    /* ---- 三行，每行一次 uart_puts（PC 侧按 "# BODE " 整行解析）---- */
+    p = b;
+    p = fmt_str(p, "# BODE n=");
+    p = fmt_num(p, npts);
+    p = fmt_str(p, " f=");
+    for (i = 0U; i < npts; i++) {
+        if (i != 0U) { *p++ = ','; }
+        p = fmt_num(p, (u32)f[i]);
+    }
+    p = fmt_str(p, " a=");
+    for (i = 0U; i < npts; i++) {
+        if (i != 0U) { *p++ = ','; }
+        p = fmt_num(p, vpp[i]);
+    }
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    p = b;
+    p = fmt_str(p, "# BODE re=");
+    for (i = 0U; i < npts; i++) {
+        if (i != 0U) { *p++ = ','; }
+        p = fmt_snum(p, res[i]);
+    }
+    p = fmt_str(p, " im=");
+    for (i = 0U; i < npts; i++) {
+        if (i != 0U) { *p++ = ','; }
+        p = fmt_snum(p, ims[i]);
+    }
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    p = b;
+    p = fmt_str(p, "# BODE done=");
+    p = fmt_num(p, all);
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+    return 0;
+}
+
 
 
 /* =============================================================================
@@ -3211,11 +3942,12 @@ int main(void)
 
     hsend("HELP");
     bad += hcheck("HELP lists table", strstr(g_out, "HELP") && strstr(g_out, "AWG")
-                                   && (ARRAY_LEN(CMDS) == 18U));
+                                   && (ARRAY_LEN(CMDS) == 19U));
     bad += hcheck("HELP lists PLCHK", strstr(g_out, "# HELP PLCHK ") != NULL);
     bad += hcheck("HELP lists PLCLK", strstr(g_out, "# HELP PLCLK ") != NULL);
     bad += hcheck("HELP lists MEAS", strstr(g_out, "# HELP MEAS ") != NULL);
     bad += hcheck("HELP lists FFT", strstr(g_out, "# HELP FFT ") != NULL);
+    bad += hcheck("HELP lists BODE", strstr(g_out, "# HELP BODE ") != NULL);
     bad += hcheck("HELP aliases", strstr(g_out, "alias of PROD") != NULL);
 
     hsend("RATE 2");
@@ -3299,6 +4031,63 @@ int main(void)
     bad += hcheck("STOP alias", strstr(g_out, "# OK STOP") != NULL);
     bad += hcheck("STOP clears", g_prod == 0U && g_run == 0U);
 
+    /* =========================================================================
+     * v2.1：PROD 2 的**块门控**（判据 #2/#21 的固件侧）
+     *   武装顺序必须是 RESET → ADC_CTL=0xB(en|clr_ovf|blk) → RUN；
+     *   每帧由 frame_send() 再 RESET 重新武装一块；
+     *   取帧期间的 adc_prepare/POP 写 ADC_CTL 时必须带着 bit3，否则块门控第一拍就没了。
+     * 假模型里 RESET 后由 g_host_refill 补一帧（真板的采样器在 RESET 后会自己继续转）。
+     * ====================================================================== */
+    {
+        u32 j;
+
+        hsend("NS 128");
+        hsend("FMT 0");
+        hsend("ENV 0");
+        hsend("TRG 0");
+        g_mm[IDX_TRIG_ST] = 1U;        /* PROD 2 走 trig_only 路径：给一次 fired */
+        g_host_refill = 1U;
+        host_fifo_fill(0U);
+
+        hsend("PROD 2");
+        bad += hcheck("PROD 2 ok", strstr(g_out, "# OK PROD 2") != NULL);
+        bad += hcheck("PROD 2 arms ADC_CTL = 0xB (en|clr_ovf|blk)",
+                      g_mm[IDX_ADC_CTL] == 0xBU);
+        bad += hcheck("PROD 2 ends with RUN", g_mm[IDX_GCTL] == GCTL_RUN);
+        bad += hcheck("PROD 2 sets blk shadow", g_blk == 1U && g_blk_mode == 1U);
+
+        hsend("STAT");
+        bad += hcheck("STAT blk=1 after PROD 2", strstr(g_out, " blk=1") != NULL);
+
+        /* 走一次真实的块循环：frame_send 会 RESET 重新武装，然后取 128 点发一帧 */
+        host_out_reset();
+        for (j = 0U; j < 70U; j++) { tick_poll(); }   /* 过 1 ms 限速 */
+        housekeeping();
+        bad += hcheck("PROD 2 block frame sent", strncmp(g_out, "CAP ", 4) == 0);
+        bad += hcheck("block frame kept bit3 in ADC_CTL",
+                      (g_mm[IDX_ADC_CTL] & ADC_CTL_BLK(1)) != 0U);
+        hsend("STAT");
+        bad += hcheck("STAT blk still 1 after frame", strstr(g_out, " blk=1") != NULL);
+
+        /* PROD 1 / STOP / CAP 都必须把 blk 清回 0 */
+        hsend("PROD 1");
+        bad += hcheck("PROD 1 clears blk (ADC_CTL = 0x3)", g_mm[IDX_ADC_CTL] == 0x3U);
+        hsend("STAT");
+        bad += hcheck("STAT blk=0 after PROD 1", strstr(g_out, " blk=0") != NULL);
+
+        hsend("PROD 2");
+        bad += hcheck("PROD 2 re-arm ok", (g_last_rc == 0U) && (g_blk == 1U));
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        bad += hcheck("CAP clears blk", (g_blk == 0U) && (g_blk_mode == 0U)
+                      && ((g_mm[IDX_ADC_CTL] & ADC_CTL_BLK(1)) == 0U));
+
+        g_host_refill = 0U;
+        g_mm[IDX_TRIG_ST] = 0U;
+        hsend("STOP");
+        hsend("NS 1024");
+    }
+
     /* DAC / AWG / 未知命令 / 参数个数 */
     hsend("DAC 128");
     bad += hcheck("DAC ok", strstr(g_out, "# OK DAC 128") != NULL);
@@ -3306,11 +4095,121 @@ int main(void)
     hsend("DAC 256");
     bad += hcheck("DAC range err", g_last_rc == (u32)ERR_BAD_ARG);
 
-    hsend("AWG 1000");
-    bad += hcheck("AWG not_impl", g_last_rc == (u32)ERR_NOT_IMPL);
-    bad += hcheck("AWG err text", strstr(g_out, "# ERR 501") != NULL);
+    /* =========================================================================
+     * v2.1：AWG 频率律（纯数学，不经过命令 —— 期望值在注释里独立算好，
+     * 不是拿被测函数自己算一遍；fs = fclk/312 = 36,111,110/312 = 115,740）
+     *   inc(1000) = round(1000·2^32/115740) = 37,108,755 = 0x02363c13
+     *   inc(2000) = 74,217,510（正好翻倍，线性度 #13 的基础）
+     *   f(37,108,755) = round(37,108,755·115740/2^32) = 1000
+     * ====================================================================== */
+    {
+        u32 fs_c = (u32)SCOPE_FCLK_HZ / SCOPE_FS_DEN;      /* 115,740 */
 
-    hsend("BODE");
+        bad += hcheck("AWG fs_conv = fclk/312 (no rate)", awg_fs_conv() == 115740U);
+        bad += hcheck("AWG inc fine 1000 Hz", awg_inc_fine(1000U, fs_c) == 37108755UL);
+        bad += hcheck("AWG inc fine 2000 Hz (2x)", awg_inc_fine(2000U, fs_c) == 74217510UL);
+        bad += hcheck("AWG f from inc 1000 Hz", awg_f_from_inc(37108755UL, fs_c) == 1000U);
+        bad += hcheck("AWG div nearest: 1000->15, 29106->2, 50000->1",
+                      (awg_div_for(1000U, fs_c) == 15U)
+                      && (awg_div_for(29106U, fs_c) == 2U)
+                      && (awg_div_for(50000U, fs_c) == 1U));
+        /* 粗调常量表：逐档等于 board/awg_dds.sv 的 2^32/(2·div) */
+        bad += hcheck("AWG coarse inc = 2^31/div (RTL table)",
+                      (awg_inc_coarse(1U) == 0x80000000UL)
+                      && (awg_inc_coarse(2U) == 0x40000000UL)
+                      && (awg_inc_coarse(3U) == 0x2AAAAAAAUL)
+                      && (awg_inc_coarse(7U) == 0x12492492UL)
+                      && (awg_inc_coarse(15U) == 0x08888888UL));
+    }
+
+    /* AWG 1000：不在粗调网格上 ⇒ 细调（idx51 = 相位增量） */
+    hsend("AWG 1000");
+    bad += hcheck("AWG 1000 reply", strstr(g_out,
+                  "# OK AWG hz=1000 f=1000 div=15 inc=0x02363c13 shape=0 amp=128 off=128 mode=fine") != NULL);
+    bad += hcheck("AWG 1000 cfg word", g_mm[IDX_AWG_CFG] ==
+                  (AWG_CFG_SHAPE(AWG_SHAPE_DEF) | AWG_CFG_EN | AWG_CFG_DIV(15U)
+                   | AWG_CFG_AMP(128U) | AWG_CFG_OFF(128U) | AWG_CFG_DUTY(AWG_DUTY_DEF)));
+    bad += hcheck("AWG 1000 idx51 = fine inc", g_mm[IDX_REC_DDS] == 37108755UL);
+    bad += hcheck("AWG shadow matches written regs",
+                  (g_awg_cfg == g_mm[IDX_AWG_CFG]) && (g_awg_inc == g_mm[IDX_REC_DDS]));
+
+    /* AWG 19290：= 115740/6，正好落在 div=3 的粗调网格 ⇒ idx51 **写 0**（div-only 回退） */
+    hsend("AWG 19290");
+    bad += hcheck("AWG 19290 coarse reply",
+                  (strstr(g_out, " div=3 ") != NULL)
+                  && (strstr(g_out, " inc=0x2aaaaaaa") != NULL)
+                  && (strstr(g_out, " mode=coarse") != NULL));
+    bad += hcheck("AWG coarse writes idx51 = 0", g_mm[IDX_REC_DDS] == 0U);
+    bad += hcheck("AWG coarse keeps en=1 div=3",
+                  ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) != 0U)
+                  && (((g_mm[IDX_AWG_CFG] >> 4) & 0x0FU) == 3U));
+
+    /* amp/off 位置参数（顺序固定 hz amp off） */
+    hsend("AWG 500 200 100");
+    bad += hcheck("AWG amp/off args", (strstr(g_out, " amp=200 off=100") != NULL)
+                  && (((g_mm[IDX_AWG_CFG] >> 8) & 0xFFU) == 200U)
+                  && (((g_mm[IDX_AWG_CFG] >> 16) & 0xFFU) == 100U));
+
+    /* v2.1：第 4 个位置参数 shape（0/1/2/3 或名字 sin/tri/sq/saw，大小写不敏感） */
+    hsend("AWG 1000 128 128 tri");
+    bad += hcheck("AWG shape name tri -> 1",
+                  (g_last_rc == 0U) && (strstr(g_out, " shape=1 ") != NULL)
+                  && ((g_mm[IDX_AWG_CFG] & 0x3U) == AWG_SHAPE_TRI));
+    hsend("AWG 1000 128 128 3");
+    bad += hcheck("AWG shape number 3 (saw)",
+                  (g_last_rc == 0U) && (strstr(g_out, " shape=3 ") != NULL)
+                  && ((g_mm[IDX_AWG_CFG] & 0x3U) == AWG_SHAPE_SAW));
+    hsend("AWG 2000 100 100 SAW");
+    bad += hcheck("AWG shape name is case-insensitive",
+                  (g_last_rc == 0U) && (strstr(g_out, " shape=3 ") != NULL)
+                  && (strstr(g_out, " amp=100 off=100") != NULL));
+    hsend("AWG 1000 128 128 sq");
+    bad += hcheck("AWG shape sq -> 2", (g_last_rc == 0U) && ((g_mm[IDX_AWG_CFG] & 0x3U) == 2U));
+    hsend("AWG 1000 128 128 sin");
+    bad += hcheck("AWG shape sin -> 0", (g_last_rc == 0U) && ((g_mm[IDX_AWG_CFG] & 0x3U) == 0U));
+    hsend("AWG 1000 128 128 abc");
+    bad += hcheck("AWG bad shape name -> 400", (g_last_rc == (u32)ERR_BAD_ARG)
+                  && (strstr(g_out, "# ERR 400 bad_arg (AWG shape=") != NULL));
+    hsend("AWG 1000 128 128 4");
+    bad += hcheck("AWG shape number 4 -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+
+    /* 上限：hz **>= fs/2** 一律 400（fs/2 时 DDS 退化成直流，RTL 不修）；fs/2-1 可以 */
+    hsend("AWG 57869");
+    bad += hcheck("AWG fs/2-1 ok", (g_last_rc == 0U) && (strstr(g_out, " f=57869 ") != NULL)
+                  && (strstr(g_out, " mode=fine") != NULL));
+    hsend("AWG 57870");
+    bad += hcheck("AWG fs/2 -> 400 (Nyquist degeneration)",
+                  (g_last_rc == (u32)ERR_BAD_ARG)
+                  && (strstr(g_out, "# ERR 400 bad_arg (AWG hz=1..fs/2-1)") != NULL));
+    hsend("AWG 57871");
+    bad += hcheck("AWG > fs/2 -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("AWG");
+    bad += hcheck("AWG no arg -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("AWG 1000 256");
+    bad += hcheck("AWG amp range -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("AWG 1000 1 256");
+    bad += hcheck("AWG off range -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("AWG 1000 1 2 3 4");
+    bad += hcheck("AWG too many args -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("AWG abc");
+    bad += hcheck("AWG non-numeric -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("AWG 0 128");
+    bad += hcheck("AWG 0 with extra arg ok (off wins)",
+                  (g_last_rc == 0U) && (strstr(g_out, "# OK AWG off") != NULL));
+
+    /* AWG 0：**两条**都交还（en=0 且 idx51=0），随后 DAC n 必须真的生效 */
+    bad += hcheck("AWG 0 idx51 = 0 (H4)", g_mm[IDX_REC_DDS] == 0U);
+    bad += hcheck("AWG 0 clears en, keeps div/amp",
+                  ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) == 0U)
+                  && (((g_mm[IDX_AWG_CFG] >> 4) & 0x0FU) == 1U)
+                  && (((g_mm[IDX_AWG_CFG] >> 8) & 0xFFU) == 128U));
+    hsend("DAC 77");
+    bad += hcheck("DAC after AWG takes effect",
+                  (g_last_rc == 0U) && (g_mm[IDX_DAC] == 77U)
+                  && (g_mm[IDX_REC_DDS] == 0U)
+                  && ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) == 0U));
+
+    hsend("NOSUCHCMD");
     bad += hcheck("unknown cmd", g_last_rc == (u32)ERR_NO_CMD);
     hsend("RATE");
     bad += hcheck("arity err", g_last_rc == (u32)ERR_ARITY);
@@ -3664,6 +4563,15 @@ int main(void)
         bad += hcheck("STAT cnt64l == cnt",
                       (hfield(" cnt=", &cnt_a) == 0)
                       && (hfield(" cnt64l=", &cnt_b) == 0) && (cnt_a == cnt_b));
+        /* v2.1：blk= 必须**追加在最后**（cnt64l 之后），且只能是 0/1 */
+        {
+            const char *p64 = strstr(g_out, " cnt64l=");
+            const char *pb  = strstr(g_out, " blk=");
+
+            bad += hcheck("STAT v2.1 blk= appended last",
+                          (p64 != NULL) && (pb != NULL) && (pb > p64)
+                          && ((strstr(pb, "blk=0") != NULL) || (strstr(pb, "blk=1") != NULL)));
+        }
 
         /* ---- (2) cnt64h：idx40 回绕 +1，且只加一次 ---- */
         g_cnt64_h    = 0U;
@@ -3875,6 +4783,140 @@ int main(void)
             }
             bad += hcheck("FFT full-scale dc exact (no int32 wrap)",
                           ((u64)dc == expect_dc) && (expect_dc < 0x80000000ULL));
+        }
+
+        /* ---- (9) BODE（v2.1）：频点表几何 / 成功回包形状 / 501 / 503 / 400 ----
+         * 每点消费 2 帧 × 128 点 = 256 个样本；4 点正好 1024 = 假 FIFO 深度，
+         * 所以成功的 BODE 用 4 点来测（12 点的"点数/列表"由 bode_freq_list 直测）。 */
+        {
+            u16 fl[SCOPE_BODE_PTS_MAX];
+            u32 n2, k2, geom_ok = 1U;
+
+            /* 默认 12 点 = 档案 _t6csv/bode.csv 的 12 个频点（逐字） */
+            bode_freq_list(SCOPE_BODE_PTS_DEF, fl);
+            bad += hcheck("BODE default 12 = archive list", (fl[0] == 100U)
+                          && (fl[1] == 162U) && (fl[2] == 262U) && (fl[3] == 424U)
+                          && (fl[4] == 686U) && (fl[5] == 1110U) && (fl[6] == 1797U)
+                          && (fl[7] == 2908U) && (fl[8] == 4707U) && (fl[9] == 7618U)
+                          && (fl[10] == 12328U) && (fl[11] == 19953U));
+
+            /* 4..16：点数、首末点、严格递增、相邻比 ∈ [1.2, 6.0] */
+            for (n2 = SCOPE_BODE_PTS_MIN; n2 <= SCOPE_BODE_PTS_MAX; n2++) {
+                bode_freq_list(n2, fl);
+                if ((fl[0] != SCOPE_BODE_F_LO)
+                    || (fl[n2 - 1U] != SCOPE_BODE_F_HI)) { geom_ok = 0U; }
+                for (k2 = 0U; (k2 + 1U) < n2; k2++) {
+                    if (fl[k2 + 1U] <= fl[k2]) { geom_ok = 0U; }
+                    if (fl[k2 + 1U] < ((u32)fl[k2] * 6U / 5U)) { geom_ok = 0U; }
+                    if (fl[k2 + 1U] > ((u32)fl[k2] * 6U)) { geom_ok = 0U; }
+                }
+                if ((n2 == SCOPE_BODE_PTS_DEF) && (fl[10] != 12328U)) { geom_ok = 0U; }
+            }
+            bad += hcheck("BODE 4..16 geometric, 100..19953, monotone", geom_ok);
+            bad += hcheck("BODE settle >=5 periods, 10 ms floor",
+                          (bode_settle_ms(100U) == 50U)     /* 5 个周期 = 50 ms */
+                          && (bode_settle_ms(19953U) == SCOPE_BODE_SETTLE_MINMS)
+                          && (bode_settle_ms(1000U) == SCOPE_BODE_SETTLE_MINMS));
+
+            /* v2.1：`a=` 的测量帧长度 = max(NS,128)（见 bode_win_len 注释） */
+            hsend("NS 128");
+            bad += hcheck("BODE vpp window = NS when NS=128", bode_win_len() == 128U);
+            hsend("NS 1024");
+            bad += hcheck("BODE vpp window = NS=1024 (0.88 period @100Hz)",
+                          bode_win_len() == 1024U);
+            hsend("NS 16");
+            bad += hcheck("BODE vpp window floors at 128", bode_win_len() == 128U);
+            hsend("NS 128");                     /* 后续 BODE 测试用 128 点帧 */
+            bad += hcheck("BODE vpp window back to 128", bode_win_len() == 128U);
+
+            /* 参数错误：3 / 17 / 非数字 / 多参数 */
+            hsend("BODE 3");
+            bad += hcheck("BODE 3 points -> 400", (g_last_rc == (u32)ERR_BAD_ARG)
+                          && (strstr(g_out, "# ERR 400 bad_arg (BODE points=4..16)") != NULL));
+            hsend("BODE 17");
+            bad += hcheck("BODE 17 points -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+            hsend("BODE abc");
+            bad += hcheck("BODE non-numeric -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+            hsend("BODE 8 9");
+            bad += hcheck("BODE extra arg -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+
+            /* ---- `a=` = 测量帧的**时域峰峰值**（max−min）----
+             * 造一帧已知方波：周期 100 点、低 100 / 高 900（每 128 点窗口都同时含
+             * 两个电平）⇒ 每点 vpp 必然 = 800。4 点 ×（丢 1 帧 + 测 1 帧）× 128 点
+             * = 1024，正好是假 FIFO 深度。 */
+            hsend("NS 128");
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) {
+                host_fifo_push((u32)(((i % 100) < 50) ? 100U : 900U));
+            }
+            hsend("BODE 4");
+            bad += hcheck("BODE 4 ok", g_last_rc == 0U);
+            bad += hcheck("BODE line1 n + f list",
+                          (strstr(g_out, "# BODE n=4 f=100,584,3413,19953 ") != NULL)
+                          && (strstr(g_out, " a=") != NULL));
+            bad += hcheck("BODE a= is time-domain vpp (max-min)",
+                          strstr(g_out, " a=800,800,800,800") != NULL);
+            bad += hcheck("BODE line2 re/im",
+                          (strstr(g_out, "# BODE re=") != NULL)
+                          && (strstr(g_out, " im=") != NULL));
+            bad += hcheck("BODE line3 done",
+                          (strstr(g_out, "# BODE done=") != NULL)
+                          && (strstr(g_out, "done=0") != NULL || strstr(g_out, "done=1") != NULL));
+            bad += hcheck("BODE restores DAC after sweep",
+                          (g_mm[IDX_REC_DDS] == 0U)
+                          && ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) == 0U));
+            /* 三行必须按顺序出现（PC 侧成组解析） */
+            {
+                char *p1 = strstr(g_out, "# BODE n=");
+                char *p2 = strstr(g_out, "# BODE re=");
+                char *p3 = strstr(g_out, "# BODE done=");
+
+                bad += hcheck("BODE three lines in order",
+                              (p1 != NULL) && (p2 != NULL) && (p3 != NULL)
+                              && (p1 < p2) && (p2 < p3));
+            }
+
+            /* 平线帧 ⇒ vpp=0 ⇒ a=0 且 done=0（a=0 仍照打，不除零） */
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) { host_fifo_push(2048U); }
+            hsend("BODE 4");
+            bad += hcheck("BODE a=0 and done=0 on flat frame",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, " a=0,0,0,0") != NULL)
+                          && (strstr(g_out, "# BODE done=0") != NULL));
+
+            /* 帧不够 ⇒ 503，且 DAC 已交还 */
+            host_fifo_fill(64U);
+            hsend("BODE 4");
+            bad += hcheck("BODE fifo_timeout -> 503",
+                          (g_last_rc == (u32)ERR_TIMEOUT)
+                          && (strstr(g_out, "# ERR 503 fifo_timeout") != NULL));
+            bad += hcheck("BODE timeout restores DAC",
+                          (g_mm[IDX_REC_DDS] == 0U)
+                          && ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) == 0U));
+
+            /* v1 位流：idx22 没译码（idx58 高字节恒 0xFF）⇒ 501 not_impl */
+            g_host_awg_present = 0U;
+            g_mm[IDX_ADC_PAIR] = 0x00FF0000UL;
+            host_fifo_fill(1024U);
+            hsend("BODE 4");
+            bad += hcheck("BODE 501 when bitstream has no AWG",
+                          (g_last_rc == (u32)ERR_NOT_IMPL)
+                          && (strstr(g_out, "# ERR 501 not_impl (AWG_CFG idx22 not decoded") != NULL));
+            bad += hcheck("BODE 501 restores DAC",
+                          (g_mm[IDX_REC_DDS] == 0U)
+                          && ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) == 0U));
+            g_host_awg_present = 1U;
+            g_mm[IDX_ADC_PAIR] = 0U;
+
+            /* 寄存器读不到 ⇒ 500（与 MEAS/FFT 同序） */
+            g_mm[IDX_SYS_ID] = 0U;
+            hsend("BODE 4");
+            bad += hcheck("BODE hw_fail on bad magic",
+                          (g_last_rc == (u32)ERR_HW)
+                          && (strstr(g_out, "# ERR 500 hw_fail") != NULL));
+            g_mm[IDX_SYS_ID] = SCOPE_RTL_MAGIC;
+            hsend("NS 1024");            /* 还原默认帧长 */
         }
     }
 
