@@ -269,6 +269,25 @@ if (-not $python.Path) {
     }
 }
 
+# The 2026-11-29 evening captures are the first ones with a real analog signal
+# on AD11 (core_e3 = XADC wizard + AWG).  They pin the v2 capability:
+#   real_20261129_222209 -> 16 PASS / 103 SKIP / 0 FAIL
+#     (DAC calibration, AWG 29106 = 256 periods/frame, four-frame history,
+#      AWG linearity, BODE 12 points, PROD 2 block-gate shadow 1 -> 0)
+#   real_20261129_221837 ->  3 PASS / 116 SKIP / 0 FAIL
+#     (PROD 2 frames with the trigger on: #21 sees real data, not a flat line)
+# Same rule as above: assert the PASS count, never the SKIP count.
+Invoke-Check -Name 'accept raw replay (v2 wave)' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\real_20261129_222209.txt') `
+    -Expect '16 PASS / \d+ SKIP' `
+    -ExpectWhat '16 PASS / N SKIP (core_e3 capture with a real waveform on AD11)'
+Invoke-Check -Name 'accept raw replay (PROD 2)' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\real_20261129_221837.txt') `
+    -Expect '3 PASS / \d+ SKIP' `
+    -ExpectWhat '3 PASS / N SKIP (core_e3 PROD 2 block frames)'
+
 # --- iverilog lint -----------------------------------------------------------
 $lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
 [void]$script:tempFiles.Add($lintVvp)
