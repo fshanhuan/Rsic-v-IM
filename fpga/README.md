@@ -88,7 +88,7 @@ vivado -mode batch -notrace -source fpga/build_min.tcl -tclargs -srcset core
 |---|---|---|
 | `FCLK_CLK0` 频率 | **36.363636 MHz** | JTAG 启动不跑 `ps7_init` ⇒ 真实是 **36.111 MHz**；这个纸面值只影响时序约束的口径。写 50 = 让工具按不存在的时钟收时序；更不许写 25/30（约束过松，上板实际违例）。推导见 [`../docs/决策_启动路径.md`](../docs/决策_启动路径.md) §5.1 |
 | `M_AXI_GP0_ACLK` | 接 `FCLK_CLK0` | PS 的 AXI 主口自己的时钟；漏接的症状是"综合实现全过、上板一访问就挂死" |
-| 复位 | `FCLK_RESET0_N` → `proc_sys_reset` → 互连/从口**同一源** | 归档 §31.5 的硬约束：先有 PL 侧复位与时钟，ARM 才能访问；`C_AUX_RESET_HIGH=1` 是因为 `aux_reset_in` 不连（钉 0），设 0 会变成"永久按住复位" |
+| 复位 | `FCLK_RESET0_N` → `proc_sys_reset` → 互连/从口**同一源** | 归档 §31.5 的硬约束：先有 PL 侧复位与时钟，ARM 才能访问；`C_AUX_RESET_HIGH` **必须为 0**：BD 把 `aux_reset_in` 钉在常数 `1'b1`（不是不连），设 1 会让 `peripheral_aresetn` 永不释放、PS 一访问 AXI 就永久挂住 —— 2026-11-29 上板实测的根因，见 `docs/上板记录_v1.md` §7.1 |
 | UART1 | MIO48/49 使能 | COM13 是 PS UART1，**只有 TX 方向可用**（H2）；命令走 JTAG 邮箱，见协议 §1 |
 | DDR | **不用**（`PCW_UIPARAM_DDR_ENABLE 0`） | PS 程序跑 OCM（256 KB），B1' 不需要 DDR，也就不需要 DDR 校准那一堆坑 |
 

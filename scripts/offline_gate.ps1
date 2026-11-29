@@ -227,7 +227,8 @@ Invoke-Check -Name 'chk_timing --selftest' -Exe $python.Path -SkipReason $python
     -Arguments @('diag\chk_timing.py', '--selftest')
 Invoke-Check -Name 'test_raw_replay' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('diag\test_raw_replay.py')
-# Documented baseline for this fixture is "8 PASS / 109 SKIP / 0 FAIL".
+# Documented baseline for this fixture is "8 PASS / <skip> / 0 FAIL"
+# (111 SKIP as of 2026-11-29 17:00, and it will drift again).
 # Do NOT hardcode the SKIP count: every new SKIP-only criterion (for example the
 # v1-native group) legitimately changes it while the gate's meaning stays the
 # same.  The invariant is 8 PASS and zero FAIL (accept.py exits 1 on any FAIL,

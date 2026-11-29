@@ -22,7 +22,7 @@
 <python> diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_150312.txt
 ```
 
-期望 `8 PASS / 109 SKIP / 0 FAIL`（退出码 0）：
+期望 `8 PASS / 111 SKIP / 0 FAIL`（退出码 0）：
 
 | 判据 | 结论 | 证据 |
 |---|---|---|
