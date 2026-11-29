@@ -93,3 +93,18 @@
 2. 没有 `# SCAP` 首行的抓包仍然可以判 #0/#3/#8/#10，但 #7 会 SKIP（没有主机时基）。
 3. 串口抓包**会丢开头**：读取线程在 `con` 之前就开启（`tools/capture.py` 的做法），
    否则 banner 与最先几条命令会丢。
+
+## real_20261129_222209.{bin,txt}
+
+- 位流：rtifacts/core_e3/soc_min_wrapper.bit（XADC Wizard + AWG + DAC，**AD11 第一次采到真波形**）
+- 命令：VER,PLCHK,CH 0,PLCLK, + DAC 0/255/128 三点定标 + AWG 29106/1000/2000 tri 各跟
+  MEAS,PRE 4 + BODE 12 + PROD 2/STAT/PROD 0/STAT
+- 结论：**16 PASS / 103 SKIP / 0 FAIL**。新增 #2 #11 #12 #13 #14。
+- 注意：#15 在这份抓包里是 **SKIP**（BODE 峰峰值全程 3174…3191，平坦）——
+  我们的环路没有模拟低通，档案那 14 倍滚降的前提不存在。
+
+## real_20261129_221837.{bin,txt}
+
+- 同样的位流，命令以 LVL 1600,TRG 1 R,PROD 2 结束（PROD 2 是**触发门控**，没有 TRG 1 R 就不出帧）
+- 结论：**3 PASS / 116 SKIP / 0 FAIL**，#21「PROD 2 帧里有真实数据」点亮。
+- 这份抓包 173 KB / 约 84 帧，全是块门控下的一帧一块。
