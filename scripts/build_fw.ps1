@@ -1,0 +1,281 @@
+# SPDX-License-Identifier: MIT
+# =============================================================================
+# scripts/build_fw.ps1  --  build the ARM firmware that runs on the Zynq PS.
+#
+#   usage:  powershell -NoProfile -File scripts\build_fw.ps1
+#           powershell -NoProfile -File scripts\build_fw.ps1 -Host
+#
+# What it does
+#   Compiles and links (exactly as the bring-up bench script did):
+#       sw\ps\scope_v1.c  +  sw\ps\start_ps_sd.S  +  sw\ps\link_ps_v1.ld
+#       -> sw\build\v1\scope_v1.elf
+#   then prints arm-none-eabi-size output and a before/after table of
+#   .text / .data / .bss / total so a size regression is visible at a glance.
+#
+#   -Host also builds the SCOPE_HOST_TEST binary with MSVC and runs it.  The
+#   run must print the line:
+#       == PASS (0 failure(s)) ==
+#   vcvars64.bat is located with vswhere.exe; if that fails, the known
+#   VS 2022 BuildTools path is used.  If cl.exe cannot be found, the host part
+#   is skipped with a clear message and the firmware build still succeeds.
+#
+# Tools
+#   ARM_GCC environment variable overrides the compiler path; arm-none-eabi-size
+#   is taken from the same directory.
+#
+# Exit codes: 0 = build OK (and host self-test OK when -Host was asked for);
+#             1 = compile/assemble/link or host self-test failed;
+#             2 = the ARM toolchain itself is missing.
+#
+# Pure ASCII on purpose: Windows PowerShell 5.1 parses .ps1 files as ANSI, and a
+# non-ASCII byte in here breaks parsing on a non-UTF-8 code page.
+# =============================================================================
+param(
+    # The PowerShell automatic variable $Host is read-only, so the switch is
+    # named HostTest and exposed as -Host through this alias.
+    [Alias('Host')]
+    [switch] $WithHostTest
+)
+
+$ErrorActionPreference = 'Continue'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
+
+$out = 'sw\build\v1'
+$elf = Join-Path $out 'scope_v1.elf'
+
+$defaultArmGcc = 'D:\tools\arm-none-eabi\bin\arm-none-eabi-gcc.exe'
+$armGcc = $env:ARM_GCC
+if (-not $armGcc) { $armGcc = $defaultArmGcc }
+if (-not (Test-Path -LiteralPath $armGcc -PathType Leaf)) {
+    Write-Output ('[build_fw] error: arm-none-eabi-gcc not found: ' + $armGcc)
+    Write-Output '[build_fw] hint: set ARM_GCC to the compiler executable.'
+    exit 2
+}
+$sizeExe = Join-Path (Split-Path -Parent $armGcc) 'arm-none-eabi-size.exe'
+if (-not (Test-Path -LiteralPath $sizeExe -PathType Leaf)) {
+    Write-Output ('[build_fw] error: arm-none-eabi-size not found next to the compiler: ' + $sizeExe)
+    exit 2
+}
+
+function ConvertFrom-SizeOutput {
+    param([object[]] $Output)
+    foreach ($line in $Output) {
+        $match = [regex]::Match([string]$line,
+            '^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([0-9a-fA-F]+)\s+\S')
+        if ($match.Success) {
+            return [pscustomobject]@{
+                Text  = [int64]$match.Groups[1].Value
+                Data  = [int64]$match.Groups[2].Value
+                Bss   = [int64]$match.Groups[3].Value
+                Total = [int64]$match.Groups[4].Value
+            }
+        }
+    }
+    return $null
+}
+
+function Get-ElfSize {
+    param([string] $SizeExe, [string] $Elf)
+    $output = @(& $SizeExe $Elf 2>&1)
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return (ConvertFrom-SizeOutput -Output $output)
+}
+
+function Show-SizeRow {
+    param([string] $Name, [object] $Before, [object] $After)
+    $beforeText = '-'
+    $afterText = '-'
+    $deltaText = '-'
+    if ($null -ne $Before) { $beforeText = [string]$Before }
+    if ($null -ne $After) { $afterText = [string]$After }
+    if ($null -ne $Before -and $null -ne $After) {
+        $delta = [int64]$After - [int64]$Before
+        if ($delta -gt 0) { $deltaText = '+' + $delta }
+        else { $deltaText = [string]$delta }
+    }
+    Write-Output ('   {0,-6} {1,10} {2,10} {3,10}' -f $Name, $beforeText, $afterText, $deltaText)
+}
+
+# --- firmware ---------------------------------------------------------------
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+$beforeSize = $null
+if (Test-Path -LiteralPath $elf -PathType Leaf) {
+    $beforeSize = Get-ElfSize -SizeExe $sizeExe -Elf $elf
+}
+
+$common = @('-mcpu=cortex-a9', '-mfloat-abi=soft', '-marm')
+$ccArgs = @('-std=c99', '-Os', '-g', '-ffreestanding', '-fno-builtin',
+            '-fno-common', '-fno-stack-protector', '-ffunction-sections',
+            '-fdata-sections', '-Wall', '-Wextra',
+            '-Isw\ps', '-Isw\ps\port') + $common +
+          @('-c', 'sw\ps\scope_v1.c', '-o', "$out\scope_v1.o")
+
+Write-Output ('[build_fw] CC   sw\ps\scope_v1.c -> ' + "$out\scope_v1.o")
+& $armGcc @ccArgs
+$ccRc = $LASTEXITCODE
+Write-Output ('[build_fw] CC   rc=' + $ccRc)
+if ($ccRc -ne 0) {
+    Write-Output '[build_fw] FAILED: scope_v1.c did not compile.'
+    exit 1
+}
+
+Write-Output ('[build_fw] AS   sw\ps\start_ps_sd.S -> ' + "$out\start_ps_sd.o")
+& $armGcc @common '-c' 'sw\ps\start_ps_sd.S' '-o' "$out\start_ps_sd.o"
+$asRc = $LASTEXITCODE
+Write-Output ('[build_fw] AS   rc=' + $asRc)
+if ($asRc -ne 0) {
+    Write-Output '[build_fw] FAILED: start_ps_sd.S did not assemble.'
+    exit 1
+}
+
+Write-Output ('[build_fw] LD   -> ' + $elf)
+$ldArgs = @('-nostdlib', '-Wl,--gc-sections', '-Wl,--no-warn-rwx-segments',
+            '-T', 'sw\ps\link_ps_v1.ld',
+            '-Wl,-Map,sw\build\v1\scope_v1.map') + $common +
+          @("$out\scope_v1.o", "$out\start_ps_sd.o", '-o', "$out\scope_v1.elf", '-lgcc')
+& $armGcc @ldArgs
+$ldRc = $LASTEXITCODE
+Write-Output ('[build_fw] LD   rc=' + $ldRc)
+if ($ldRc -ne 0) {
+    Write-Output '[build_fw] FAILED: link failed.'
+    exit 1
+}
+
+Write-Output ''
+Write-Output ('[build_fw] arm-none-eabi-size ' + $elf)
+$sizeOut = @(& $sizeExe $elf 2>&1)
+$sizeRc = $LASTEXITCODE
+foreach ($line in $sizeOut) { Write-Output ([string]$line) }
+if ($sizeRc -ne 0) {
+    Write-Output ('[build_fw] FAILED: arm-none-eabi-size rc=' + $sizeRc)
+    exit 1
+}
+$afterSize = ConvertFrom-SizeOutput -Output $sizeOut
+
+Write-Output ''
+Write-Output '== firmware size (bytes) =='
+if ($null -eq $beforeSize) {
+    Write-Output '   before: (no previous ELF -- first build)'
+}
+else {
+    Write-Output ('   before: text={0} data={1} bss={2} total={3}' -f
+                  $beforeSize.Text, $beforeSize.Data, $beforeSize.Bss, $beforeSize.Total)
+}
+if ($null -eq $afterSize) {
+    Write-Output '   after : (could not parse the size output)'
+    Write-Output '   WARNING: size regression check is unavailable for this build.'
+}
+else {
+    Write-Output ('   after : text={0} data={1} bss={2} total={3}' -f
+                  $afterSize.Text, $afterSize.Data, $afterSize.Bss, $afterSize.Total)
+}
+Write-Output ('   {0,-6} {1,10} {2,10} {3,10}' -f 'sec', 'before', 'after', 'delta')
+if ($null -ne $afterSize) {
+    Show-SizeRow -Name 'text' -Before $(if ($null -ne $beforeSize) { $beforeSize.Text } else { $null }) -After $afterSize.Text
+    Show-SizeRow -Name 'data' -Before $(if ($null -ne $beforeSize) { $beforeSize.Data } else { $null }) -After $afterSize.Data
+    Show-SizeRow -Name 'bss' -Before $(if ($null -ne $beforeSize) { $beforeSize.Bss } else { $null }) -After $afterSize.Bss
+    Show-SizeRow -Name 'total' -Before $(if ($null -ne $beforeSize) { $beforeSize.Total } else { $null }) -After $afterSize.Total
+}
+
+# --- optional host self-test (MSVC) -----------------------------------------
+function Find-VcVars64 {
+    $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $lines = @(& $vswhere '-latest' '-property' 'installationPath' 2>&1)
+        foreach ($line in $lines) {
+            $install = ([string]$line).Trim()
+            if ($install) {
+                $candidate = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+        }
+    }
+    $fallback = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+    if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    return $null
+}
+
+function Find-ClExe {
+    param([string] $VcVarsPath)
+    $cmd = Get-Command 'cl.exe' -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    if (-not $VcVarsPath) { return $null }
+    # <VS>\VC\Auxiliary\Build\vcvars64.bat -> <VS>\VC\Tools\MSVC\<ver>\bin\Hostx64\x64\cl.exe
+    $buildDir = Split-Path -Parent $VcVarsPath          # ...\VC\Auxiliary\Build
+    $auxDir = Split-Path -Parent $buildDir              # ...\VC\Auxiliary
+    $vcDir = Split-Path -Parent $auxDir                 # ...\VC
+    $toolsDir = Join-Path $vcDir 'Tools\MSVC'
+    if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) { return $null }
+    $versions = @(Get-ChildItem -LiteralPath $toolsDir -Directory -ErrorAction SilentlyContinue |
+                  Sort-Object Name -Descending)
+    foreach ($version in $versions) {
+        $candidate = Join-Path $version.FullName 'bin\Hostx64\x64\cl.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+
+$hostState = 'none'
+if ($WithHostTest) {
+    Write-Output ''
+    Write-Output '== firmware host self-test (SCOPE_HOST_TEST) =='
+    $vcvars = Find-VcVars64
+    $clExe = Find-ClExe -VcVarsPath $vcvars
+    if (-not $vcvars -or -not $clExe) {
+        $hostState = 'skipped'
+        Write-Output '[build_fw] host self-test SKIPPED: cl.exe (Visual Studio C++ tools) not found.'
+        Write-Output '[build_fw] looked for vcvars64.bat via vswhere.exe and at the VS 2022 BuildTools path.'
+        Write-Output '[build_fw] the ARM firmware build above is still valid; this is not a build failure.'
+    }
+    else {
+        $hostExe = Join-Path (Join-Path $root $out) 'scope_host_test.exe'
+        $includeDir = Join-Path $root 'sw\ps'
+        $sourceFile = Join-Path $root 'sw\ps\scope_v1.c'
+        $clLine = 'cl /nologo /utf-8 /W3 /DSCOPE_HOST_TEST /I"' + $includeDir + '" "' +
+                  $sourceFile + '" /Fe"' + $hostExe + '" /link /OUT:"' + $hostExe + '"'
+        # Same command the bench script ran: activate vcvars64, then one cl line.
+        $cmdText = '"' + $vcvars + '" >nul 2>&1 && ' + $clLine
+
+        Write-Output ('[build_fw] host: ' + $clLine)
+        Push-Location -LiteralPath $out
+        $compileOut = @(& cmd.exe /c $cmdText 2>&1)
+        $compileRc = $LASTEXITCODE
+        Pop-Location
+        if ($compileRc -ne 0) {
+            Write-Output ('[build_fw] host compile FAILED rc=' + $compileRc)
+            foreach ($line in ($compileOut | Select-Object -Last 20)) {
+                Write-Output ('  ' + [string]$line)
+            }
+            exit 1
+        }
+
+        $hostRun = @(& $hostExe 2>&1)
+        $hostRc = $LASTEXITCODE
+        $passLines = @($hostRun | ForEach-Object { [string]$_ } |
+                       Where-Object { $_ -match '== PASS \(0 failure\(s\)\) ==' } |
+                       Select-Object -Last 1)
+        if ($hostRc -ne 0 -or $passLines.Count -eq 0) {
+            Write-Output ('[build_fw] host self-test FAILED rc=' + $hostRc)
+            foreach ($line in ($hostRun | Select-Object -Last 20)) {
+                Write-Output ('  ' + [string]$line)
+            }
+            exit 1
+        }
+        Write-Output ('[build_fw] host: ' + ([string]$passLines[0]).Trim())
+        $hostState = 'passed'
+    }
+}
+
+Write-Output ''
+if ($hostState -eq 'passed') {
+    Write-Output ('== build_fw: PASS (firmware + host self-test) ==')
+}
+elseif ($hostState -eq 'skipped') {
+    Write-Output ('== build_fw: PASS (firmware; host self-test skipped -- no cl.exe) ==')
+}
+else {
+    Write-Output ('== build_fw: PASS (firmware) ==')
+}
+exit 0

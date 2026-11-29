@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: MIT
+# =============================================================================
+# scripts/offline_gate.ps1  --  one offline regression gate for the whole repo.
+#
+#   usage:  powershell -NoProfile -File scripts\offline_gate.ps1
+#
+# What it checks (nothing here needs the board):
+#   * the python self-tests and the offline accept.py transports;
+#   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
+#   * iverilog lint of board/rec_mmio.sv;
+#   * compile + run of the four testbenches;
+#   * a syntax-only compile of the ARM firmware (ARM_GCC).
+#
+# Every check prints one row:   <name>  rc=<n>  <last line>
+# The last line is the real last non-empty line of that tool, so a failure keeps
+# its diagnostic next to the row.
+#
+# This script NEVER opens a serial port and NEVER starts xsdb or Vivado: the
+# board may be in use by another agent.  Testbench .vvp files are written to
+# $env:TEMP, never into the repo.
+#
+# Exit code:
+#   0 = nothing FAILed.  A SKIP (missing tool) is NOT a pass: it is reported as
+#       SKIP and counted separately in the final summary.
+#   1 = at least one check FAILed.
+#
+# Tool overrides (environment variables):
+#   PYTHON, IVERILOG, VVP, ARM_GCC
+# A missing tool turns its checks into SKIP with the reason instead of crashing.
+#
+# Pure ASCII on purpose: Windows PowerShell 5.1 parses .ps1 files as ANSI, so a
+# non-ASCII byte in here would break parsing on a non-UTF-8 code page.
+# =============================================================================
+
+$ErrorActionPreference = 'Continue'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
+
+# --- default tool locations (same as the bring-up scripts) -------------------
+$defaultPython = 'C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+$defaultIverilog = 'D:\eda_tools\iverilog\bin\iverilog.exe'
+$defaultVvp = 'D:\eda_tools\iverilog\bin\vvp.exe'
+$defaultArmGcc = 'D:\tools\arm-none-eabi\bin\arm-none-eabi-gcc.exe'
+
+$script:total = 0
+$script:passCount = 0
+$script:failNames = New-Object System.Collections.ArrayList
+$script:skipNames = New-Object System.Collections.ArrayList
+$script:tempFiles = New-Object System.Collections.ArrayList
+
+function Resolve-Tool {
+    param(
+        [string] $EnvName,
+        [string] $DefaultPath,
+        [string] $CommandName
+    )
+    $fromEnv = [Environment]::GetEnvironmentVariable($EnvName)
+    if ($fromEnv) {
+        if (Test-Path -LiteralPath $fromEnv -PathType Leaf) {
+            return @{ Path = $fromEnv; Reason = '' }
+        }
+        return @{
+            Path = $null
+            Reason = ('environment ' + $EnvName + ' points at a missing file: ' + $fromEnv)
+        }
+    }
+    if ($DefaultPath -and (Test-Path -LiteralPath $DefaultPath -PathType Leaf)) {
+        return @{ Path = $DefaultPath; Reason = '' }
+    }
+    $cmd = Get-Command $CommandName -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and ($cmd.Source -notlike '*WindowsApps*')) {
+        return @{ Path = $cmd.Source; Reason = '' }
+    }
+    return @{
+        Path = $null
+        Reason = ('not found (looked for ' + $DefaultPath + ' and ' + $CommandName + ' on PATH)')
+    }
+}
+
+function Get-LastLine {
+    param([object[]] $Output)
+    $text = @($Output | ForEach-Object { ([string]$_).TrimEnd() } |
+              Where-Object { $_.Length -gt 0 })
+    if ($text.Count -eq 0) { return '(no output)' }
+    $last = [string]$text[$text.Count - 1]
+    if ($last.Length -gt 200) { $last = $last.Substring(0, 197) + '...' }
+    return $last
+}
+
+function Add-Pass {
+    param([string] $Name, [string] $Last)
+    $script:total++
+    $script:passCount++
+    Write-Output ('{0,-30} rc=0  {1}' -f $Name, $Last)
+}
+
+function Add-Fail {
+    param([string] $Name, [string] $Rc, [string] $Last)
+    $script:total++
+    [void]$script:failNames.Add($Name)
+    Write-Output ('{0,-30} rc={1}  FAIL: {2}' -f $Name, $Rc, $Last)
+}
+
+function Add-Skip {
+    param([string] $Name, [string] $Reason)
+    $script:total++
+    [void]$script:skipNames.Add($Name)
+    Write-Output ('{0,-30} rc=SKIP  SKIP: {1}' -f $Name, $Reason)
+}
+
+function Invoke-Check {
+    param(
+        [string] $Name,
+        [string] $Exe,
+        [string] $SkipReason,
+        [string[]] $Arguments,
+        [string] $Expect = '',
+        [string] $ExpectWhat = ''
+    )
+    if (-not $Exe) {
+        Add-Skip -Name $Name -Reason $SkipReason
+        return
+    }
+    $out = @(& $Exe @Arguments 2>&1)
+    $rc = $LASTEXITCODE
+    $last = Get-LastLine -Output $out
+    if ($rc -ne 0) {
+        Add-Fail -Name $Name -Rc ([string]$rc) -Last $last
+        return
+    }
+    if ($Expect) {
+        $joined = (($out | ForEach-Object { [string]$_ }) -join "`n")
+        if ($joined -notmatch $Expect) {
+            Add-Fail -Name $Name -Rc ([string]$rc) `
+                -Last ('expected ' + $ExpectWhat + '; got: ' + $last)
+            return
+        }
+    }
+    Add-Pass -Name $Name -Last $last
+}
+
+function Invoke-Sim {
+    param(
+        [string] $Name,
+        [string] $Iverilog,
+        [string] $Vvp,
+        [string] $IverilogSkip,
+        [string] $VvpSkip,
+        [string[]] $Sources
+    )
+    if (-not $Iverilog) {
+        Add-Skip -Name $Name -Reason $IverilogSkip
+        return
+    }
+    if (-not $Vvp) {
+        Add-Skip -Name $Name -Reason $VvpSkip
+        return
+    }
+    $safeName = $Name -replace '[^A-Za-z0-9_]', '_'
+    $vvpPath = Join-Path $env:TEMP ('offline_gate_' + $safeName + '.vvp')
+    [void]$script:tempFiles.Add($vvpPath)
+
+    $compiled = @(& $Iverilog '-g2012' '-o' $vvpPath @Sources 2>&1)
+    $compileRc = $LASTEXITCODE
+    if ($compileRc -ne 0) {
+        Add-Fail -Name $Name -Rc ([string]$compileRc) `
+            -Last ('compile: ' + (Get-LastLine -Output $compiled))
+        return
+    }
+
+    $ran = @(& $Vvp $vvpPath 2>&1)
+    $runRc = $LASTEXITCODE
+    $runLast = Get-LastLine -Output $ran
+    if ($runRc -ne 0) {
+        Add-Fail -Name $Name -Rc ([string]$runRc) -Last ('run: ' + $runLast)
+        return
+    }
+    $result = @($ran | ForEach-Object { [string]$_ } |
+                Where-Object { $_ -match 'RESULT:' } | Select-Object -Last 1)
+    if ($result.Count -eq 0) {
+        Add-Fail -Name $Name -Rc '0' `
+            -Last ('no RESULT line; last output: ' + $runLast)
+        return
+    }
+    if ($result[0] -notmatch '0 fail') {
+        Add-Fail -Name $Name -Rc '0' -Last ([string]$result[0])
+        return
+    }
+    Add-Pass -Name $Name -Last ([string]$result[0])
+}
+
+# --- resolve the toolchain once ----------------------------------------------
+$python = Resolve-Tool -EnvName 'PYTHON' -DefaultPath $defaultPython -CommandName 'python.exe'
+$iverilog = Resolve-Tool -EnvName 'IVERILOG' -DefaultPath $defaultIverilog -CommandName 'iverilog.exe'
+$vvp = Resolve-Tool -EnvName 'VVP' -DefaultPath $defaultVvp -CommandName 'vvp.exe'
+$armGcc = Resolve-Tool -EnvName 'ARM_GCC' -DefaultPath $defaultArmGcc -CommandName 'arm-none-eabi-gcc.exe'
+
+$pythonSkip = 'python: ' + $python.Reason
+$iverilogSkip = 'iverilog: ' + $iverilog.Reason
+$vvpSkip = 'vvp: ' + $vvp.Reason
+$armSkip = 'arm-none-eabi-gcc: ' + $armGcc.Reason
+
+Write-Output ('== offline_gate: repo ' + $root + ' ==')
+Write-Output ('   python : ' + $(if ($python.Path) { $python.Path } else { 'MISSING' }))
+Write-Output ('   iverilog: ' + $(if ($iverilog.Path) { $iverilog.Path } else { 'MISSING' }))
+Write-Output ('   vvp    : ' + $(if ($vvp.Path) { $vvp.Path } else { 'MISSING' }))
+Write-Output ('   arm gcc: ' + $(if ($armGcc.Path) { $armGcc.Path } else { 'MISSING' }))
+Write-Output ''
+
+# --- python tools -------------------------------------------------------------
+Invoke-Check -Name 'protocol.py' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\protocol.py')
+Invoke-Check -Name 'scope_serial --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\scope_serial.py', '--selftest')
+Invoke-Check -Name 'board_flash --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\board_flash.py', '--selftest')
+Invoke-Check -Name 'jtag_cmd --dry' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\jtag_cmd.py', '--cmd', 'STAT', '--mb-line', '0x2718',
+                 '--mb-len', '0x2714', '--mb-req', '0x2710', '--dry')
+Invoke-Check -Name 'accept --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--selftest')
+Invoke-Check -Name 'accept --transport fake' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'fake')
+Invoke-Check -Name 'reset_state --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\reset_state.py', '--selftest')
+Invoke-Check -Name 'chk_timing --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\chk_timing.py', '--selftest')
+Invoke-Check -Name 'test_raw_replay' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\test_raw_replay.py')
+# Documented baseline for this fixture is "8 PASS / 109 SKIP / 0 FAIL".
+# Do NOT hardcode the SKIP count: every new SKIP-only criterion (for example the
+# v1-native group) legitimately changes it while the gate's meaning stays the
+# same.  The invariant is 8 PASS and zero FAIL (accept.py exits 1 on any FAIL,
+# so rc=0 plus "8 PASS" is exactly that).
+Invoke-Check -Name 'accept raw replay' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\real_20261129_150312.txt') `
+    -Expect '8 PASS / \d+ SKIP' `
+    -ExpectWhat '8 PASS / N SKIP (real-board fixture; rc=0 means 0 FAIL)'
+
+# --- iverilog lint -----------------------------------------------------------
+$lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
+[void]$script:tempFiles.Add($lintVvp)
+Invoke-Check -Name 'iverilog rec_mmio' -Exe $iverilog.Path -SkipReason $iverilogSkip `
+    -Arguments @('-g2012', '-o', $lintVvp, 'board\rec_mmio.sv')
+
+# --- testbenches (compile + run; .vvp lives in $env:TEMP) --------------------
+Invoke-Sim -Name 'tb_axil_slave_ps' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_axil_slave_ps.sv', 'board\axil_slave.sv')
+
+Invoke-Sim -Name 'tb_acq_engine' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_acq_engine.sv', 'board\rec_mmio.sv', 'board\xadc_sampler.sv')
+
+Invoke-Sim -Name 'tb_trig_gate' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_trig_gate.sv', 'board\rec_mmio.sv', 'board\xadc_sampler.sv',
+               'board\trigger_unit.sv')
+
+Invoke-Sim -Name 'tb_rec_mmio_cap' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_rec_mmio_cap.sv', 'sim\acq_stub.sv', 'board\rec_mmio.sv',
+               'board\axil_slave.sv')
+
+# --- ARM firmware syntax -----------------------------------------------------
+Invoke-Check -Name 'arm fw syntax' -Exe $armGcc.Path -SkipReason $armSkip `
+    -Arguments @('-fsyntax-only', '-std=c99', '-Wall', '-Wextra', '-Wshadow',
+                 '-mcpu=cortex-a9', '-mfloat-abi=soft',
+                 '-Isw\ps', '-Isw\ps\port', 'sw\ps\scope_v1.c')
+
+# --- cleanup -----------------------------------------------------------------
+foreach ($tempFile in $script:tempFiles) {
+    Remove-Item -LiteralPath $tempFile -ErrorAction SilentlyContinue
+}
+
+# --- summary -----------------------------------------------------------------
+$failCount = $script:failNames.Count
+$skipCount = $script:skipNames.Count
+Write-Output ''
+if ($failCount -gt 0) {
+    Write-Output ('== offline_gate: FAIL (' + $script:total + ' checks, ' +
+                  $failCount + ' failed: ' + ($script:failNames -join ', ') + ') ==')
+    $global:LASTEXITCODE = 1
+    exit 1
+}
+if ($skipCount -gt 0) {
+    Write-Output ('== offline_gate: PASS (' + $script:total + ' checks, ' +
+                  $skipCount + ' skipped -- SKIP is not a PASS; 0 FAIL) ==')
+    Write-Output ('   note: SKIP is not a PASS (missing tool: ' +
+                  ($script:skipNames -join ', ') + ').')
+    Write-Output '   exit 0 only because nothing FAILed.'
+}
+else {
+    Write-Output ('== offline_gate: PASS (' + $script:total + ' checks) ==')
+}
+$global:LASTEXITCODE = 0
+exit 0
