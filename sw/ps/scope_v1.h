@@ -47,7 +47,9 @@ typedef unsigned char      u8;
 typedef unsigned short     u16;
 typedef unsigned int       u32;
 typedef unsigned long long u64;
+typedef signed short       s16;
 typedef signed int         s32;
+typedef signed long long   s64;
 #endif
 
 #ifndef NULL
@@ -120,6 +122,26 @@ typedef signed int         s32;
  *   62 / 0xF8  IROM_CMD   W    ...        N   唯一能改 CPU 取指内容的寄存器
  *   63 / 0xFC  IROM_ST    R    ...        N
  * ========================================================================== */
+/* -----------------------------------------------------------------------------
+ * v2.0 追加号（docs/SPEC_v2_增量.md §3）：**只追加，不挪 v1 的号**。
+ *   16 M EAS_MIN   R 最近一次 MEAS 的 min（12 位码）     固件影子（RTL 未接）
+ *   17   MEAS_MAX  R 同上 max
+ *   18   MEAS_MEAN R 同上 mean（整数）
+ *   19   MEAS_CNT  R 本次测量的样本数
+ *   20   ALM_CTL   RW bit0=en bit1=clr(单拍) [15:8]=margin（码值）
+ *   32   ALM_ST    R bit0=alm [31:16]=almn 低 16 位
+ *   33   PST_CNT   R 保护态粘滞计数
+ * ★ 这 7 个号在 board/rec_mmio.sv 里**没有译码**（default: 读回 0 / 写丢弃），
+ *   所以 v2.0 全是"固件影子 + 尽力而为的 MMIO 写"：写不进去不影响软件自洽，
+ *   判据只从 STAT 的尾字段取（PC 侧不需要再走 MMIO 读回）。
+ * -------------------------------------------------------------------------- */
+#define IDX_MEAS_MIN     16   /* v2: 最近一次 MEAS 的 min（固件影子） */
+#define IDX_MEAS_MAX     17   /* v2: 同上 max */
+#define IDX_MEAS_MEAN    18   /* v2: 同上 mean（整数除法，向零截断） */
+#define IDX_MEAS_CNT     19   /* v2: 本次测量的样本数 */
+#define IDX_ALM_CTL      20   /* v2: bit0=en bit1=clr [15:8]=margin（固件影子） */
+#define IDX_ALM_ST       32   /* v2: bit0=alm [31:16]=almn 低 16 位（固件影子） */
+#define IDX_PST_CNT      33   /* v2: 保护态（pst）粘滞计数（固件影子） */
 #define IDX_AWG_CFG      22   /* csv: AWG_CFG  [todo] 无 RTL ⇒ AWG 命令 501 */
 #define IDX_DAC          34   /* csv: DAC      W, 复位 0xFF */
 #define IDX_ADC_DATA     35   /* csv: ADC_DATA R, 只窥视不弹 */
@@ -182,6 +204,28 @@ typedef signed int         s32;
 #define ADC_ST_FULL       0x1U
 #define ADC_ST_OVF        0x2U
 #define ADC_ST_LEVEL      0x4U
+
+/* ---- v2.0：ALM_CTL（idx20）/ ALM_ST（idx32）位域 -------------------------
+ * ALM_CTL = bit0 en | bit1 clr(单拍) | margin<<8（margin 单位 = 12 位码）。
+ * 判据：越界样本 = code > g_lvl + margin 或 code < g_lvl - margin。
+ * en=0 ⇒ 完全不检测（alm 保持 0、almn 不涨）；clr=1 ⇒ 单拍清 alm/almn。
+ * 缺省 margin = 64 码 ≈ 64/4096 × 1.0 V ≈ 16 mV（XADC 内部通道满量程按 1 V 算），
+ * 足够把"噪声带内"的样本判成不越界、把"离开噪声带"的判成越界。 */
+#define ALM_CTL_EN        0x1U
+#define ALM_CTL_CLR       0x2U
+#define ALM_CTL_MARGIN_SHIFT 8
+#define ALM_CTL_MARGIN_MAX   0x0FFFU
+#define SCOPE_ALM_MARGIN_DEF 64U
+#define ALM_ST_ALM        0x1U
+
+/* ---- v2.0：FFT 允许的点数（docs/SPEC_v2_增量.md §2.2）-------------------
+ * 128 是与档案对齐的档位（丢失项目自己的软件 FFT 就是 128 点 Hann + Q15），
+ * 256/512/1024 是 v2 的扩展；四档都用同一张 1024 点旋转因子表（抽取复用）。 */
+#define SCOPE_FFT_MIN     128U   /* 允许集最小档（也是 ns≤128 时的缺省） */
+#define SCOPE_FFT_256     256U
+#define SCOPE_FFT_MID     512U
+#define SCOPE_FFT_MAX     1024U
+#define SCOPE_FFT_MAXPTS  SCOPE_FFT_MAX   /* 工作区按最大档开 */
 
 /* 触发控制位（idx44） */
 #define TRIG_EN           0x1U
@@ -402,6 +446,7 @@ typedef signed int         s32;
 #define SCOPE_UART_CLK_HZ  86400000UL
 #define SCOPE_UART_CD      6U
 #define SCOPE_UART_BAUDGEN 124U   /* 86.4e6 / (6 * 115200) - 1 = 124 */
+#define SCOPE_UART_BAUD    115200UL  /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) = 115200 */
 #define SCOPE_UART_TX_GUARD 50000U  /* 等 TX FIFO 的上限，防外设异常挂死打印 */
 
 /* SLCR（系统级控制寄存器，PS 私有） */

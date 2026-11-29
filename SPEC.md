@@ -78,43 +78,53 @@
 
 ---
 
-## 3. 命令集 v1（16 条，硬上限）
+## 3. 命令集（v1 **16 条** → v2.0 **18 条**；增补契约见 `docs/SPEC_v2_增量.md` §2）
 
 格式：`<CMD> [args]`，ASCII，`\n` 结尾，**≤64 字节**。回复以 `# ` 开头；出错 `# ERR <code> <msg>`。
 
 | 命令 | 语义 | 回复示例 |
 |---|---|---|
-| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（16 条 + 3 别名） |
+| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（v2.0：18 条 + 3 别名） |
 | `VER` | 三件套配对 | `# VER fw=0.1.0 bit=b0 xdc=v1` |
-| `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1 env=0 fmt=0 dbg=0x.../...` |
+| `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1 env=0 fmt=0 dbg=0x.../... duty=0 gap=0 alm=0 almn=0 pst=0 cnt64h=0 cnt64l=...` |
 | `PLCHK` | PL 与采集链自检（2026-11-29 新增） | `# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=... st=0x... lvl=...`；失败 `# ERR 500 pl_not_ready id=0x...` |
 | `PLCLK` | 只读 SLCR 的 FCLK0/LVL/RST 诊断 | `# PLCLK clk=0x01000121 act=1 div0=33 div1=1 sel=0 lvl=0x0000000f rst=0x00000000`；`act=0` 时行尾追加 ` warn=clkoff` |
 | `RATE <1..256>` | 采样率分频 | `# OK RATE 2 fs=57870` |
 | `NS <16..1024>` | 每帧点数 | `# OK NS 1024` |
 | `ENV <0\|1>` | 预览包络（256 值 MIN-MAX） | `# OK ENV 1` |
 | `CH <0\|1\|2>` | 通道 | `# OK CH 1` |
-| `LVL <0..4095>` | 触发电平 | `# OK LVL 2048` |
+| `LVL <0..4095>` | 触发电平（v2.0 可带 `[margin] [0\|1]` 配越界报警） | `# OK LVL 2048` / `# OK LVL 2557 margin=64 en=1` |
 | `TRG <0\|1>`（别名 `EDGE <R\|F>`） | 触发开关/边沿 | `# OK TRG 1` / `# OK EDGE R` |
 | `CAP` | 取一帧（当前档） | 数据帧（见 §4） |
+| `MEAS` | 窗内测量（一帧 min/max/vpp/mean，v2.0） | `# MEAS min=100 max=900 vpp=800 mean=500 cnt=1024 frames=1` |
+| `FFT [N]` | 帧内定点频谱（N=128/256/512/1024，v2.0） | `# FFT n=1024 fs=116424 bin=64 f=7277 mag=256610 dc=4865 thd=1` |
 | `PRE <n>` | 预触发 n 帧（n≤8） | 连续数据帧 |
 | `PROD <0\|1\|2>`（别名 `STOP`） | 连续出帧 / 停 | `# OK PROD 1` / `# OK STOP` |
 | `DAC <0..255>` | 软件写 DAC（先清 idx51） | `# OK DAC 128` |
 | `AWG <hz> [amp] [off]` | 硬件波形发生器 | `# OK AWG 1000` |
 
-> 计数口径：命令表 **16 条**（= 固件 `CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
+> 计数口径：命令表 **v1 = 16 条，v2.0 = 18 条**（`= 固件 CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
+> v2.0 只在 **`CAP` 之后**追加 `MEAS`（第 17 条）与 `FFT`（第 18 条），v1 的 16 条**名字、顺序、
+> 参数、回包原文一个都没动**；条数/字段的权威契约是 `docs/SPEC_v2_增量.md`（§2 命令、§1 STAT 尾字段）。
 > `STOP` / `EDGE` / `FMT` 是 `ALIASES[]` 里的**别名**（分派到 `PROD` / `TRG` / `ENV`），
 > 不占名额；`HELP` 会额外打 3 行 `# HELP STOP (alias of PROD)` 这样。
 >
-> `PLCLK` 已裁定为**第 16 条正式命令**（2026-11-29 裁决；全仓一律按 16 条记，没有第二种口径）：
+> `PLCLK` 已裁定为**v1 的第 16 条正式命令**（2026-11-29 裁决；v2.0 只在它后面追加
+> `MEAS`/`FFT` 两条，PLCLK 的编号/语义/回包都不变，全仓仍按"PLCLK = 第 16 条"记）：
 > 它只读 PS 私有 SLCR 的 `FPGA0_CLK_CTRL` / `LVL_SHFTR_EN` / `FPGA_RST_CTRL`，不走 MMIO、
 > 不碰 AXI，所以 AXI 挂死时也能回；`act=0` 时行尾追加 ` warn=clkoff`。
 >
 > `STAT`：前 11 个字段（`fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run`）顺序冻结；
 > **`fshw` 是实测值**（读 idx40 两次、200 ms 窗口，FIFO 满时计数会停所以先抽干），
 > `fs` 仍是理论值 `fclk/312/rate`；末尾追加固件档位 `env`/`fmt` 与可选的 `fsbad`（偏差 >2% 时出现）/`dbg`。
+> **v2.0 再在 `dbg` 之后固定追加七个字段**（顺序冻结、整段原子打印）：
+> ` duty=<pct> gap=<ms> alm=<0|1> almn=<n> pst=<n> cnt64h=<h> cnt64l=<l>`
+> （定义见 `docs/SPEC_v2_增量.md` §1 与 `docs/协议_v1.md` §2.5 的字段表；`cnt64l` 必须与本行 `cnt=` 逐位相等）。
 > 字节级细节见 `docs/协议_v1.md` §2.5。
 
-**不允许**在 v1 出现：`BODE` `FFT` `THD` `CAL` `AUTOCAL` `WIFI` `SD*` `RVLOAD`（第二轮再加）。
+**v1 不允许**出现的命令：`BODE` `THD` `CAL` `AUTOCAL` `WIFI` `SD*` `RVLOAD`（第二轮其他阶段再加）。
+**v2.0 白名单**：`MEAS` 与 `FFT` 已解禁（v1 里它们只是"没实现"，本来也不在黑名单的语义里；
+本轮按 `docs/SPEC_v2_增量.md` §2 落地），其余仍不允许。
 
 ---
 

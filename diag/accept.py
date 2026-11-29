@@ -57,9 +57,9 @@ MAX_CMD_BYTES = 64            # SPEC §3：命令 ≤64 字节
 # + 3 个别名（`ALIASES[]`，不占 16 条的名额）。PLCHK/PLCLK 都是 2026-11-29 新增；
 # `PLCLK` 已裁定为**第 16 条正式命令**（只读 PS 私有 SLCR，不碰 MMIO/AXI）。
 CMD_NAMES = ("HELP", "VER", "STAT", "PLCHK", "PLCLK", "RATE", "NS", "ENV", "CH",
-             "LVL", "TRG", "CAP", "PRE", "PROD", "DAC", "AWG")
+             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "PROD", "DAC", "AWG")
 ALIAS_NAMES = (("STOP", "PROD"), ("EDGE", "TRG"), ("FMT", "ENV"))
-CMD_COUNT = len(CMD_NAMES)    # == 16（固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 判据同值）
+CMD_COUNT = len(CMD_NAMES)    # == 18（v2.0：docs/SPEC_v2_增量.md；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
 
 PASS, SKIP, FAIL = "PASS", "SKIP", "FAIL"
 
@@ -1076,6 +1076,125 @@ def c07_throughput(t, ctx):
     return True, "%.2f KB/s (%.2f fps)" % (kbps, frames / elapsed)
 
 
+# ---------------------------------------------------------------------------
+# 4c. v2 判据实现：从 STAT 的**尾部新字段**判断（v2.0 固件起才有）
+# ---------------------------------------------------------------------------
+# 设计约定：老抓包（v1 固件的 STAT 没有这些字段）不是"判据失败"，而是
+# **SkipCheck** —— 那台固件根本没实现这个量。这样两份 v1 夹具的 PASS/SKIP 计数
+# 保持原样，CI 里钉死的 PASS id 集合也不会因为"新增了判据"而误报。
+
+def _stat_v2(t, n=8):
+    """取一串 STAT 回包（按抓包/活链路的顺序），要求至少两行。"""
+    series = _stat_series(t, n)
+    if len(series) < 2:
+        raise SkipCheck("STAT 回包少于 2 行（判据需要前后对比）")
+    if any("duty" not in kv for kv in series):
+        raise SkipCheck("STAT 没有 duty=/gap=/alm= 等 v2 尾部字段"
+                        "（抓包来自 v1 固件，还没实现这些量）")
+    return series
+
+
+def _as_int(kv, key, default=None):
+    v = kv.get(key)
+    if v is None or v == "":
+        return default
+    try:
+        return int(v)
+    except ValueError:
+        return default
+
+
+def c05_stat_duty_gap(t, ctx):
+    """#5 `STAT` 有 `duty=` / `gap=`（链路占空比与帧间空闲）。"""
+    series = _stat_v2(t)
+    for kv in series:
+        duty = _as_int(kv, "duty", -1)
+        gap = _as_int(kv, "gap", -1)
+        if not (0 <= duty <= 100):
+            return False, "duty=%r 不在 0..100（STAT: %s）" % (kv.get("duty"), _kv_brief(kv))
+        if gap < 0:
+            return False, "gap=%r 为负（STAT: %s）" % (kv.get("gap"), _kv_brief(kv))
+    duties = [_as_int(kv, "duty", 0) for kv in series]
+    gaps = [_as_int(kv, "gap", 0) for kv in series]
+    return True, "duty=%s gap=%s（%d 行 STAT，全部可解析且在范围内）" % (
+        duties, gaps, len(series))
+
+
+def c09_prod_duty(t, ctx):
+    """#9 `PROD 1`（连续出帧）时占空比 ≥50%。"""
+    series = _stat_v2(t)
+    duties = [_as_int(kv, "duty", 0) for kv in series]
+    best = max(duties) if duties else 0
+    if best < 50:
+        return False, "整段抓包里最大 duty=%d%%，没有出现「连续出帧」的高占空比（duty=%s）" % (
+            best, duties)
+    return True, "最大 duty=%d%%（duty=%s）；连续出帧时链路接近跑满" % (best, duties)
+
+
+def c16_alarm_triggered(t, ctx):
+    """#16 越界触发报警：电平落在噪声带里时 `alm=1` 且 `almn>0`。"""
+    series = _stat_v2(t)
+    hits = [(kv.get("alm"), kv.get("almn")) for kv in series
+            if _as_int(kv, "alm", 0) == 1 and _as_int(kv, "almn", 0) > 0]
+    if not hits:
+        return False, "没有一行 STAT 出现 alm=1 且 almn>0（alm/almn=%s）" % (
+            [(kv.get("alm"), kv.get("almn")) for kv in series])
+    return True, "出现 %d 行 alm=1 且 almn>0（首个 almn=%s）" % (len(hits), hits[0][1])
+
+
+def c17_alarm_clearable(t, ctx):
+    """#17 报警可关闭：一次 `LVL` 重装之后 `alm` 回到 0。"""
+    series = _stat_v2(t)
+    alms = [_as_int(kv, "alm", 0) for kv in series]
+    if 1 not in alms:
+        raise SkipCheck("抓包里没有 alm=1 的行，无从判「能不能关掉」（先给 #16 造一次报警）")
+    last_one = max(i for i, a in enumerate(alms) if a == 1)
+    after = [a for a in alms[last_one + 1:]]
+    if not after:
+        raise SkipCheck("alm=1 之后没有 STAT 行，判不了「关掉之后回没回 0」")
+    if any(a != 0 for a in after):
+        return False, "重装之后 alm 仍是 1（alm 序列=%s）" % alms
+    return True, "alm 序列=%s：报过一次，重装后回到 0" % alms
+
+
+def c18_pst_sticky(t, ctx):
+    """#18 安全态计数存在（粘滞）：`pst` 单调不减且确实计过数。"""
+    series = _stat_v2(t)
+    pst = [_as_int(kv, "pst", None) for kv in series]
+    if any(v is None for v in pst):
+        return False, "有 STAT 行缺 pst=（pst=%s）" % pst
+    if any(b < a for a, b in zip(pst, pst[1:])):
+        return False, "pst 不是单调不减：%s（粘滞计数不该回头）" % pst
+    if max(pst) == 0:
+        return False, "pst 全程为 0：抓包里没有一次「不可信帧」（要么是空跑，要么计数没接）"
+    return True, "pst=%s（单调不减，最大 %d）" % (pst, max(pst))
+
+
+def c101_cnt64(t, ctx):
+    """#101 `cnt64l == cnt`（64 位视图的低半段与硬件计数逐位一致）。"""
+    series = _stat_series(t, 8)
+    if len(series) < 1:
+        raise SkipCheck("抓包里没有 STAT 回包")
+    if any("cnt64l" not in kv for kv in series):
+        raise SkipCheck("STAT 没有 cnt64l= 字段（v2.0 固件起才有 64 位视图）")
+    bad = []
+    for kv in series:
+        cnt = _as_int(kv, "cnt", None)
+        lo = _as_int(kv, "cnt64l", None)
+        if cnt is None or lo is None or cnt != lo:
+            bad.append((kv.get("cnt"), kv.get("cnt64l")))
+    if bad:
+        return False, "%d 行 cnt64l != cnt（首例 cnt/cnt64l=%s）" % (len(bad), bad[0])
+    his = [_as_int(kv, "cnt64h", 0) for kv in series]
+    return True, "%d 行全部 cnt64l == cnt，cnt64h=%s" % (len(series), his)
+
+
+def _kv_brief(kv):
+    keys = ("fclk", "fshw", "cnt", "lvl", "duty", "gap", "alm", "almn", "pst")
+    return " ".join("%s=%s" % (k, kv[k]) for k in keys if k in kv)
+
+
+
 # ---- 22 项总表 ------------------------------------------------------------
 # 每条的 title/expect 是档案原文（照抄），impl/reason 是本框架对 v1 的诚实判定。
 
@@ -1092,7 +1211,9 @@ INLINE = (
               "# WARN PROD 2 下 FIFO 归软核，CALFS 会破坏它；看 STAT 的 f…",
               "skip", "`CALFS` 不在 v1 命令集（SPEC §3 明确 CAL/AUTOCAL 第二轮再加）"),
     Criterion(5, "`STAT` 有 `duty=` / `gap=`", "duty=4.7 gap=60",
-              "skip", "v1 的 STAT 字段集（SPEC §3）不含 duty=/gap=；这两个量属 11-22 的 WiFi/console 口径"),
+              "impl", fn=c05_stat_duty_gap, transports=("raw", "replay"),
+              reason="v2.0 固件把 duty=/gap= 追加在 STAT 尾部（SPEC_v2_增量 §1）；"
+                     "老抓包没有这些字段 ⇒ SKIP，不是 FAIL"),
     Criterion(6, "`WIFI GAP 60` 生效", "gap=60",
               "skip", "`WIFI` 不在 v1（SPEC §3 禁止出现 WIFI），没有可写的 gap 入口"),
     Criterion(7, "控制台吞吐 ≥6.5 KB/s", "10.50 KB/s (5.18 fps), crc bad=0",
@@ -1103,7 +1224,8 @@ INLINE = (
     Criterion(8, "`PROD 1` 出帧 + CRC", "16 帧 5.32 fps",
               "impl", fn=c08_prod1_crc, needs_frames=True, needs_pl=True),
     Criterion(9, "`PROD 1` 占空比 ≥50%", "duty=96.7",
-              "skip", "duty 与 #5 同一口径（v1 无 duty= 字段，duty 是 console 发送占空比）"),
+              "impl", fn=c09_prod_duty, transports=("raw", "replay"),
+              reason="同 #5 的口径，判「连续出帧期间最大 duty ≥ 50%」"),
     Criterion(10, "`PRE 4` 返回 4 帧", "4 帧 bad=0",
               "impl", fn=c10_pre4, needs_frames=True, needs_pl=True),
     Criterion(11, "每帧是完整三角波", "periods=256,256,256,256",
@@ -1122,11 +1244,14 @@ INLINE = (
     Criterion(15, "幅频单调滚降", "首点=80528 末点=5718",
               "skip", "依赖 `BODE`（#14），v1 没有"),
     Criterion(16, "越界触发报警", "alm=1 almn=133",
-              "skip", "alm/almn 来自软核特征块（FEATX 那一套），v1 的 STAT/MEAS 都没有这两个字段"),
+              "impl", fn=c16_alarm_triggered, transports=("raw", "replay"),
+              reason="v2.0 固件在 STAT 尾部给 alm=/almn=（越界判定在固件侧，SPEC_v2_增量 §1）"),
     Criterion(17, "报警可关闭", "alm=0",
-              "skip", "同 #16：v1 没有 ALM 字段/命令"),
+              "impl", fn=c17_alarm_clearable, transports=("raw", "replay"),
+              reason="报警由 `LVL` 重装（写 ALM_CTL.clr）清掉，再看 alm 回 0"),
     Criterion(18, "安全态计数存在（粘滞）", "pst=0",
-              "skip", "`pst` 是 11-22 固件的安全态粘滞计数，v1 没有该字段"),
+              "impl", fn=c18_pst_sticky, transports=("raw", "replay"),
+              reason="pst = 「抓帧时 FIFO 已溢出」的累计帧数，粘滞不清（SPEC_v2_增量 §1）"),
     Criterion(19, "软核 magic 可见", "rv=53434f50",
               "skip", "v1 的 `VER` 只报 fw/bit/xdc 三件套（SPEC §3），rv/magic 属软核，不在 v1"),
     Criterion(20, "软核在发布帧（`plseq` 增长）", "plseq 5722 -> 6115（+393）",
@@ -1150,7 +1275,9 @@ PL_PRECHECK = Criterion(
 # 附加不变量判据（来自 01_现状与不变量 §2.10，不属于那 22 项，单独一组更诚实）
 INVARIANTS = (
     Criterion(101, "`cnt64l == cnt`（低半段逐拍跟硬件一致）", "—（档案 §2.10 要求，无实测值）",
-              "skip", "v1 的 STAT（SPEC §3）只报 `cnt=`，没有 cnt64h/cnt64l；64 位计数视图是 11-22 固件的功能"),
+              "impl", fn=c101_cnt64, transports=("raw", "replay"),
+              reason="v2.0 固件把 cnt64l 定义为「与同一次 STAT 的 cnt 逐位相等」，"
+                     "cnt64h 数 idx40 的回绕（SPEC_v2_增量 §1）"),
 )
 
 
@@ -1165,7 +1292,14 @@ INVARIANTS = (
 # 所以这一组只在回放抓包上判定 —— 这是传输能力的限制，不是判据的缺陷。
 
 def _plchk_series(t, n=6):
-    """把抓包里连续的 `# PLCHK` 回包依次取出来。"""
+    """把抓包里连续的 `# PLCHK` 回包依次取出来。
+
+    ★ 先 `rewind()`：回放式传输的游标是**有状态**的，前一条判据读走的行不会
+    回来；不拨回开头的话，第二条依赖同一批回包的判据只会看到空（上板实测：
+    #5 读完 STAT 游标，#9/#16/#17/#18 全变成 "STAT 回包少于 2 行"）。
+    活链路上 `rewind()` 是 no-op，所以这行对 serial/jtag 没有副作用。
+    """
+    t.rewind()
     out = []
     for _ in range(n):
         reply = t.send("PLCHK")
@@ -1178,6 +1312,7 @@ def _plchk_series(t, n=6):
 
 
 def _stat_series(t, n=6):
+    t.rewind()      # 同上：每条判据各自从头读一遍抓包
     out = []
     for _ in range(n):
         reply = t.send("STAT")
@@ -1517,15 +1652,16 @@ def selftest():
           all(len(s.checks) <= s.archive_total for s in SUITES))
     check("8 条复位动作齐全", len(reset_state.RESET_COMMANDS) == 8)
 
-    # --- 7.2b HELP 与命令表条数：16 条正式命令 + 3 个别名 ---------------
-    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 16U、
+    # --- 7.2b HELP 与命令表条数：18 条正式命令 + 3 个别名 ---------------
+    # 固件自带同样三条判据（sw/ps/scope_v1.c 的 host-test：ARRAY_LEN(CMDS) == 18U、
     # 输出里有 `# HELP PLCHK ` / `# HELP PLCLK ` / `alias of PROD`），两边口径必须同值。
+    # v2.0：16 → 18（加 MEAS/FFT，见 docs/SPEC_v2_增量.md §2），只动这个计数，判据逻辑不变。
     help_reply = FakeTransport().send("HELP")
     help_lines = help_reply.splitlines()
     cmd_lines = [ln for ln in help_lines if ln.startswith("# HELP ") and "(alias of" not in ln]
     alias_lines = [ln for ln in help_lines if "(alias of" in ln]
-    check("HELP 列出 16 条正式命令（= 固件 ARRAY_LEN(CMDS) == 16）",
-          len(cmd_lines) == CMD_COUNT == 16, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
+    check("HELP 列出 18 条正式命令（= 固件 ARRAY_LEN(CMDS) == 18）",
+          len(cmd_lines) == CMD_COUNT == 18, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
     check("HELP 输出里有 '# HELP PLCHK ' 与 '# HELP PLCLK ' 两行（PLCLK 是第 16 条正式命令）",
           "# HELP PLCHK " in help_reply and "# HELP PLCLK " in help_reply)
     check("HELP 另有 3 行别名，不占 16 条的名额",

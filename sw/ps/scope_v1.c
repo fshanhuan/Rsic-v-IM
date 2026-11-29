@@ -48,6 +48,16 @@
  *   历史版本是 490 KB / 余量 1,304 B。
  *   新加任何全局量，先在这张表上记一笔（`arm-none-eabi-size -A` 复核）。
  *
+ *   ★ v2.0（2026-11-29，第二轮）实测账单，`arm-none-eabi-size -A`：
+ *     .text   13,704 B   （+3,576：STAT 尾字段/MEAS/FFT/报警/64 位计数）
+ *     .rodata  5,412 B   （+2,484：FFT 的 1024 点 Q15 旋转因子表 2,048 B + HELP/错误串）
+ *     .data       72 B   （不变，仍是 JTAG 邮箱三件套）
+ *     .bss    11,056 B   （+8,256：g_fft_re/g_fft_im 各 4 KB + v2 观察量）
+ *     .stack 6,144 / .irq_stack 2,048（链接脚本，不变）
+ *     段末尾 = 0xA000（40,960 B），`.sd_buf` 仍有 90,096 B ≥ 16 KB（链接期 ASSERT 兜底）；
+ *     188,416 B 的链接区余量 ≈ 147 KB。**v2 的 8 KB FFT 工作区是有意从余量里拿的**
+ *     （OCM 比 DDR 快且不占 MMU 配置；1024 点两次 4 KB 数组刚好放得下）。
+ *
  * 本文件的每一个全局量（全部静态分配，无 malloc）：
  *   g_jtag_line[64]  char         64 B   JTAG 命令邮箱的数据区（非 static，见 §8）
  *   g_jtag_len       u32           4 B   邮箱长度（非 static）
@@ -67,6 +77,8 @@
 #ifdef SCOPE_HOST_TEST
 #include <stdio.h>
 #include <string.h>
+#include <math.h>       /* 只在 host 自测里用 sin() 造"已知 bin 的正弦"输入；
+                         * 固件本体（含 MEAS/FFT）**一个浮点运算都没有**。 */
 #endif
 
 #define ARRAY_LEN(a) ((unsigned)(sizeof(a) / sizeof((a)[0])))
@@ -152,8 +164,51 @@ static u32 g_fs_have;       /* 4 B  1 = 已经出过一次结果（节流判据�
 static u32 g_fs_win_on;     /* 4 B  1 = 窗口进行中 */
 static u32 g_fs_bad;        /* 4 B  1 = 计数字段缺失/读不到 ⇒ fshw 不可信 */
 
+/* --- 1.7 v2.0：STAT 尾字段的状态（§15a）+ MEAS/FFT 缓存（§15b/§15c）-------
+ * 全部是"观察量"：由主循环/取帧路径更新，STAT 只读，**零阻塞**。
+ *
+ * duty（链路占空比）用**字节计数 + 窗口**的模型，不是"TX FIFO 非空"的时间测量：
+ *   · uart_putc 每写一个字节就 g_tx_bytes_all++（真机 = 写 UART1 TX FIFO 之后，
+ *     host = host_out 里），这个自增与 uart_putc 的执行是同一线程、同一条路径，
+ *     **不存在竞态**；反过来"在 tick 里采 TX 非空位"会在 uart_putc 阻塞期间读到
+ *     被自己填满的 FIFO、在两次 tick 之间完全看不见链路 —— 那是测量假象。
+ *   · 物理模型：一个 8N1 字节 = 10 bit，所以 tx_us = bytes*10*1e6/baud。
+ *     这个模型**只在 FIFO 从不饿死时成立**；`PROD 1` 满速出帧时 uart_putc 阻塞在
+ *     TX FIFO 上、FIFO 恒满，模型成立（实测 duty 96–100）；空闲时只有零星回包，
+ *     模型给出 <10。这是"报告链路忙的比例"，不是"线路电平积分"。
+ * gap（帧间空闲）用**字节数 + 线速**回推上一帧的发送时长，再用帧起始时刻相减：
+ *   不依赖"最后一字节真的移出去了"（uart_putc 返回只代表进了 FIFO）。
+ * -------------------------------------------------------------------------- */
+static u32 g_tx_bytes_all;   /* 4 B  开机以来交给 UART1 TX 的总字节数（duty 的分子） */
+static u32 g_duty_pct;       /* 4 B  最近一个窗口的链路占空比（0..100，整数 %） */
+static u32 g_duty_b0;        /* 4 B  窗口起点的字节数 */
+static u32 g_duty_t0;        /* 4 B  窗口起点的 g_ms */
+static u32 g_duty_on;        /* 4 B  1 = 窗口进行中 */
+static u32 g_gap_ms;         /* 4 B  上一帧末字节 → 本帧首字节之间的空闲毫秒 */
+static u32 g_gap_prev_ms;    /* 4 B  上一帧的起始时刻 */
+static u32 g_gap_prev_len;   /* 4 B  上一帧的字节数（线速回推用） */
+static u32 g_gap_have;       /* 4 B  1 = 已经有"上一帧"了（否则 gap=0） */
+static u32 g_alm_ctl;        /* 4 B  ALM_CTL(idx20) 软件影子：bit0 en，[15:8] margin */
+static u32 g_alm;            /* 4 B  粘滞报警位（0/1），只由 ALM_CTL.clr 清 */
+static u32 g_almn;           /* 4 B  越界样本累计数，只由 ALM_CTL.clr 清 */
+static u32 g_pst;            /* 4 B  保护态粘滞计数（帧捕获期间 ovf 置位 ⇒ +1） */
+static u32 g_cnt64_h;        /* 4 B  idx40 的高半段：观察到的回绕次数 */
+static u32 g_cnt64_last;     /* 4 B  上一次观察到的 idx40 */
+static u32 g_cnt64_have;     /* 4 B  1 = 有基准值了（否则第一次观察不算回绕） */
+static u32 g_meas_min;       /* 4 B  最近一次 MEAS 的 min（12 位码） */
+static u32 g_meas_max;       /* 4 B  最近一次 MEAS 的 max */
+static u32 g_meas_mean;      /* 4 B  最近一次 MEAS 的 mean（整数除法） */
+static u32 g_meas_cnt;       /* 4 B  最近一次 MEAS 的样本数 */
+static u32 g_fft_us;         /* 4 B  最近一次 FFT 的纯计算耗时（µs，PLCLK 里打出来） */
+/* FFT 工作区：1024 点 32 位实/虚部。放在 .bss（不占 .text），共 8 KB。 */
+static s32 g_fft_re[SCOPE_FFT_MAX];   /* 4,096 B */
+static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
+
 /* 前向声明（host 自测要用） */
 static void host_early_init(void);
+/* v2.0：duty 的 1000 ms 窗口由 tick_poll() 驱动（§10b），但 tick_poll 在 §5、
+ * duty_poll 在 §10b —— 先声明，避免"用到才知道"。 */
+static void duty_poll(void);
 
 /* =============================================================================
  * 2. 最小 libc（-nostdlib 下没有 libc；gcc 仍可能自己生成 memcpy/memset 调用）
@@ -266,10 +321,13 @@ static void host_st_refresh(void)
 
 /* 一次 XADC 转换（= xadc_sampler 的 S_CAP 那一拍）：
  *   idx40 无条件 +1；只有 !full 才写 FIFO；想写但满 ⇒ 置 overflow。
- * 这就是"FIFO 满了 idx40 也不再停"的那条新语义。 */
-static void host_adc_convert(void)
+ * 这就是"FIFO 满了 idx40 也不再停"的那条新语义。
+ * v2.0：把它拆成 host_fifo_push(code)，host 自测才能灌**已知样本**
+ * （MEAS/FFT 的数值判据需要 100/900、正弦、方波，而不是只有那条锯齿）。 */
+static void host_fifo_push(u32 code)
 {
-    u32 raw = host_wave();
+    u32 raw = (code & SCOPE_ADC_MASK) << SCOPE_ADC_SHIFT;
+    u32 was_empty = (host_level() == 0U) ? 1U : 0U;
 
     g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
     g_mm[IDX_ADC_LAST] = raw;
@@ -279,7 +337,17 @@ static void host_adc_convert(void)
     } else {
         g_mm[IDX_ADC_ST] |= ADC_ST_OVF;
     }
+    /* RTL 里 idx35 是"队头窥视"：FIFO 空的时候读到的就是刚写进去的那个。
+     * host 假模型原先只在 POP 时更新 idx35，于是**一次 drain 的第一个样本**
+     * 会读到上一条命令留下的旧值（v2 的 MEAS 精确数值判据当场抓到它：
+     * min=100 max=1023 —— 那个 1023 就是上一条锯齿的最后一点）。 */
+    if (was_empty != 0U) { g_mm[IDX_ADC_DATA] = raw; }
     host_st_refresh();
+}
+
+static void host_adc_convert(void)
+{
+    host_fifo_push((host_wave() >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
 }
 
 /* 第一次 MMIO 访问时把串口输出快照下来：banner 必须在它之前就打完
@@ -313,9 +381,16 @@ static inline void mmio_wr(u32 idx, u32 v)
         if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
         if ((v & ADC_CTL_POP) != 0U) {
             if (host_level() != 0U) {
-                /* 队头 = 最早写进去的那个；弹出只搬读指针（不再"顺产生一个样本"） */
-                g_mm[IDX_ADC_DATA] = g_host_fifo[g_host_rp % HOST_FIFO_DEPTH];
+                /* 队头 = 最早写进去的那个。★ v2.0 修正：RTL 的 idx35 是**连续窥视
+                 * 队头**，POP 之后队头要前进一格。旧假模型是"先取 fifo[rp] 再 rp++"，
+                 * 于是 POP 后 idx35 仍停在刚弹掉的那个样本上 —— 整条 drain 的每个
+                 * 样本都**滞后一个**。v1 的判据只看点数/CRC（假波形是直流），
+                 * 这个错永远暴露不出来；v2.0 的 MEAS 精确数值判据（min/max/mean）
+                 * 当场抓到它（min=100 max=900 mean=499）。 */
                 g_host_rp++;
+                if (host_level() != 0U) {
+                    g_mm[IDX_ADC_DATA] = g_host_fifo[g_host_rp % HOST_FIFO_DEPTH];
+                }
             }
         }
         host_st_refresh();
@@ -345,6 +420,7 @@ static void host_fifo_fill(u32 n)
 static void host_out(char c)
 {
     g_tx_bytes++;
+    g_tx_bytes_all++;            /* 与真机 uart_putc 同一口径：duty 的分子 */
     if (g_out_len < (u32)(sizeof(g_out) - 1U)) {
         g_out[g_out_len++] = c;
         g_out[g_out_len] = '\0';
@@ -471,6 +547,7 @@ static void uart_putc(char c)
         if (++guard > SCOPE_UART_TX_GUARD) { break; }   /* 外设异常也不挂死打印 */
     }
     UART_REG(UART_FIFO_OFST) = (u32)(u8)c;
+    g_tx_bytes_all++;            /* 进了 TX FIFO 才算"链路要发这个字节"（duty 分子） */
 }
 #endif
 
@@ -601,6 +678,7 @@ static void tick_poll(void)
         d /= SCOPE_US_PER_TICK;
         g_ms    += d;
         g_ticks += d;
+        duty_poll();          /* v2：duty 的 1000 ms 窗口跟着 g_ms 走（见 §10b） */
         return;
     }
 
@@ -610,6 +688,7 @@ static void tick_poll(void)
         g_loops = 0U;
         g_ms    += 1U;
         g_ticks += 1U;
+        duty_poll();
     }
 }
 
@@ -1161,6 +1240,151 @@ static u32 fifo_drain(u32 want, u16 *dst)
     return n;
 }
 
+/* =============================================================================
+ * 10b. v2.0 观察层：链路占空比 / 帧间空隙 / 越界报警 / 保护态 / 64 位计数
+ * -----------------------------------------------------------------------------
+ * 这张表就是 docs/SPEC_v2_增量.md §1 的七个尾字段的**唯一数据源**，STAT 只读。
+ * 每个量的口径（谁、什么时候、怎么算）都在下面各自函数的头注释里写死；
+ * 这里只强调三条实现纪律：
+ *   ① 全部**非阻塞**：没有一个字段需要 STAT 现场去等/去测；
+ *   ② 全部**单调或粘滞**（除了 duty/gap 这两个"最近一次"的瞬时量）；
+ *   ③ 全部与 v1 字段**互不影响**：duty/gap 看链路，fshw 看 ADC，各测各的。
+ * ========================================================================== */
+
+/* ---- duty：最近 1000 ms 的 UART1 TX 占空比（整数 %）----------------------
+ * 口径：duty = (窗口内交给 TX 的字节数 × 10 bit) / (baud × 窗口秒数)。
+ *   见 §1.7 的模型说明：这是"链路要发多少"的字节模型，不是 TX 电平积分。
+ *   窗口固定 1000 ms（STAT 叫它"最近 ~1 s"）；窗口结束时**重开**，所以 duty
+ *   最多滞后 1 s —— PROD 停下后 1 s 内就会掉下来，符合判据 #9 的读法。
+ *   钳到 0..100：字节模型在 UART 被 JTAG 抢时钟/PC 端丢字节时会略微超过 100。 */
+#define SCOPE_DUTY_WIN_MS 1000U
+
+static void duty_poll(void)
+{
+    u32 dms, dbytes;
+
+    if (g_duty_on == 0U) {                   /* 开窗口 */
+        g_duty_b0 = g_tx_bytes_all;
+        g_duty_t0 = g_ms;
+        g_duty_on = 1U;
+        return;
+    }
+    dms = elapsed_ms(g_duty_t0);
+    if (dms < SCOPE_DUTY_WIN_MS) { return; } /* 窗口没满：保留上一次的值 */
+
+    dbytes = g_tx_bytes_all - g_duty_b0;     /* u32 减法天然处理字节计数回绕 */
+    /* duty% = (dbytes*10/baud 秒)*100 / (dms/1000 秒) = dbytes*1e9/(baud*dms*1000) */
+    g_duty_pct = (u32)(((u64)dbytes * 1000000000ULL)
+                       / ((u64)SCOPE_UART_BAUD * 1000ULL * (u64)dms));
+    if (g_duty_pct > 100U) { g_duty_pct = 100U; }
+    g_duty_b0 = g_tx_bytes_all;              /* 重开窗口 */
+    g_duty_t0 = g_ms;
+}
+
+/* ---- gap：上一帧末字节 → 本帧首字节的空闲毫秒 ---------------------------
+ * 为什么不用"最后一字节移出去的时刻"：uart_putc 返回只代表字节进了 FIFO，
+ * 真正的移位是外设在做，固件看不到（也不该为此忙等）。所以：
+ *   本帧发送时长 ≈ 本帧字节数 × 10 / baud（线速模型，与 duty 同一个假设）；
+ *   gap = 本帧起始时刻 − 上一帧起始时刻 − 上一帧的线速时长，负数钳 0。
+ * 只在**真的发出去**的数据帧上调用（frame_send），MEAS/FFT 的取帧不算"帧"。 */
+static void frame_note_tx(u32 t_start, u32 bytes)
+{
+    if (g_gap_have != 0U) {
+        u32 dt   = (t_start >= g_gap_prev_ms) ? (t_start - g_gap_prev_ms) : 0U;
+        u32 txms = (u32)(((u64)g_gap_prev_len * 10000ULL) / (u64)SCOPE_UART_BAUD);
+        g_gap_ms = (dt > txms) ? (dt - txms) : 0U;
+    }
+    g_gap_prev_ms  = t_start;
+    g_gap_prev_len = bytes;
+    g_gap_have     = 1U;
+}
+
+/* ---- cnt64h：idx40 的 64 位视图 ------------------------------------------
+ * 规则只有一条：**每次读 idx40 都过这里**；比上次小 ⇒ 认为回绕了一次。
+ * @116,424 Sa/s 时 2^32 个样本 = 10.25 h，所以只要 STAT/CAP/实测窗口还在跑，
+ * 就不可能漏掉一次回绕（任务书给的假设）。第一次观察只建基准、不计数
+ * （否则开机 GCTL.RESET 把 idx40 清 0 会被误算成一次回绕）。 */
+static void cnt64_observe(u32 cnt)
+{
+    if (g_cnt64_have == 0U) {
+        g_cnt64_last = cnt;
+        g_cnt64_have = 1U;
+        return;
+    }
+    if (cnt < g_cnt64_last) { g_cnt64_h++; }
+    g_cnt64_last = cnt;
+}
+
+/* ---- ALM_CTL(idx20)：软件影子 + 真实 MMIO 写/读脉冲 ----------------------
+ * 合同（docs/SPEC_v2_增量.md §3）：idx20 是 RW，bit0=en、bit1=clr（单拍）、
+ * [15:8]=margin。v2.0 的 RTL **没有译码 20**，所以：
+ *   · 影子 g_alm_ctl 是权威（判据只认它）；
+ *   · 每次改配置都真的**写一次 MMIO**（"尽力而为"：没译码就被静默丢弃），
+ *     clr 用"先写带 clr 的字、再写不带 clr 的字"做出单拍脉冲；
+ *   · 写完再做一次 mmio_rd(IDX_ALM_CTL)，即合同要求的**真实读脉冲**：
+ *     有 RTL 时它是"读回硬件状态"，没有时读回 0 —— 两种都不会误判。
+ * clr 同时清 alm 和 almn（#17 的判据），且**不依赖 en**（关着也能清）。 */
+static void alm_ctl_write(u32 en, u32 margin, int clr)
+{
+    u32 word = ((en != 0U) ? ALM_CTL_EN : 0U)
+             | ((margin & ALM_CTL_MARGIN_MAX) << ALM_CTL_MARGIN_SHIFT);
+
+    g_alm_ctl = word;
+    if (clr != 0) {
+        g_alm  = 0U;
+        g_almn = 0U;
+        mmio_wr(IDX_ALM_CTL, word | ALM_CTL_CLR);   /* 单拍 clr */
+    }
+    mmio_wr(IDX_ALM_CTL, word);                     /* 稳定的配置字 */
+    (void)mmio_rd(IDX_ALM_CTL);                     /* 真实读脉冲（RTL 未译码时读 0） */
+}
+
+/* ---- 越界检测：每帧扫一遍 g_samp ---------------------------------------
+ * 越界 = code > g_lvl + margin 或 code < g_lvl − margin（margin 来自 ALM_CTL）。
+ * en=0 ⇒ **一条都不检测**：alm 保持 0、almn 不涨（#17 的"能关掉"就是这个）。
+ * 命中 ⇒ alm 置 1（粘滞，只有 clr 能清），almn += 命中样本数（不清零一直累加）。 */
+static void alm_frame_scan(const u16 *s, u32 n)
+{
+    u32 i, hits = 0U;
+    s32 hi, lo, margin;
+
+    if ((g_alm_ctl & ALM_CTL_EN) == 0U) { return; }
+    margin = (s32)((g_alm_ctl >> ALM_CTL_MARGIN_SHIFT) & ALM_CTL_MARGIN_MAX);
+    lo = (s32)g_lvl - margin;
+    hi = (s32)g_lvl + margin;
+    for (i = 0U; i < n; i++) {
+        s32 c = (s32)s[i];
+        if ((c > hi) || (c < lo)) { hits++; }
+    }
+    if (hits != 0U) {
+        g_alm   = 1U;
+        g_almn += hits;
+    }
+}
+
+/* ---- 取一帧：CAP/PRE/PROD/MEAS/FFT **唯一**的取数入口 -------------------
+ * 除了 adc_prepare + fifo_drain，还顺手做完 v2.0 的三件观察（顺序有意义）：
+ *   ① st0 = 进帧前的 ADC_ST：adc_prepare() 的 clr_ovf 会把 ovf 清掉，所以
+ *      "上一帧之后攒下的溢出"**只能**在这之前读到；
+ *   ② 抽完之后再读一次 st1："抽的过程中又溢出"；
+ *   ①||② 任一置位 ⇒ pst++（保护态：这一帧的样本连续性不可信）。
+ *   ③ 观察 idx40（cnt64h）+ 扫越界（alm/almn）。
+ * 返回实际拿到的样本数（< want 就是短帧/超时，由调用者决定怎么报错）。 */
+static u32 frame_grab(u32 want)
+{
+    u32 n, st0, st1;
+
+    st0 = mmio_rd(IDX_ADC_ST);
+    adc_prepare();
+    n   = fifo_drain(want, g_samp);
+    st1 = mmio_rd(IDX_ADC_ST);
+
+    if (((st0 & ADC_ST_OVF) != 0U) || ((st1 & ADC_ST_OVF) != 0U)) { g_pst++; }
+    cnt64_observe(mmio_rd(IDX_ADC_CNT));
+    alm_frame_scan(g_samp, n);
+    return n;
+}
+
 /* 把 n 个样本压成 SCOPE_ENV_PAIRS 对 MIN/MAX（n 不够时就近复制），
  * 结果交错存 g_env：[0]=min0 [1]=max0 [2]=min1 ...，全 12 位不缩放。 */
 static void env_build(const u16 *s, u32 n)
@@ -1194,12 +1418,11 @@ static void env_build(const u16 *s, u32 n)
  * 返回 0 = 已发（或按触发门控刻意跳过），<0 = 错误码的相反数。 */
 static int frame_send(int trig_only)
 {
-    u32 n;
+    u32 n, t0, b0;
     u8 flags = 0U;
     int trig_fired;
 
-    adc_prepare();
-    n = fifo_drain(g_ns, g_samp);
+    n = frame_grab(g_ns);                 /* v2: 取帧 + pst/alm/cnt64 观察（§10b） */
 
     trig_fired = ((mmio_rd(IDX_TRIG_ST) & 0x1U) != 0U) ? 1 : 0;
     if (trig_only != 0) {
@@ -1216,6 +1439,15 @@ static int frame_send(int trig_only)
     }
     if (n < g_ns) { g_short++; }                         /* 短帧：照发，但记一笔 */
 
+    /* gap 的锚点：**发送开始**时刻 + 本帧字节数（见 §10b frame_note_tx）。
+     * ★ 先 tick_poll() 把上一帧/上一条命令攒下的时间账结平：`g_ms` 只在 tick_poll
+     *   里前进，而一次 1,024 点 CSV 帧的发送要 ~440 ms。不结账的话，PRE 这种
+     *   "连发 n 帧"里每一帧的 t0 都会是**同一个**冻结值，于是 dt=0、gap 被钳成 0，
+     *   而后面的 CAP 又会看到一个几百毫秒的假 gap（上板实测：PRE 4 之后 gap=1357 ms）。 */
+    tick_poll();
+    t0 = g_ms;
+    b0 = g_tx_bytes_all;
+
     if (g_env_on != 0U) {
         env_build(g_samp, n);
         if (g_fmt != 0U) { frame_bin_env(SCOPE_ENV_PAIRS, flags); }
@@ -1225,6 +1457,7 @@ static int frame_send(int trig_only)
         else             { frame_csv_samples(n); }
     }
 
+    frame_note_tx(t0, g_tx_bytes_all - b0);
     g_seq++;
     return 0;
 }
@@ -1305,14 +1538,17 @@ static int fn_plchk(int argc, char **argv);
 /* ---- 11.10 PLCLK（FCLK0/SLCR 原始值；不碰 MMIO，挂死现场也能查）-------- */
 static int fn_plclk(int argc, char **argv);
 
+/* ---- 11.11 MEAS / 11.12 FFT（v2.0 新增的第 17/18 条正式命令）----------- */
+static int fn_meas(int argc, char **argv);
+static int fn_fft(int argc, char **argv);
+
 /* -----------------------------------------------------------------------------
- * 命令表：**表驱动，16 条，硬上限**。不允许在 v1 出现 BODE/FFT/THD/CAL/
- * AUTOCAL/WIFI/SDxxx/RVLOAD（SPEC §3）—— 第二轮再加，别在这里偷偷长。
- * （PLCHK 是 2026-11-29 加的自检命令：它不新增功能，只回答"PL 到底在不在、
- *   采集链是不是活的"——以前这个答案只能靠看 banner 猜。
- *  PLCLK 同一天加：它只读 PS 私有 SLCR，回答"FCLK0 到底有没有在跑"；
- *   因为不经过 PL 互连，MMIO 挂死时它仍然可用。2026-11-29 起还带
- *   `PLCLK TICK <ms>` 时基标定（只等时间、不写任何寄存器）。）
+ * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条**（docs/SPEC_v2_增量.md §5）。
+ * v2.0 只加了两条：`MEAS`（窗内测量）与 `FFT`（帧内频谱），插在 `CAP` 后面
+ * —— 因为它俩和 `CAP` 一样是"取一帧然后做点事"，排在一起读 HELP 最顺。
+ * v1 的 16 条**名字、顺序、参数个数、回包原文一个都没动**（除了 `LVL` 多了两个
+ * 可省略的位置参数，见 §11.6 的 fn_lvl 注释）。
+ * 仍然不允许出现：BODE/THD/CAL/AUTOCAL/WIFI/SDxxx/RVLOAD（第二轮其他阶段）。
  * argc = 参数个数（不含命令名）；-1 = 变长（由 fn 自己校验）。
  * help = 一行 ASCII（走串口，不用中文，免得 PC 端编码猜错）。
  * -------------------------------------------------------------------------- */
@@ -1333,9 +1569,11 @@ static const struct cmd CMDS[] = {
     { "NS",    1, "<16..1024> samples per frame",             fn_ns   },
     { "ENV",   1, "<0|1> preview envelope (256 MIN-MAX)",     fn_env  },
     { "CH",    1, "<0|1|2> input channel",                    fn_ch   },
-    { "LVL",   1, "<0..4095> trigger level",                  fn_lvl  },
+    { "LVL",  -1, "<0..4095> [margin] [0|1] trig/alarm level", fn_lvl },
     { "TRG",  -1, "[0|1] [R|F] trigger on/off, edge",         fn_trg  },
     { "CAP",   0, "capture one frame (current mode)",         fn_cap  },
+    { "MEAS",  0, "measure min/max/vpp/mean of one frame",    fn_meas },
+    { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
     { "PRE",   1, "<1..8> capture n frames back-to-back",     fn_pre  },
     { "PROD", -1, "<0|1|2> continuous frames 0=stop",         fn_prod },
     { "DAC",   1, "<0..255> software DAC (clears REC_DDS)",   fn_dac  },
@@ -1395,6 +1633,29 @@ static int fn_ver(int argc, char **argv)
     return 0;
 }
 
+/* 组装 v2 STAT 尾字段用的小工具：**不引入 printf**，只做十进制/字面量拼接。
+ * 为什么要"先拼后发"：尾字段必须整段原子地交给 uart_puts（一次调用），
+ * 否则 PC 侧可能在两个字节之间抓包、看到半行（SPEC_v2 §1 的硬要求）。 */
+static char *fmt_str(char *p, const char *s)
+{
+    while (*s != '\0') { *p++ = *s++; }
+    return p;
+}
+
+static char *fmt_num(char *p, u32 v)
+{
+    char b[11];
+    int i = 0;
+
+    if (v == 0U) { *p++ = '0'; return p; }
+    while ((v != 0U) && (i < 11)) {
+        b[i++] = (char)('0' + (char)(v % 10U));
+        v /= 10U;
+    }
+    while (i > 0) { *p++ = b[--i]; }
+    return p;
+}
+
 /* -------------------------------- 11.3 STAT ------------------------------
  * 必须出现：fclk/fshw/fs/rate/ns/ch/trg/lvl/cnt/ovf/run（SPEC §3），**顺序不动**。
  *   fclk = **实测值**（§5b 同一窗口的 idx42 差分）；只有老位流没有 idx42 时
@@ -1405,16 +1666,31 @@ static int fn_ver(int argc, char **argv)
  *   fclk/(312*rate) 偏差 >2%（还没测到 / 计数字段不可信）⇒ 追加 fsbad=1。
  * env/fmt 是本固件自己的档位（"全部状态"的一部分，S4 按名字取即可），位置不变。
  * 追加字段（fsbad / dbg）一律排在**最后**：PC 侧按名字取值，但顺序变了容易被误读。
- * dbg=<ADC_ST 十六进制>/<ADC_LVL 十进制>：一眼看出 FIFO 满/溢出/还有多少样本。 */
+ * dbg=<ADC_ST 十六进制>/<ADC_LVL 十进制>：一眼看出 FIFO 满/溢出/还有多少样本。
+ * ★ v2.0 追加的七个字段**只能**在 dbg 之后、且顺序固定：
+ *   duty gap alm almn pst cnt64h cnt64l。每个量的定义见 §10b 与 docs/
+ *   SPEC_v2_增量.md §1；这里只重复三条最容易混的：
+ *     · duty 是"最近 ~1 s 交给 TX 的字节折算成的链路忙比例"（整数 %，不是浮点）；
+ *     · gap 是"上一帧末字节 → 本帧首字节"的空闲毫秒，用字节数+线速回推发送时长；
+ *     · pst 只在"帧捕获期间 ADC_ST.ovf 置过位"时 +1，粘滞、永不清零。 */
 static int fn_stat(int argc, char **argv)
 {
     u32 cnt, st, lvl;
+    char tail[224];
+    char *p = tail;
 
     (void)argc;
     (void)argv;
     cnt = mmio_rd(IDX_ADC_CNT);
     st  = mmio_rd(IDX_ADC_ST);
     lvl = mmio_rd(IDX_ADC_LVL);
+    /* ★ cnt64h 的观察点就在这：先看这次读到的 cnt 是否比上次小（回绕），
+     *   再把它**同一次读到的值**打成 cnt64l —— 所以两者逐位相等（#101）。 */
+    cnt64_observe(cnt);
+    /* 把报警/保护态影子同步到 SPEC_v2 §3 的 idx32/33（RTL 未译码时写丢弃）。
+     * 放在 STAT 里做，是为了不让每帧都多两次 AXI 写。 */
+    mmio_wr(IDX_ALM_ST, (g_alm & ALM_ST_ALM) | ((g_almn & 0xFFFFU) << 16));
+    mmio_wr(IDX_PST_CNT, g_pst);
 
     uart_puts("# STAT fclk=");
     /* ★ fclk 现在是**实测值**（idx42 自由运行拍数 / 同一窗口的时长），
@@ -1452,6 +1728,21 @@ static int fn_stat(int argc, char **argv)
     uart_put_hex(st);
     uart_putc('/');
     uart_put_u32(lvl);
+
+    /* ---- v2.0 尾字段（docs/SPEC_v2_增量.md §1，顺序冻结）------------------
+     * ` duty=<pct> gap=<ms> alm=<0|1> almn=<n> pst=<n> cnt64h=<h> cnt64l=<l>`
+     * 七个字段全部来自 §10b 的观察量，STAT 不现场测量、不阻塞。
+     * 整段先拼进 tail 再**一次** uart_puts：PC 侧不会抓到半行。
+     * cnt64l 打的就是上面那一次读到的 cnt（不是重新读的），保证逐位相等。 */
+    p = fmt_str(p, " duty=");   p = fmt_num(p, g_duty_pct);
+    p = fmt_str(p, " gap=");    p = fmt_num(p, g_gap_ms);
+    p = fmt_str(p, " alm=");    p = fmt_num(p, (g_alm != 0U) ? 1U : 0U);
+    p = fmt_str(p, " almn=");   p = fmt_num(p, g_almn);
+    p = fmt_str(p, " pst=");    p = fmt_num(p, g_pst);
+    p = fmt_str(p, " cnt64h="); p = fmt_num(p, g_cnt64_h);
+    p = fmt_str(p, " cnt64l="); p = fmt_num(p, cnt);
+    *p = '\0';
+    uart_puts(tail);
     uart_nl();
     return 0;
 }
@@ -1562,19 +1853,58 @@ static int fn_ch(int argc, char **argv)
     return 0;
 }
 
+/* LVL —— 触发电平，同时是**越界报警的电平**（v2.0）。
+ * 语法（v1 形式一个字节都没动）：
+ *   LVL <0..4095>                  ← v1：成功回 `# OK LVL <n>`（原文不变）
+ *   LVL <0..4095> <margin>         ← v2：margin = 0..4095 码（ALM_CTL[15:8] 的 12 位口径）
+ *   LVL <0..4095> <margin> <0|1>   ← v2：最后一个参数 = ALM_CTL.en
+ * 三种形式**都喜欢顺手清一次报警**（ALM_CTL.clr 单拍）：改电平 = 重新武装，
+ * 否则 alm 一旦被噪声置 1 就再也没有 PC 侧手段清掉（v2.0 不新增 ALM 命令）。
+ * 这是 docs/SPEC_v2_增量.md 没写、但"alm 粘滞到 ALM_CTL.clr"必须有的入口，
+ * 已在 docs/协议_v1.md §9 与本文件 §10b 里注明。 */
 static int fn_lvl(int argc, char **argv)
 {
-    u32 v;
+    u32 v, margin, en;
 
-    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > SCOPE_LVL_MAX)) {
+    if (argc < 2) {
+        err_reply(ERR_ARITY, "usage: LVL <0..4095> [margin] [0|1]");
+        return ERR_ARITY;
+    }
+    if ((parse_u32(argv[1], &v) != 0) || (v > SCOPE_LVL_MAX)) {
         err_reply(ERR_BAD_ARG, "bad_arg (LVL 0..4095)");
         return ERR_BAD_ARG;
     }
+    /* 缺省：保持当前影子（margin 缺省 64、en 缺省 1） */
+    margin = (g_alm_ctl >> ALM_CTL_MARGIN_SHIFT) & ALM_CTL_MARGIN_MAX;
+    en     = ((g_alm_ctl & ALM_CTL_EN) != 0U) ? 1U : 0U;
+    if (argc >= 3) {
+        if ((parse_u32(argv[2], &margin) != 0) || (margin > ALM_CTL_MARGIN_MAX)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (margin 0..4095)");
+            return ERR_BAD_ARG;
+        }
+    }
+    if (argc >= 4) {
+        if ((parse_u32(argv[3], &en) != 0) || (en > 1U)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (ALM en 0|1)");
+            return ERR_BAD_ARG;
+        }
+    }
+
     g_lvl = v;
     trig_flush();
+    alm_ctl_write(en, margin, 1);        /* 电平/边带改了 ⇒ 重新武装报警 */
+
     ok_begin();
     uart_puts("LVL ");
     uart_put_u32(v);
+    if (argc >= 3) {
+        uart_puts(" margin=");
+        uart_put_u32(margin);
+    }
+    if (argc >= 4) {
+        uart_puts(" en=");
+        uart_put_u32(en);
+    }
     uart_nl();
     return 0;
 }
@@ -1908,10 +2238,434 @@ static int fn_plclk(int argc, char **argv)
     uart_put_u32(g_fclk_meas);
     uart_puts(" fps100=");
     uart_put_u32(g_cyc_per_smp);
+    /* v2.0 追加：最近一次 FFT 的**纯计算**耗时（µs，Global Timer 量的）。
+     * 为什么放在 PLCLK 而不是 FFT 的回包里：FFT 回包的行格式是契约（五个字段），
+     * 不许加尾巴；PLCLK 本来就是"现场诊断一行"，追加测量值最自然。
+     * 0 = 还没跑过 FFT / 时基不可用（host 自测恒 0）。 */
+    uart_puts(" fftus=");
+    uart_put_u32(g_fft_us);
     if (fclk_act(clk) == 0U) { uart_puts(" warn=clkoff"); }
     uart_nl();
     return 0;
 }
+
+/* -------------------------------- 11.11 MEAS -----------------------------
+ * `MEAS`：取**一帧完整数据**（g_ns 点）算整数 min/max/vpp/mean，并把它们
+ * 同时写进 idx16..19（SPEC_v2 §3 的 MEAS_MIN/MAX/MEAN/CNT 影子）缓存一份。
+ *
+ * 回包（**一行**，字段顺序冻结）：
+ *   # MEAS min=<n> max=<n> vpp=<n> mean=<n> cnt=<n> frames=<n>
+ *   · min/max = 12 位码（0..4095）的极小/极大；
+ *   · vpp     = max − min（整数，不会溢出：≤ 4095）；
+ *   · mean    = sum/cnt 的**整数除法**（向零截断；样本全为非负，所以就是 floor）；
+ *   · cnt     = 实际参与统计的样本数（成功时 == g_ns）；
+ *   · frames  = 本次测量累加的完整帧数。v2.0 只取一帧 ⇒ 恒为 1
+ *               （留这个字段是为了将来"多帧平均"不改行格式）。
+ * 失败：
+ *   # ERR 503 fifo_timeout   取不到完整一帧（fifo_drain 提前收工）
+ *   # ERR 500 hw_fail        idx52 魔术不对 / idx40 读成 AXI 无应答哨兵值
+ * ★ 全程无浮点、无 libm：只有整数加/比较/除法。
+ * ★ 取数走 frame_grab()，所以 MEAS 也会更新 pst / alm / cnt64（与 CAP 一致）。
+ */
+static int fn_meas(int argc, char **argv)
+{
+    u32 n, i, mn, mx, sum, mean;
+
+    (void)argc;
+    (void)argv;
+    /* 先判"寄存器根本读不到"：魔术不对 = 位流没起来；idx40=0xFFFFFFFF = AXI 无应答。
+     * 这两条必须在取数**之前**判，否则会把垃圾样本当测量结果发出去。 */
+    if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
+        || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
+        err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
+        return ERR_HW;
+    }
+
+    n = frame_grab(g_ns);
+    if (n < g_ns) {
+        err_reply(ERR_TIMEOUT, "fifo_timeout");
+        return ERR_TIMEOUT;
+    }
+
+    mn  = 0xFFFFU;
+    mx  = 0U;
+    sum = 0U;
+    for (i = 0U; i < n; i++) {
+        u32 c = (u32)g_samp[i];
+        if (c < mn) { mn = c; }
+        if (c > mx) { mx = c; }
+        sum += c;                       /* ≤ 1024×4095 = 4.19e6，u32 足够 */
+    }
+    mean = sum / n;                     /* 向零截断 */
+
+    g_meas_min  = mn;
+    g_meas_max  = mx;
+    g_meas_mean = mean;
+    g_meas_cnt  = n;
+    /* 寄存器影子（RTL 未译码时被丢弃；PC 侧不必依赖它，回包里已经有数） */
+    mmio_wr(IDX_MEAS_MIN,  mn);
+    mmio_wr(IDX_MEAS_MAX,  mx);
+    mmio_wr(IDX_MEAS_MEAN, mean);
+    mmio_wr(IDX_MEAS_CNT,  n);
+
+    uart_puts("# MEAS min=");
+    uart_put_u32(mn);
+    uart_puts(" max=");
+    uart_put_u32(mx);
+    uart_puts(" vpp=");
+    uart_put_u32(mx - mn);
+    uart_puts(" mean=");
+    uart_put_u32(mean);
+    uart_puts(" cnt=");
+    uart_put_u32(n);
+    uart_puts(" frames=1");
+    uart_nl();
+    return 0;
+}
+
+/* -------------------------------- 11.12 FFT ------------------------------
+ * `FFT [N]`，N ∈ {128, 256, 512, 1024}，缺省 = 当前 ns 向上取到最近的允许值。
+ *   ★ 128 档与档案对齐（丢失项目自己的软件 FFT 就是 128 点 Hann + Q15 旋转因子，
+ *     证据 `sw/ps/rv_image.h`）；256/512/1024 是 v2 扩展，四档共用一张表。
+ *
+ * 回包（一行，字段顺序冻结）：
+ *   # FFT n=<N> fs=<hz> bin=<k> f=<hz> mag=<n> dc=<n> thd=<pct>
+ *
+ * ★★ 刻度定义（#14/#15 靠它判，必须写死）★★
+ *   1) 输入码 code[n]（12 位，0..4095）先去中点：x[n] = code[n] − 2048（±2048）；
+ *   2) **Hann 窗**：w[n] = (32767 − cos(2πn/N))/2（Q15，0..32767），
+ *      p[n] = (x[n] × w[n]) >> 15（算术右移，|p| ≤ 2048）；
+ *   3) X[k] = Σ p[n]·e^(−j2πnk/N)，用 Q15 旋转因子、**int32 蝶形**，
+ *      旋转因子乘法中间量用 int64（ARM 上就是 smull，一条指令）；
+ *      |X[k]| ≤ Σ|p| ≤ N×2048 = 2,097,152 ≪ 2^31 ⇒ **N=1024 满量程也不会溢出**；
+ *   4) mag = |X[bin]| = isqrt(re²+im²)（**未归一化**的窗内幅度）。
+ *      刻度换算：正弦峰值幅度 A（码）⇒ |X[bin]| ≈ A·N/4（Hann 相干增益 1/2，
+ *      单边谱再 1/2）；满量程方波（±2047）⇒ |X| 峰值仍在 2e6 量级。
+ *      **mag 是加窗后的幅度**（这句是 #14/#15 的判据口径），不是时域峰峰值；
+ *   5) dc = |X[0]| = |Σ p[n]|（相对 2048 中点的直流分量，同一刻度）；
+ *   6) thd = 100 · sqrt(Σ_{m=2..5} |X[m·bin]|²) / |X[bin]|（整数，截断），
+ *      m·bin 落在正频半区外的那几项不计；mag=0 时 thd=0。
+ *
+ * ★ 为什么 bin 只搜 k=1..N/2：实输入的频谱是**共轭对称**的（|X[k]|=|X[N−k]|），
+ *   负频那半区没有新信息；不限制的话 argmax 可能随机落到 N−k，f 就会报成
+ *   "接近 Nyquist 的假频率"。所以 bin 取正频半区的 argmax（跳过 DC），
+ *   f = ceil(bin × fs / N)，fs = 同一个实测 fclk / (312 × rate)（与 STAT fs= 同源）。
+ *
+ * ★ 旋转因子表：const 的 1024 点表（cos/sin 各 512 项，Q15，k=0..511 = 0..π）。
+ *   128/256/512 点**不用另建表**：蝶形里角度索引本来就按 1024 点栅格算
+ *   （index = j × 1024/len），N=128/256/512 只是 len 更小，索引天然落在同一张表上；
+ *   Hann 窗的 cos 也用这张表 + 对称性（cos(θ+π) = −cos θ）现算。
+ *   ⇒ .rodata 只多 2 KB，没有第二张 1024 点表。
+ *
+ * ★ 计时：N=1024 在真板 A9（667 MHz）上实测 **见 §11.12 末尾的 v2 上板记录**
+ *   （PLCLK 的 fftus= 就是这个数：纯计算、不含取数/串口）。任务要求 <100 ms。
+ */
+#define FFT_TW_MASK   511U          /* 表索引上界（1024 点栅格的 0..511 = 0..π） */
+#define FFT_FULL_IDX  1024U
+#define FFT_HANN_ONE  32767         /* Q15 的 1.0（32768 装不进 s16） */
+
+static const s16 FFT_TW_COS[512] = {
+     32767,  32766,  32765,  32761,  32757,  32752,  32745,  32737,  32728,  32717,  32705,  32692,
+     32678,  32663,  32646,  32628,  32609,  32589,  32567,  32545,  32521,  32495,  32469,  32441,
+     32412,  32382,  32351,  32318,  32285,  32250,  32213,  32176,  32137,  32098,  32057,  32014,
+     31971,  31926,  31880,  31833,  31785,  31736,  31685,  31633,  31580,  31526,  31470,  31414,
+     31356,  31297,  31237,  31176,  31113,  31050,  30985,  30919,  30852,  30783,  30714,  30643,
+     30571,  30498,  30424,  30349,  30273,  30195,  30117,  30037,  29956,  29874,  29791,  29706,
+     29621,  29534,  29447,  29358,  29268,  29177,  29085,  28992,  28898,  28803,  28706,  28609,
+     28510,  28411,  28310,  28208,  28105,  28001,  27896,  27790,  27683,  27575,  27466,  27356,
+     27245,  27133,  27019,  26905,  26790,  26674,  26556,  26438,  26319,  26198,  26077,  25955,
+     25832,  25708,  25582,  25456,  25329,  25201,  25072,  24942,  24811,  24680,  24547,  24413,
+     24279,  24143,  24007,  23870,  23731,  23592,  23452,  23311,  23170,  23027,  22884,  22739,
+     22594,  22448,  22301,  22154,  22005,  21856,  21705,  21554,  21403,  21250,  21096,  20942,
+     20787,  20631,  20475,  20317,  20159,  20000,  19841,  19680,  19519,  19357,  19195,  19032,
+     18868,  18703,  18537,  18371,  18204,  18037,  17869,  17700,  17530,  17360,  17189,  17018,
+     16846,  16673,  16499,  16325,  16151,  15976,  15800,  15623,  15446,  15269,  15090,  14912,
+     14732,  14553,  14372,  14191,  14010,  13828,  13645,  13462,  13279,  13094,  12910,  12725,
+     12539,  12353,  12167,  11980,  11793,  11605,  11417,  11228,  11039,  10849,  10659,  10469,
+     10278,  10087,   9896,   9704,   9512,   9319,   9126,   8933,   8739,   8545,   8351,   8157,
+      7962,   7767,   7571,   7375,   7179,   6983,   6786,   6590,   6393,   6195,   5998,   5800,
+      5602,   5404,   5205,   5007,   4808,   4609,   4410,   4210,   4011,   3811,   3612,   3412,
+      3212,   3012,   2811,   2611,   2410,   2210,   2009,   1809,   1608,   1407,   1206,   1005,
+       804,    603,    402,    201,      0,   -201,   -402,   -603,   -804,  -1005,  -1206,  -1407,
+     -1608,  -1809,  -2009,  -2210,  -2410,  -2611,  -2811,  -3012,  -3212,  -3412,  -3612,  -3811,
+     -4011,  -4210,  -4410,  -4609,  -4808,  -5007,  -5205,  -5404,  -5602,  -5800,  -5998,  -6195,
+     -6393,  -6590,  -6786,  -6983,  -7179,  -7375,  -7571,  -7767,  -7962,  -8157,  -8351,  -8545,
+     -8739,  -8933,  -9126,  -9319,  -9512,  -9704,  -9896, -10087, -10278, -10469, -10659, -10849,
+    -11039, -11228, -11417, -11605, -11793, -11980, -12167, -12353, -12539, -12725, -12910, -13094,
+    -13279, -13462, -13645, -13828, -14010, -14191, -14372, -14553, -14732, -14912, -15090, -15269,
+    -15446, -15623, -15800, -15976, -16151, -16325, -16499, -16673, -16846, -17018, -17189, -17360,
+    -17530, -17700, -17869, -18037, -18204, -18371, -18537, -18703, -18868, -19032, -19195, -19357,
+    -19519, -19680, -19841, -20000, -20159, -20317, -20475, -20631, -20787, -20942, -21096, -21250,
+    -21403, -21554, -21705, -21856, -22005, -22154, -22301, -22448, -22594, -22739, -22884, -23027,
+    -23170, -23311, -23452, -23592, -23731, -23870, -24007, -24143, -24279, -24413, -24547, -24680,
+    -24811, -24942, -25072, -25201, -25329, -25456, -25582, -25708, -25832, -25955, -26077, -26198,
+    -26319, -26438, -26556, -26674, -26790, -26905, -27019, -27133, -27245, -27356, -27466, -27575,
+    -27683, -27790, -27896, -28001, -28105, -28208, -28310, -28411, -28510, -28609, -28706, -28803,
+    -28898, -28992, -29085, -29177, -29268, -29358, -29447, -29534, -29621, -29706, -29791, -29874,
+    -29956, -30037, -30117, -30195, -30273, -30349, -30424, -30498, -30571, -30643, -30714, -30783,
+    -30852, -30919, -30985, -31050, -31113, -31176, -31237, -31297, -31356, -31414, -31470, -31526,
+    -31580, -31633, -31685, -31736, -31785, -31833, -31880, -31926, -31971, -32014, -32057, -32098,
+    -32137, -32176, -32213, -32250, -32285, -32318, -32351, -32382, -32412, -32441, -32469, -32495,
+    -32521, -32545, -32567, -32589, -32609, -32628, -32646, -32663, -32678, -32692, -32705, -32717,
+    -32728, -32737, -32745, -32752, -32757, -32761, -32765, -32766,
+};
+
+static const s16 FFT_TW_SIN[512] = {
+         0,    201,    402,    603,    804,   1005,   1206,   1407,   1608,   1809,   2009,   2210,
+      2410,   2611,   2811,   3012,   3212,   3412,   3612,   3811,   4011,   4210,   4410,   4609,
+      4808,   5007,   5205,   5404,   5602,   5800,   5998,   6195,   6393,   6590,   6786,   6983,
+      7179,   7375,   7571,   7767,   7962,   8157,   8351,   8545,   8739,   8933,   9126,   9319,
+      9512,   9704,   9896,  10087,  10278,  10469,  10659,  10849,  11039,  11228,  11417,  11605,
+     11793,  11980,  12167,  12353,  12539,  12725,  12910,  13094,  13279,  13462,  13645,  13828,
+     14010,  14191,  14372,  14553,  14732,  14912,  15090,  15269,  15446,  15623,  15800,  15976,
+     16151,  16325,  16499,  16673,  16846,  17018,  17189,  17360,  17530,  17700,  17869,  18037,
+     18204,  18371,  18537,  18703,  18868,  19032,  19195,  19357,  19519,  19680,  19841,  20000,
+     20159,  20317,  20475,  20631,  20787,  20942,  21096,  21250,  21403,  21554,  21705,  21856,
+     22005,  22154,  22301,  22448,  22594,  22739,  22884,  23027,  23170,  23311,  23452,  23592,
+     23731,  23870,  24007,  24143,  24279,  24413,  24547,  24680,  24811,  24942,  25072,  25201,
+     25329,  25456,  25582,  25708,  25832,  25955,  26077,  26198,  26319,  26438,  26556,  26674,
+     26790,  26905,  27019,  27133,  27245,  27356,  27466,  27575,  27683,  27790,  27896,  28001,
+     28105,  28208,  28310,  28411,  28510,  28609,  28706,  28803,  28898,  28992,  29085,  29177,
+     29268,  29358,  29447,  29534,  29621,  29706,  29791,  29874,  29956,  30037,  30117,  30195,
+     30273,  30349,  30424,  30498,  30571,  30643,  30714,  30783,  30852,  30919,  30985,  31050,
+     31113,  31176,  31237,  31297,  31356,  31414,  31470,  31526,  31580,  31633,  31685,  31736,
+     31785,  31833,  31880,  31926,  31971,  32014,  32057,  32098,  32137,  32176,  32213,  32250,
+     32285,  32318,  32351,  32382,  32412,  32441,  32469,  32495,  32521,  32545,  32567,  32589,
+     32609,  32628,  32646,  32663,  32678,  32692,  32705,  32717,  32728,  32737,  32745,  32752,
+     32757,  32761,  32765,  32766,  32767,  32766,  32765,  32761,  32757,  32752,  32745,  32737,
+     32728,  32717,  32705,  32692,  32678,  32663,  32646,  32628,  32609,  32589,  32567,  32545,
+     32521,  32495,  32469,  32441,  32412,  32382,  32351,  32318,  32285,  32250,  32213,  32176,
+     32137,  32098,  32057,  32014,  31971,  31926,  31880,  31833,  31785,  31736,  31685,  31633,
+     31580,  31526,  31470,  31414,  31356,  31297,  31237,  31176,  31113,  31050,  30985,  30919,
+     30852,  30783,  30714,  30643,  30571,  30498,  30424,  30349,  30273,  30195,  30117,  30037,
+     29956,  29874,  29791,  29706,  29621,  29534,  29447,  29358,  29268,  29177,  29085,  28992,
+     28898,  28803,  28706,  28609,  28510,  28411,  28310,  28208,  28105,  28001,  27896,  27790,
+     27683,  27575,  27466,  27356,  27245,  27133,  27019,  26905,  26790,  26674,  26556,  26438,
+     26319,  26198,  26077,  25955,  25832,  25708,  25582,  25456,  25329,  25201,  25072,  24942,
+     24811,  24680,  24547,  24413,  24279,  24143,  24007,  23870,  23731,  23592,  23452,  23311,
+     23170,  23027,  22884,  22739,  22594,  22448,  22301,  22154,  22005,  21856,  21705,  21554,
+     21403,  21250,  21096,  20942,  20787,  20631,  20475,  20317,  20159,  20000,  19841,  19680,
+     19519,  19357,  19195,  19032,  18868,  18703,  18537,  18371,  18204,  18037,  17869,  17700,
+     17530,  17360,  17189,  17018,  16846,  16673,  16499,  16325,  16151,  15976,  15800,  15623,
+     15446,  15269,  15090,  14912,  14732,  14553,  14372,  14191,  14010,  13828,  13645,  13462,
+     13279,  13094,  12910,  12725,  12539,  12353,  12167,  11980,  11793,  11605,  11417,  11228,
+     11039,  10849,  10659,  10469,  10278,  10087,   9896,   9704,   9512,   9319,   9126,   8933,
+      8739,   8545,   8351,   8157,   7962,   7767,   7571,   7375,   7179,   6983,   6786,   6590,
+      6393,   6195,   5998,   5800,   5602,   5404,   5205,   5007,   4808,   4609,   4410,   4210,
+      4011,   3811,   3612,   3412,   3212,   3012,   2811,   2611,   2410,   2210,   2009,   1809,
+      1608,   1407,   1206,   1005,    804,    603,    402,    201,
+};
+
+/* cos(2π·idx/1024) 的 Q15 值（idx 0..1023，用半周期表 + 对称 cos(θ+π) = −cos θ）。
+ * sin 不单独提供函数：旋转因子的虚部就是 -FFT_TW_SIN[tw]（表里存的是 +sin）。 */
+static s32 fft_cos_q15(u32 idx)
+{
+    idx &= (FFT_FULL_IDX - 1U);
+    if (idx <= (FFT_FULL_IDX >> 1)) { return (s32)FFT_TW_COS[idx]; }
+    return -(s32)FFT_TW_COS[FFT_FULL_IDX - idx];
+}
+
+/* Hann 窗（Q15）：w = (32767 − cos(2πn/N))/2。
+ * N ∈ {128,256,512,1024} 都是 1024 的整数分频 ⇒ n×1024/N 一定整除。 */
+static s32 fft_hann_q15(u32 n, u32 nn)
+{
+    u32 idx = (u32)(((u64)n * (u64)FFT_FULL_IDX) / (u64)nn);
+    s32 c   = fft_cos_q15(idx);
+
+    return (s32)(((s32)FFT_HANN_ONE - c) >> 1);
+}
+
+/* 整数平方根（floor），不引入 libm：逐位法，最多 16 轮。 */
+static u32 isqrt_u64(u64 v)
+{
+    u64 r = 0ULL;
+    u64 bit = 1ULL << 62;
+
+    while (bit > v) { bit >>= 2; }
+    while (bit != 0ULL) {
+        if (v >= (r + bit)) {
+            v -= (r + bit);
+            r  = (r >> 1) + bit;
+        } else {
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (u32)r;
+}
+
+/* 原地基 2 DIT：输入**位反转**顺序，输出自然顺序。
+ * 蝶形：a' = a + w·b，b' = a − w·b，w = e^(−j2πk/N)（Q15）。
+ * Q15×Q15 的结果是 Q30，所以乘完 >>15 回到 Q15；两个乘积累加用 int64，
+ * 不会溢出（|w|≤32767、|b|≤2.1e6 ⇒ 单项 ≤ 6.9e10）。 */
+static void fft_run(s32 *re, s32 *im, u32 n)
+{
+    u32 i, j, len, half, step;
+
+    /* ---- 位反转置换 ---- */
+    j = 0U;
+    for (i = 1U; i < n; i++) {
+        u32 bit = n >> 1;
+
+        while ((j & bit) != 0U) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if (i < j) {
+            s32 t;
+            t = re[i]; re[i] = re[j]; re[j] = t;
+            t = im[i]; im[i] = im[j]; im[j] = t;
+        }
+    }
+
+    /* ---- 蝶形：len = 2,4,...,N；tw 索引按 1024 点栅格（见 11.12 头注释）---- */
+    for (len = 2U; len <= n; len <<= 1) {
+        half = len >> 1;
+        step = FFT_FULL_IDX / len;
+        for (i = 0U; i < n; i += len) {
+            for (j = 0U; j < half; j++) {
+                u32 tw = j * step;
+                s32 br = re[i + j + half];
+                s32 bi = im[i + j + half];
+                s32 tr, ti;
+
+                if (tw == 0U) {
+                    /* 角度 0（以及 π 的整数倍落在表头）：w = 1.0 精确成立。
+                     * 特判掉不仅快，还让 X[0] == Σp[n] **精确**相等（#101 之外的
+                     * 另一条整数自洽性检查就靠它）。 */
+                    tr = br;
+                    ti = bi;
+                } else {
+                    s32 wr = (s32)FFT_TW_COS[tw];
+                    s32 wi = -(s32)FFT_TW_SIN[tw];
+                    tr = (s32)((((s64)wr * (s64)br) - ((s64)wi * (s64)bi)) >> 15);
+                    ti = (s32)((((s64)wr * (s64)bi) + ((s64)wi * (s64)br)) >> 15);
+                }
+                re[i + j + half] = re[i + j] - tr;
+                im[i + j + half] = im[i + j] - ti;
+                re[i + j]       += tr;
+                im[i + j]       += ti;
+            }
+        }
+    }
+}
+
+/* |X[k]|²（u64；|X| ≤ 2.1e6 ⇒ ≤ 8.8e12，u64 安全） */
+static u64 fft_pow2(u32 k)
+{
+    s64 r = (s64)g_fft_re[k];
+    s64 m = (s64)g_fft_im[k];
+
+    return (u64)(r * r) + (u64)(m * m);
+}
+
+static int fn_fft(int argc, char **argv)
+{
+    u32 n, nc, i, k, bin, mag, dc, thd, fs_hz, f_hz;
+    u64 best, sum2;
+    u64 t0 = 0ULL;
+
+    /* ---- 1. 点数：缺省 = 当前 ns 向上取到允许集；显式参数必须在集合里 ---- */
+    if (g_ns <= SCOPE_FFT_MIN)      { n = SCOPE_FFT_MIN; }        /* 128 */
+    else if (g_ns <= SCOPE_FFT_256) { n = SCOPE_FFT_256; }        /* 256 */
+    else if (g_ns <= SCOPE_FFT_MID) { n = SCOPE_FFT_MID; }        /* 512 */
+    else                            { n = SCOPE_FFT_MAX; }        /* 1024 */
+
+    if (argc >= 2) {
+        u32 v;
+
+        if (parse_u32(argv[1], &v) != 0) {
+            err_reply(ERR_BAD_ARG, "bad_arg (FFT N=128|256|512|1024)");
+            return ERR_BAD_ARG;
+        }
+        if ((v != SCOPE_FFT_MIN) && (v != SCOPE_FFT_256)
+            && (v != SCOPE_FFT_MID) && (v != SCOPE_FFT_MAX)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (FFT N=128|256|512|1024)");
+            return ERR_BAD_ARG;
+        }
+        n = v;
+    }
+
+    if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
+        || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
+        err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
+        return ERR_HW;
+    }
+
+    nc = frame_grab(n);
+    if (nc < n) {
+        err_reply(ERR_TIMEOUT, "fifo_timeout");
+        return ERR_TIMEOUT;
+    }
+
+    /* ---- 2. 去中点 + Hann 窗（Q15）---- */
+    for (i = 0U; i < n; i++) {
+        s32 x = (s32)g_samp[i] - 2048;
+        s32 w = fft_hann_q15(i, n);
+
+        g_fft_re[i] = (s32)(((s64)x * (s64)w) >> 15);
+        g_fft_im[i] = 0;
+    }
+
+    /* ---- 3. FFT（计时：只用 Global Timer，host 上没有时基 ⇒ 不打）---- */
+    if (g_time_src == 1U) { t0 = gt_read(); }
+    fft_run(g_fft_re, g_fft_im, n);
+    if (g_time_src == 1U) {
+        g_fft_us = (u32)((gt_read() - t0) / (u64)GT_DIV_US);
+    }
+
+    /* ---- 4. 峰值（正频半区，跳过 DC）---- */
+    bin  = 1U;
+    best = 0ULL;
+    for (k = 1U; k <= (n >> 1); k++) {
+        u64 p = fft_pow2(k);
+
+        if (p > best) { best = p; bin = k; }
+    }
+    mag = isqrt_u64(best);
+    dc  = isqrt_u64(fft_pow2(0U));
+
+    /* ---- 5. THD：2..5 次谐波（正频半区内）---- */
+    sum2 = 0ULL;
+    for (k = 2U; k <= 5U; k++) {
+        u32 h = bin * k;
+
+        if (h <= (n >> 1)) { sum2 += fft_pow2(h); }
+    }
+    thd = (mag == 0U) ? 0U
+                      : (u32)(((u64)100ULL * (u64)isqrt_u64(sum2)) / (u64)mag);
+
+    /* ---- 6. 回包 ---- */
+    fs_hz = ((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ)
+            / (SCOPE_FS_DEN * (u32)g_rate);
+    /* f = bin×fs/N **向上取整**到 1 Hz（docs/SPEC_v2_增量.md §2.2 原文：
+     * "向上取整到 1 Hz"）。所以分子加 N−1 再整除，不是四舍五入。 */
+    f_hz = (u32)((((u64)bin * (u64)fs_hz) + (u64)(n - 1U)) / (u64)n);
+
+    uart_puts("# FFT n=");
+    uart_put_u32(n);
+    uart_puts(" fs=");
+    uart_put_u32(fs_hz);
+    uart_puts(" bin=");
+    uart_put_u32(bin);
+    uart_puts(" f=");
+    uart_put_u32(f_hz);
+    uart_puts(" mag=");
+    uart_put_u32(mag);
+    uart_puts(" dc=");
+    uart_put_u32(dc);
+    uart_puts(" thd=");
+    uart_put_u32(thd);
+    uart_nl();
+    return 0;
+}
+/* v2 上板实测（2026-11-29，Zynq-7020 A9 @ 667 MHz，-Os，A9 D-cache 未开；
+ * 数字 = `PLCLK` 的 `fftus=`，即 Global Timer 量的**纯计算**耗时，不含取数/串口）：
+ *   N=1024 → **5,645 µs**（≈5.6 ms）      N=512 → **2,564 µs**（≈2.6 ms）
+ *   N=128  → **512 µs**（≈0.5 ms）        （≈ N·log2N 的线性缩放，符合预期）
+ * 任务上限 100 ms ⇒ N=1024 只用掉 5.6%，余量 ~18×。 */
+
 
 /* =============================================================================
  * 12. 命令分派（表驱动；不许写 if 链）
@@ -1987,6 +2741,23 @@ static void state_defaults(void)
     g_env_on = 0U;
     g_fmt    = 0U;                 /* 默认 CSV 档：一上电 PC 端就能看懂 */
     g_prod   = 0U;
+    /* v2.0 的观察量：全部只写软件影子，**不碰 MMIO**（banner 还在前面）。
+     * ALM_CTL 缺省 = en=1 + margin=64 码；真正的 idx20 写在 main 里 banner 之后。 */
+    g_alm_ctl    = ALM_CTL_EN | (SCOPE_ALM_MARGIN_DEF << ALM_CTL_MARGIN_SHIFT);
+    g_alm        = 0U;
+    g_almn       = 0U;
+    g_pst        = 0U;
+    g_cnt64_h    = 0U;
+    g_cnt64_have = 0U;
+    g_duty_pct   = 0U;
+    g_duty_on    = 0U;
+    g_gap_ms     = 0U;
+    g_gap_have   = 0U;
+    g_meas_min   = 0U;
+    g_meas_max   = 0U;
+    g_meas_mean  = 0U;
+    g_meas_cnt   = 0U;
+    g_fft_us     = 0U;
     /* ★ 这里只改软件状态、**不碰 MMIO**：banner 提前之后，本函数要在
      *   第一次 PL 访问之前跑完（idx47 的那条零写在 trig_flush() 里）。 */
 }
@@ -2081,6 +2852,7 @@ static void banner(u32 br, u32 lvl, u32 rst, u32 clk, u32 magic)
 static void housekeeping(void)
 {
     fs_meas_poll();          /* 实测 fshw/fclk：≥500 ms 窗口 / 600 ms 节流 / 不阻塞 */
+    /* v2：duty 窗口在 tick_poll() 里推进（每 1 ms 一次），这里不再重复调用。 */
 
     if (g_prod != 0U) {
         /* 限速：包络 40 ms（≈22 fps），全速档让 UART 的阻塞自然限速 */
@@ -2291,6 +3063,11 @@ int main(void)
 
     /* ↓ 以下保持原来的启动流程（顺序不变），只是全部挪到 banner 之后了。 */
     trig_flush();
+    /* v2.0：把 ALM_CTL 的缺省配置（en=1 / margin=64）真的写一次 idx20。
+     * 这是"软件影子 + 真实 MMIO 写/读脉冲"里的写脉冲；RTL 没译码 idx20 时
+     * 写被丢弃，软件影子照样自洽（判据只看影子）。不 clr（开机 alm/almn 本是 0）。 */
+    alm_ctl_write(((g_alm_ctl & ALM_CTL_EN) != 0U) ? 1U : 0U,
+                  (g_alm_ctl >> ALM_CTL_MARGIN_SHIFT) & ALM_CTL_MARGIN_MAX, 0);
     mmio_wr(IDX_FRAME_NS, g_ns);
     mmio_wr(IDX_RATE_DIV, g_rate);
     /* 一上电就自由采样（安全值 0x3），并把采集引擎清到"空 FIFO + idx40=0"。
@@ -2347,6 +3124,27 @@ static int hcheck(const char *what, int cond)
     }
     printf("  FAIL %s\n", what);
     return 1;
+}
+
+/* 从 g_out（最近一条回复）里取 `key` 后面的十进制数：`key` 必须带前导空格，
+ * 这样 " cnt=" 不会误匹配 " cnt64l="（v2 的 STAT 尾字段就靠这个区分）。 */
+static int hfield(const char *key, u32 *out)
+{
+    const char *p = strstr(g_out, key);
+    u32 v = 0U;
+    int n = 0;
+
+    if (p == NULL) { return -1; }
+    p += strlen(key);
+    while ((*p >= '0') && (*p <= '9')) {
+        v = (v * 10U) + (u32)(*p - '0');
+        p++;
+        n++;
+        if (n > 10) { return -1; }
+    }
+    if (n == 0) { return -1; }
+    *out = v;
+    return 0;
 }
 
 /* host 自测专用：把字节写进假 OCM 的脚本窗口（假内存是字数组，这里做字节合并）。 */
@@ -2413,9 +3211,11 @@ int main(void)
 
     hsend("HELP");
     bad += hcheck("HELP lists table", strstr(g_out, "HELP") && strstr(g_out, "AWG")
-                                   && (ARRAY_LEN(CMDS) == 16U));
+                                   && (ARRAY_LEN(CMDS) == 18U));
     bad += hcheck("HELP lists PLCHK", strstr(g_out, "# HELP PLCHK ") != NULL);
     bad += hcheck("HELP lists PLCLK", strstr(g_out, "# HELP PLCLK ") != NULL);
+    bad += hcheck("HELP lists MEAS", strstr(g_out, "# HELP MEAS ") != NULL);
+    bad += hcheck("HELP lists FFT", strstr(g_out, "# HELP FFT ") != NULL);
     bad += hcheck("HELP aliases", strstr(g_out, "alias of PROD") != NULL);
 
     hsend("RATE 2");
@@ -2836,6 +3636,246 @@ int main(void)
         boot_script_run();
         bad += hcheck("script bad hdr: >64 cmds",
                       strstr(g_out, "# SCRIPT bad hdr") != NULL);
+    }
+
+    /* =========================================================================
+     * v2.0（第二轮）：STAT 七个尾字段 / MEAS / FFT 的**数值**判据。
+     * 主机上没有真实时间基 ⇒ duty/gap 只验"字段存在 + 顺序正确"，
+     * 不验数值大小（duty 的 96–100 只有真板满速出帧才有意义，见上板记录）；
+     * FFT 的计时同理（g_time_src=2 ⇒ g_fft_us 恒 0）。
+     * ====================================================================== */
+    {
+        const char *keys[7] = { " duty=", " gap=", " alm=", " almn=",
+                                " pst=", " cnt64h=", " cnt64l=" };
+        const char *prev;
+        int i, ordered = 1;
+        u32 cnt_a = 0U, cnt_b = 0U;
+
+        /* ---- (1) 七个尾字段：存在 + 顺序 + cnt64l == cnt ---- */
+        hsend("STAT");
+        prev = strstr(g_out, " dbg=");
+        if (prev == NULL) { ordered = 0; }
+        for (i = 0; i < 7; i++) {
+            const char *p = strstr(g_out, keys[i]);
+            if ((p == NULL) || ((prev != NULL) && (p < prev))) { ordered = 0; }
+            if (p != NULL) { prev = p; }
+        }
+        bad += hcheck("STAT v2 seven fields, in order", ordered);
+        bad += hcheck("STAT cnt64l == cnt",
+                      (hfield(" cnt=", &cnt_a) == 0)
+                      && (hfield(" cnt64l=", &cnt_b) == 0) && (cnt_a == cnt_b));
+
+        /* ---- (2) cnt64h：idx40 回绕 +1，且只加一次 ---- */
+        g_cnt64_h    = 0U;
+        g_cnt64_have = 0U;
+        g_mm[IDX_ADC_CNT] = 4000U;
+        hsend("STAT");
+        bad += hcheck("cnt64h 0 before wrap",
+                      (hfield(" cnt64h=", &cnt_a) == 0) && (cnt_a == 0U));
+        g_mm[IDX_ADC_CNT] = 100U;
+        hsend("STAT");
+        bad += hcheck("cnt64h 1 after wrap",
+                      (hfield(" cnt64h=", &cnt_a) == 0) && (cnt_a == 1U));
+        hsend("STAT");
+        bad += hcheck("cnt64h stays 1",
+                      (hfield(" cnt64h=", &cnt_a) == 0) && (cnt_a == 1U));
+        g_mm[IDX_ADC_CNT] = 0U;
+
+        /* ---- (3) ALM：越界置位 + 粘滞 → ALM_CTL.clr 清 → en=0 不检测 ---- */
+        hsend("NS 1024");
+        hsend("FMT 0");
+        hsend("ENV 0");
+        hsend("LVL 2048");               /* v1 形式：回包原文不变，并重新武装报警 */
+        bad += hcheck("LVL v1 reply unchanged",
+                      (strstr(g_out, "# OK LVL 2048\r\n") != NULL)
+                      && (strstr(g_out, "margin=") == NULL));
+
+        host_fifo_fill(1024U);           /* 锯齿 0..1023 ⇒ 全部 < 2048-64 ⇒ 全越界 */
+        hsend("CAP");
+        hsend("STAT");
+        {
+            u32 alm = 0U, almn = 0U;
+
+            (void)hfield(" alm=", &alm);
+            (void)hfield(" almn=", &almn);
+            bad += hcheck("alm set on out-of-range frame", alm == 1U);
+            bad += hcheck("almn counts samples", almn >= 1024U);
+
+            host_fifo_fill(1024U);
+            hsend("CAP");
+            hsend("STAT");
+            {
+                u32 almn2 = 0U;
+
+                (void)hfield(" alm=", &alm);
+                (void)hfield(" almn=", &almn2);
+                bad += hcheck("alm sticky across frames", (alm == 1U) && (almn2 > almn));
+            }
+        }
+        alm_ctl_write(1U, SCOPE_ALM_MARGIN_DEF, 1);      /* ALM_CTL.clr */
+        hsend("STAT");
+        {
+            u32 alm = 1U, almn = 1U;
+
+            (void)hfield(" alm=", &alm);
+            (void)hfield(" almn=", &almn);
+            bad += hcheck("ALM_CTL.clr clears alm/almn", (alm == 0U) && (almn == 0U));
+            bad += hcheck("ALM_CTL shadow written to idx20",
+                          g_mm[IDX_ALM_CTL] == (ALM_CTL_EN
+                              | (SCOPE_ALM_MARGIN_DEF << ALM_CTL_MARGIN_SHIFT)));
+        }
+        alm_ctl_write(0U, SCOPE_ALM_MARGIN_DEF, 0);      /* en=0 */
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        {
+            u32 alm = 1U, almn = 1U;
+
+            (void)hfield(" alm=", &alm);
+            (void)hfield(" almn=", &almn);
+            bad += hcheck("ALM_CTL.en=0 keeps alm/almn 0", (alm == 0U) && (almn == 0U));
+        }
+        alm_ctl_write(1U, SCOPE_ALM_MARGIN_DEF, 1);      /* 恢复缺省 */
+
+        /* ---- (4) LVL 的 v2 位置参数：margin / en ---- */
+        hsend("LVL 2557 100 0");
+        bad += hcheck("LVL margin/en args",
+                      (strstr(g_out, "# OK LVL 2557 margin=100 en=0") != NULL)
+                      && (g_mm[IDX_ALM_CTL] == (100U << ALM_CTL_MARGIN_SHIFT)));
+        hsend("LVL 2557 64 1");
+        bad += hcheck("LVL re-enable",
+                      (strstr(g_out, "margin=64 en=1") != NULL)
+                      && ((g_mm[IDX_ALM_CTL] & ALM_CTL_EN) != 0U));
+        hsend("LVL 2557 5000");
+        bad += hcheck("LVL margin range err", g_last_rc == (u32)ERR_BAD_ARG);
+        hsend("LVL");
+        bad += hcheck("LVL arity err", g_last_rc == (u32)ERR_ARITY);
+        hsend("LVL 2048");
+
+        /* ---- (5) pst：捕获期间 ovf 置位 ⇒ +1（粘滞）---- */
+        {
+            u32 p0 = g_pst, p1 = 0U;
+
+            g_mm[IDX_ADC_ST] |= ADC_ST_OVF;
+            host_fifo_fill(1024U);
+            g_mm[IDX_ADC_ST] |= ADC_ST_OVF;
+            hsend("CAP");
+            hsend("STAT");
+            (void)hfield(" pst=", &p1);
+            bad += hcheck("pst counts ovf frames", p1 == (p0 + 1U));
+        }
+
+        /* ---- (6) MEAS：已知样本的 min/max/vpp/mean ---- */
+        hsend("NS 1024");
+        host_fifo_fill(0U);
+        for (i = 0; i < 512; i++) { host_fifo_push(100U); }
+        for (i = 0; i < 512; i++) { host_fifo_push(900U); }
+        hsend("MEAS");
+        bad += hcheck("MEAS numbers",
+                      strstr(g_out, "# MEAS min=100 max=900 vpp=800 mean=500 cnt=1024 frames=1") != NULL);
+        bad += hcheck("MEAS writes idx16..19 shadow",
+                      (g_mm[IDX_MEAS_MIN] == 100U) && (g_mm[IDX_MEAS_MAX] == 900U)
+                      && (g_mm[IDX_MEAS_MEAN] == 500U) && (g_mm[IDX_MEAS_CNT] == 1024U));
+        bad += hcheck("MEAS rc 0", g_last_rc == 0U);
+
+        host_fifo_fill(0U);                       /* 空 FIFO ⇒ 503 */
+        hsend("MEAS");
+        bad += hcheck("MEAS fifo_timeout",
+                      (g_last_rc == (u32)ERR_TIMEOUT)
+                      && (strstr(g_out, "# ERR 503 fifo_timeout") != NULL));
+
+        g_mm[IDX_SYS_ID] = 0U;                    /* 寄存器读不到 ⇒ 500 */
+        hsend("MEAS");
+        bad += hcheck("MEAS hw_fail on bad magic",
+                      (g_last_rc == (u32)ERR_HW)
+                      && (strstr(g_out, "# ERR 500 hw_fail") != NULL));
+        g_mm[IDX_SYS_ID] = SCOPE_RTL_MAGIC;
+        g_mm[IDX_ADC_CNT] = SCOPE_CNT_INVALID;
+        hsend("MEAS");
+        bad += hcheck("MEAS hw_fail on dead cnt", g_last_rc == (u32)ERR_HW);
+        g_mm[IDX_ADC_CNT] = 0U;
+
+        /* ---- (7) FFT：已知 bin 的正弦（bin 64 @ N=1024）---- */
+        {
+            const double pi = 3.14159265358979323846;
+            u32 bn = 0U, fn = 0U, mg = 0U, fsv = 0U, expect_f;
+
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) {
+                double s = 1000.0 * sin((2.0 * pi * 64.0 * (double)i) / 1024.0);
+
+                host_fifo_push((u32)(2048 + (int)s));
+            }
+            hsend("FFT 1024");
+            bad += hcheck("FFT reply shape", strstr(g_out, "# FFT n=1024 ") != NULL);
+            (void)hfield(" bin=", &bn);
+            (void)hfield(" f=", &fn);
+            (void)hfield(" mag=", &mg);
+            (void)hfield(" fs=", &fsv);
+            expect_f = (u32)((((u64)64U * (u64)fsv) + 1023ULL) / 1024ULL);
+            bad += hcheck("FFT peak bin 64 on 64-bin sine", bn == 64U);
+            bad += hcheck("FFT f = ceil(bin*fs/N)", fn == expect_f);
+            /* Hann 窗 + A=1000 码 ⇒ |X[64]| ≈ A·N/4 = 256,000（同一刻度） */
+            bad += hcheck("FFT mag scale (A*N/4)", (mg > 150000U) && (mg < 350000U));
+            bad += hcheck("FFT timing unmeasured on host", g_fft_us == 0U);
+
+            /* 128 点（档案对齐档位）：bin 8 @ N=128 与 bin 64 @ N=1024 同频，
+             * 顺带验证"128 档确实走同一张旋转因子表"（索引 = j×1024/len）。 */
+            host_fifo_fill(0U);
+            for (i = 0; i < 128; i++) {
+                double s = 1000.0 * sin((2.0 * pi * 8.0 * (double)i) / 128.0);
+
+                host_fifo_push((u32)(2048 + (int)s));
+            }
+            hsend("FFT 128");
+            bad += hcheck("FFT reply n=128", strstr(g_out, "# FFT n=128 ") != NULL);
+            (void)hfield(" bin=", &bn);
+            bad += hcheck("FFT 128-point peak bin 8", bn == 8U);
+
+            /* 缺省 N = 当前 ns 向上取到允许集 */
+            host_fifo_fill(1024U);
+            hsend("NS 128");
+            hsend("FFT");
+            bad += hcheck("FFT default N=128 (ns=128)", strstr(g_out, "# FFT n=128 ") != NULL);
+            host_fifo_fill(1024U);
+            hsend("NS 512");
+            hsend("FFT");
+            bad += hcheck("FFT default N=512 (ns=512)", strstr(g_out, "# FFT n=512 ") != NULL);
+            host_fifo_fill(1024U);
+            hsend("NS 256");
+            hsend("FFT");
+            bad += hcheck("FFT default N=256 (ns=256)", strstr(g_out, "# FFT n=256 ") != NULL);
+            hsend("NS 1024");
+            hsend("FFT 300");
+            bad += hcheck("FFT bad N -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+            host_fifo_fill(0U);
+            hsend("FFT 1024");
+            bad += hcheck("FFT fifo_timeout", g_last_rc == (u32)ERR_TIMEOUT);
+        }
+
+        /* ---- (8) FFT 满量程方波：int32 不溢出（X[0] 必须精确 == Σp）---- */
+        {
+            u64 expect_dc = 0ULL;
+            u32 bn = 0U, dc = 0U;
+
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) { host_fifo_push(((i & 1) != 0) ? 4095U : 0U); }
+            hsend("FFT 1024");
+            (void)hfield(" bin=", &bn);
+            bad += hcheck("FFT full-scale square peak at bin 512", bn == 512U);
+
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) { host_fifo_push(4095U); }   /* 满量程直流 */
+            hsend("FFT 1024");
+            (void)hfield(" dc=", &dc);
+            for (i = 0; i < 1024; i++) {
+                s32 w = fft_hann_q15((u32)i, 1024U);
+
+                expect_dc += (u64)((s32)(((s64)2047 * (s64)w) >> 15));
+            }
+            bad += hcheck("FFT full-scale dc exact (no int32 wrap)",
+                          ((u64)dc == expect_dc) && (expect_dc < 0x80000000ULL));
+        }
     }
 
     housekeeping();
