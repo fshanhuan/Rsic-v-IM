@@ -239,6 +239,36 @@ Invoke-Check -Name 'accept raw replay' -Exe $python.Path -SkipReason $pythonSkip
     -Expect '8 PASS / \d+ SKIP' `
     -ExpectWhat '8 PASS / N SKIP (real-board fixture; rc=0 means 0 FAIL)'
 
+# --- instance port completeness (check_ports.py) ------------------------------
+# Why this check exists: two real BOARD bugs came from ONE unconnected input on a
+# module instantiation, and neither was caught before the board found it --
+#   * 2026-11-19  xadc_sampler  .en   -> tick never fired, zero samples
+#   * 2026-11-29  xadc_sampler  .blk  -> PROD 2 block gate silently tied to 0
+# Vivado prints "port is unconnected" as a mere WARNING and still writes a
+# bitstream. check_ports.py is a static check for exactly that. Here we only
+# demand zero ERROR for the modules this project actually synthesises; the
+# diagnostic tops and the recovered soft-core under rtl\ have pre-existing
+# unconnected ports and are deliberately out of scope.
+$synthNames = @('board_top_ps_rec.sv', 'xadc_sampler.sv', 'rec_mmio.sv',
+                'awg_dds.sv', 'dac0832.sv', 'trigger_unit.sv',
+                'axil_slave.sv', 'board_top.sv', 'meas_unit.sv')
+if (-not $python.Path) {
+    Add-Skip -Name 'check_ports' -Reason $pythonSkip
+} else {
+    $cpSrc = @(Get-ChildItem (Join-Path $root 'board\*.sv') |
+               Where-Object { $_.Name -notlike 'tb_*' } |
+               ForEach-Object { $_.FullName })
+    $cpOut = @(& $python.Path (Join-Path $root 'sim\check_ports.py') @cpSrc 2>&1)
+    $cpPat = '^\[ERROR\].*[\\/](' + (($synthNames | ForEach-Object { [regex]::Escape($_) }) -join '|') + '):'
+    $cpBad = @($cpOut | Where-Object { [string]$_ -match $cpPat })
+    if ($cpBad.Count -eq 0) {
+        Add-Pass -Name 'check_ports' -Last '0 ERROR in the synthesised modules'
+    } else {
+        Add-Fail -Name 'check_ports' -Rc '1' `
+            -Last ([string]$cpBad[0] + ' (+' + [string]($cpBad.Count - 1) + ' more)')
+    }
+}
+
 # --- iverilog lint -----------------------------------------------------------
 $lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
 [void]$script:tempFiles.Add($lintVvp)
