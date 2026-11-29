@@ -544,12 +544,86 @@ typedef signed long long   s64;
 #define SCOPE_UART1_BASE   0xE0001000UL
 #define UART_CR_OFST       0x00U
 #define UART_MR_OFST       0x04U
-#define UART_SR_OFST       0x2CU    /* bit4 = TX FIFO full */
+#define UART_ISR_OFST      0x14U    /* 中断状态；bit5=OVER bit6=FRAMING（W1C） */
+#define UART_SR_OFST       0x2CU    /* Channel Status（见下面 SR 位） */
 #define UART_FIFO_OFST     0x30U
 #define UART_BAUDGEN_OFST  0x18U
 #define UART_BAUDDIV_OFST  0x34U
-#define UART_SR_TXFULL     0x10U
+#define UART_SR_RXOVR      0x01U    /* bit0 RX FIFO 到达 trigger 电平（**不是**溢出）*/
+#define UART_SR_RXEMPTY    0x02U    /* bit1 RX FIFO 空 */
+#define UART_SR_RXFULL     0x04U    /* bit2 RX FIFO 满 */
+#define UART_SR_TXEMPTY    0x08U    /* bit3 TX FIFO 空 */
+#define UART_SR_TXFULL     0x10U    /* bit4 TX FIFO 满 */
+#define UART_ISR_OVER      0x20U    /* bit5 接收溢出（FIFO 满又来字节，丢字节）*/
+#define UART_ISR_FRAMING   0x40U    /* bit6 帧错误（停止位不对）*/
 #define UART_MR_8N1        0x20U
+
+/* -----------------------------------------------------------------------------
+ * 9b. UART_CR（0x00）的位 —— **UG585 Table 19-4** 的编号
+ * -----------------------------------------------------------------------------
+ * 逐位依据（不是猜的）：
+ *   ① UG585 Table 19-4 "UART Control Register (CR)"：bit2=RXEN、bit3=RXDIS、
+ *      bit4=TXEN、bit5=TXDIS、bit6/7=TXRST/RXRST（复位位自清）。
+ *   ② 本机 Xilinx 驱动头（同一份编号，可逐行核对）：
+ *      D:\vivado\2025.2\data\embeddedsw\XilinxProcessorIPLib\drivers\
+ *      uartps_v3_17\src\xuartps_hw.h:88-97
+ *        XUARTPS_CR_RXRST=0x01  XUARTPS_CR_TXRST=0x02
+ *        XUARTPS_CR_RX_EN=0x04  XUARTPS_CR_RX_DIS=0x08
+ *        XUARTPS_CR_TX_EN=0x10  XUARTPS_CR_TX_DIS=0x20
+ *      （同一个文件 276-285 行还有 SR 位：RXOVR=0x01 / RXEMPTY=0x02 /
+ *        RXFULL=0x04 / TXEMPTY=0x08 / TXFULL=0x10；**SR 没有 FIFO 字节数字段**，
+ *        这决定了 §9c 的轮询只能"RXEMPTY 判空 + 逐字节读 + 每次上限 N"。）
+ *   ③ 复位值：芯片复位 CR=0x128（= RXDIS(bit3)|TXDIS(bit5)|STOPBRK(bit8)）。
+ *      任务书给的上板观察是"ps7_init 之后读回 0x114"（= RXEN|TXEN|STOPBRK，
+ *      即两个方向都已打开）；这个数本仓 docs 里没有独立记录，上板时可用
+ *      `PLCLK`/直接 mrd 0xE0001000 复核 —— 但无论 0x114 还是 0x128，结论不变：
+ *      **写 0x4 之后 RXEN=1、RXDIS=0，接收器是开着的**。
+ *
+ * ★★ 与仓库里旧说法的矛盾（以证据为准，记在这里免得下次又翻案）★★
+ *   · 旧 uart_init() 的注释把 0x4 说成"只开 TXEN"。按上表 0x4 是 **RXEN**
+ *     （bit2），TXEN 是 0x10（bit4）。所以旧代码实际**打开的是接收器**；
+ *     TX 之所以照发，是因为 TXDIS(bit5)=0，旧代码写 0x4 时 bit5 也是 0。
+ *     真板上"写 0x4 后 banner 正常"就是反证：TX 不由 TXEN 这一位门控。
+ *   · sw/ps/port/xil_shim.c:35-37（以及 ps_irq_test.c / ps_axil_test.c /
+ *     riscv_loader.c）把 bit2 注释成 TXEN、bit4 注释成 RXEN —— **注释的位号反了**；
+ *     但写出的值 0x14 两位都置 1，两种说法下都是"两个方向都开"，行为一直对。
+ *   · docs/决策_PL_UART命令通道.md §3 第 5 条也记着"本仓有两套说法"，并引
+ *     Xilinx uartps 头给出 RX_EN=0x04 / TX_EN=0x10 —— 与上面的 ①② 一致。
+ *   ⇒ 历史结论"RX 一开就 ~71,000 假字节/秒"不是接收器坏，而是**接收器一直开着、
+ *     引脚上没信号**（悬空收噪声）。现在显式开关 + 计数，就是为了把这件事量化。
+ * -------------------------------------------------------------------------- */
+#define UART_CR_RXRST      0x00000001U   /* bit0 接收器复位（自清） */
+#define UART_CR_TXRST      0x00000002U   /* bit1 发送器复位（自清） */
+#define UART_CR_RXEN       0x00000004U   /* bit2 接收使能 */
+#define UART_CR_RXDIS      0x00000008U   /* bit3 接收关闭 */
+#define UART_CR_TXEN       0x00000010U   /* bit4 发送使能 */
+#define UART_CR_TXDIS      0x00000020U   /* bit5 发送关闭 */
+
+/* -----------------------------------------------------------------------------
+ * 9c. RX 方向的**总开关** + 轮询参数（2026-11-30）
+ * -----------------------------------------------------------------------------
+ * SCOPE_UART_RX_ENABLE
+ *   1（缺省）= uart_init() 显式写 TXEN|RXEN（0x14，两位 DIS 写 0），并让
+ *              uart_rx_poll() 每圈收字节、拼行、走**和 boot-script 完全相同**
+ *              的 scope_exec_line() 分派路径。
+ *   0       = 退回"只发不收"：CR 写 TXEN|RXDIS（0x18，TX 路径不变：TXDIS=0），
+ *              uart_rx_poll() 编译成空函数（一个 UART 寄存器都不读）。
+ *   ★ 为什么 0 不是照抄旧的 0x4：0x4 其实是 RXEN（见 §9b），那样"关 RX"根本没
+ *     关掉，只是没人读 FIFO。0x18 才是真的关。TX 的字节流不受影响。
+ * -------------------------------------------------------------------------- */
+#ifndef SCOPE_UART_RX_ENABLE
+#define SCOPE_UART_RX_ENABLE 1
+#endif
+
+/* 每次 uart_rx_poll() 最多处理的字节数。
+ * 取 64 = Zynq UART 的 RX FIFO 深度：一次调用最多清空一个"满 FIFO"，
+ * 既不会让一次轮询无限占着主循环（115200 下 64 B ≈ 5.6 ms 线时），
+ * 也不会因为半个 FIFO 没读完而在下一次调用里反复进中断式忙等。
+ * 悬空噪声最坏 71 kB/s ≈ 每圈 64 B 也能被这个上限切成有界的块，
+ * TX 回包/出帧仍有确定的机会插进来（见 scope_v1.c §4b）。 */
+#define SCOPE_URX_BUDGET   64U
+/* urx_rate 的窗口：最近 1000 ms 的字节/秒（与 duty 的窗口同一种写法）。 */
+#define SCOPE_URX_RATE_WIN_MS 1000U
 /* 波特率：**实测在 `ps7_init` 之后 UART 参考时钟 = 86.4 MHz**（不是 62.5 MHz）。
  * 证据（2026-11-29 上板）：跑完 ps7_init 后 UART1 BAUDGEN 被设为 124、BAUDDIV=6；
  * 由 JTAG 直接往 TX FIFO 写 32 个 0x55，PC 在 115200 下逐字节收全 32 个 0x55。
@@ -619,7 +693,8 @@ typedef signed long long   s64;
 #define A9_WDT_DIS_KEY2    0x87654321UL
 
 /* -----------------------------------------------------------------------------
- * 10. JTAG 命令邮箱（H2：PS UART1 **收方向坏死**，命令只从 JTAG 进）
+ * 10. JTAG 命令邮箱（H2 是 11-22 的历史结论；2026-11-30 起 UART1 RX 已显式
+ *     打开并做成第二个命令入口，见 §9c 与 scope_v1.c §4b；JTAG 邮箱保留不删）
  *     协议：PC/JTAG 端
  *       1) 把命令文本（不含 '\0'）逐字节写进 g_jtag_line[]
  *       2) 写 g_jtag_len = 字节数（1..63）
@@ -648,11 +723,11 @@ int  scope_exec_line(char *line); /* 直接执行一行（调试/自测用），
 /* -----------------------------------------------------------------------------
  * 11. 可移植开关
  *    SCOPE_HOST_TEST    定义后：MMIO 换成内存假模型，uart 输出走 stdout，
- *                       并在文件末尾提供一个 main() 跑 12+ 条命令的解析自测。
- *    SCOPE_UART_KEEP_RX 定义后：UART 初始化**照抄 11-22 已验证的序列**
- *                       （含 RXEN 位），只在怀疑 TX 不工作时用。
+ *                       并在文件末尾提供一个 main() 跑命令解析/收发自测。
+ *    SCOPE_UART_RX_ENABLE 见 §9c：1 = 收+发，0 = 只发不收（编译期硬开关）。
+ *    ★ 旧的 SCOPE_UART_KEEP_RX 已退役：它当时只是"照抄 0x14"的对比开关，
+ *      现在 SCOPE_UART_RX_ENABLE=1 写的就是 0x14，效果相同且位号有据（§9b）。
  * -------------------------------------------------------------------------- */
 /* #define SCOPE_HOST_TEST */
-/* #define SCOPE_UART_KEEP_RX */
 
 #endif /* SCOPE_V1_H */

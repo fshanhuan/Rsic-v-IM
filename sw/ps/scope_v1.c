@@ -3,12 +3,17 @@
 /* =============================================================================
  * sw/ps/scope_v1.c -- 示波器/记录仪 v1 的 PS 侧裸机固件（Cortex-A9，无 BSP）
  * -----------------------------------------------------------------------------
- * 一句话：**单文件、无 malloc、表驱动、≤3000 行**的 v1 固件。命令从 JTAG 邮箱进，
- *         数据从 UART1 TX 出。历史版本 490 KB / 1.2 万行，这次刻意砍到骨头。
+ * 一句话：**单文件、无 malloc、表驱动、≤3000 行**的 v1 固件。命令从 JTAG 邮箱 /
+ *         boot-script / UART1 RX 三条路进，数据从 UART1 TX 出。历史版本 490 KB /
+ *         1.2 万行，这次刻意砍到骨头。
  *
  * 为什么这么砍（三条硬边界，来自 SPEC）：
- *   H2  PS UART1 **收方向坏死**（空跑 71,000 假字节/秒）⇒ 命令只走 JTAG 邮箱
- *       （g_jtag_line/g_jtag_len/g_jtag_req），UART1 只用来**发**。
+ *   H2  PS UART1 收方向"坏死"（空跑 71,000 假字节/秒）—— 2026-11-30 复核后
+ *       改判：不是接收器坏，是**接收器一直开着、引脚悬空收噪声**（旧代码写
+ *       CR=0x4，按 UG585 那正是 RXEN）。现在由 SCOPE_UART_RX_ENABLE 显式开关，
+ *       RX 字节进 scope_exec_line()（与 JTAG 邮箱同一个入口），并计数到 STAT 的
+ *       urx=/urxe=/urxr=（见 §1.9/§4b 与 scope_v1.h §9b/§9c）。
+ *       JTAG 邮箱（g_jtag_line/g_jtag_len/g_jtag_req）保留不删。
  *   H7  OCM 链接区 0x0..0x2E000，历史余量只剩 1,304 B ⇒ 全局量先算再加，
  *       一个字节的"顺手缓冲"都不许有。见下面的预算表。
  *   H8  开机标志不能放 .bss，必须钉在 0x1FFF0（link_ps_v1.ld 保证不被段覆盖）。
@@ -96,6 +101,7 @@
  *   其余状态/计数器  u32×~20      80 B   g_rate/g_ns/g_ch/...（见 §1）
  *   g_awg_cfg/g_awg_inc u32×2       8 B   idx22/idx51 的软件影子（两个寄存器都只写，见 §1.8）
  *   g_blk/g_blk_mode u32×2          8 B   idx38.bit3 影子 + 块循环标志（见 §1.4b）
+ *   g_urx_* 计数/窗口/行状态 u32×10 40 B  UART1 RX 诊断 + 一行拼装（v2.5，§1.9）
  *   ------------------------------------------------------------------------
  *   合计 2,872 B（.data 72 + .bss 2,800，不含栈）。.text 10,040 B（-Os）。整包远小于 180 KB 预算
  *   ⇒ 剩下的空间全部留给栈 + 将来的缓冲，不再出现 11-22 那种"余量 1,304 B"。
@@ -257,11 +263,42 @@ static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
 static u32 g_awg_cfg;        /* 4 B */
 static u32 g_awg_inc;        /* 4 B */
 
+/* --- 1.9 v2.5：UART1 RX 诊断（STAT 的 urx=/urxe=/urxr=，见 §4b）-----------
+ * 三个量都是"只读观察量"，STAT 零阻塞：
+ *   g_urx_bytes  上电以来从 RX FIFO 读出的总字节数（含噪声、超长行、被丢的行）
+ *   g_urx_err    RX 溢出(ISR.OVER)+帧错误(ISR.FRAMING) 的次数（W1C 位，数过就清）
+ *   g_urx_rate   最近一个 1000 ms 窗口的字节/秒（0 = 窗口内一个字节都没收到）
+ * 上板判读（把这三行刻在脑子里，别再看现象猜）：
+ *   urxr ≈ 0                          ⇒ RX 引脚没信号（没接 / 接错 / 被拉死）
+ *   urxr 稳定在几万、且没有可打印行    ⇒ 悬空收噪声（控制器是好的，线没接）
+ *   发 HELP\r\n 能收到 "# HELP ..."    ⇒ 交互式通道成立
+ *
+ * 拼行状态（只在 SCOPE_UART_RX_ENABLE=1 时编译）：
+ *   g_urx_len      当前行已收字节数（上限 SCOPE_LINE_MAX-1）
+ *   g_urx_dirty    本行出现过非打印字节 ⇒ 行尾整行丢弃（不回复，见 §4b）
+ *   g_urx_overlong 本行已超长 ⇒ 丢弃到行尾，g_urx_over++（**每次超长只 +1**）
+ * -------------------------------------------------------------------------- */
+static u32 g_urx_bytes;      /* 4 B */
+static u32 g_urx_err;        /* 4 B */
+static u32 g_urx_rate;       /* 4 B */
+#if SCOPE_UART_RX_ENABLE
+static u32 g_urx_rate_b0;    /* 4 B  窗口起点的字节数 */
+static u32 g_urx_rate_t0;    /* 4 B  窗口起点的 g_ms */
+static u32 g_urx_rate_on;    /* 4 B  1 = 窗口进行中 */
+static u32 g_urx_over;       /* 4 B  超长行计数（诊断用，不上 STAT） */
+static u32 g_urx_len;        /* 4 B  当前行长度 */
+static u32 g_urx_dirty;      /* 4 B  当前行混入过非打印字节 */
+static u32 g_urx_overlong;   /* 4 B  当前行已超长（丢弃到行尾） */
+static char g_urx_line[SCOPE_LINE_MAX];   /* 64 B  一行命令的 RX 副本 */
+#endif
+
 /* 前向声明（host 自测要用） */
 static void host_early_init(void);
 /* v2.0：duty 的 1000 ms 窗口由 tick_poll() 驱动（§10b），但 tick_poll 在 §5、
  * duty_poll 在 §10b —— 先声明，避免"用到才知道"。 */
 static void duty_poll(void);
+/* v2.5：UART1 RX 轮询（§4b，定义在 elapsed_ms() 之后：窗口要用它） */
+static void uart_rx_poll(void);
 
 /* =============================================================================
  * 2. 最小 libc（-nostdlib 下没有 libc；gcc 仍可能自己生成 memcpy/memset 调用）
@@ -448,6 +485,65 @@ static char g_out_at_first_mmio[192];   /* 192 B 第一次 MMIO 之前的输出�
 /* 开机脚本窗口（0x1F000 起，见 scope_v1.h §4b）的假内存：真板上是 OCM，
  * host 上必须是普通数组 —— 否则 boot_script_run() 会去解引用 0x1F000。 */
 static u32 g_host_script[(SCOPE_SCRIPT_MAX_LEN + 8U + 3U) / 4U];   /* 752 words */
+
+/* --- 假 UART1（§4 的 uart_reg_rd/uart_reg_wr 在 host 上落到这里）----------
+ * 只建模固件真正用到的东西，够 host 自测断言"位号/收支/窗口"三件事：
+ *   CR  最后一次写入的值（断言 RXEN=bit2、RXDIS=bit3，见 scope_v1.h §9b）；
+ *   SR  由 RX FIFO 深度组合出来：RXEMPTY/RXFULL/RXOVR（位号同 Xilinx 头）；
+ *   ISR 测试注入的 OVER|FRAMING，读后按 W1C 清（真实 Cadence UART 的语义）；
+ *   FIFO 64 深，uart_reg_rd(0x30) 弹一个、空时 RXEMPTY=1。
+ * g_host_urx_off=1 时 uart_rx_poll() 走"RX 关"的分支（纯 no-op），
+ * 与 SCOPE_UART_RX_ENABLE=0 编译出来的行为一致。 */
+#define HOST_UART_FIFO_DEPTH 64U
+static u32 g_host_uart_cr;
+static u32 g_host_uart_sr = UART_SR_RXEMPTY;
+static u32 g_host_uart_isr;
+static u8  g_host_uart_fifo[HOST_UART_FIFO_DEPTH];
+static u32 g_host_uart_rd;
+static u32 g_host_uart_wr;
+#if SCOPE_UART_RX_ENABLE
+static u32 g_host_urx_off;      /* 1 = 模拟"RX 关"（测试纯 no-op 分支） */
+#endif
+
+static void host_uart_sr_refresh(void)
+{
+    u32 lvl = g_host_uart_wr - g_host_uart_rd;
+
+    g_host_uart_sr = ((lvl == 0U) ? UART_SR_RXEMPTY : 0U)
+                   | ((lvl != 0U) ? UART_SR_RXOVR : 0U)       /* trigger 缺省 1 */
+                   | ((lvl >= HOST_UART_FIFO_DEPTH) ? UART_SR_RXFULL : 0U);
+}
+
+static void host_uart_rx_clear(void)
+{
+    g_host_uart_rd = 0U;
+    g_host_uart_wr = 0U;
+    g_host_uart_isr = 0U;
+    host_uart_sr_refresh();
+}
+
+static void host_uart_rx_inject_byte(u8 b)
+{
+    if ((g_host_uart_wr - g_host_uart_rd) < HOST_UART_FIFO_DEPTH) {
+        g_host_uart_fifo[g_host_uart_wr % HOST_UART_FIFO_DEPTH] = b;
+        g_host_uart_wr++;
+    }
+    host_uart_sr_refresh();
+}
+
+/* 测试用：把一段 ASCII 灌进假 RX FIFO（溢出部分丢弃，与真机一致） */
+static void host_uart_rx_inject(const char *s)
+{
+    while (*s != '\0') {
+        host_uart_rx_inject_byte((u8)*s);
+        s++;
+    }
+}
+
+static u32 host_uart_rx_pending(void)
+{
+    return g_host_uart_wr - g_host_uart_rd;
+}
 
 /* 前向声明：定义在 §3a 末尾（mmio_wr 的 GCTL.RESET 分支要用它补块模式那一帧）。 */
 static void host_fifo_fill(u32 n);
@@ -871,16 +967,63 @@ static void host_slcr_init(void)
 #endif
 
 /* =============================================================================
- * 4. UART1 TX（只发不收，H2）
- *    波特率：板上实测 UART 时钟 62.5 MHz ⇒ 115200 = 62.5e6/(6*(89+1))。
- *    这个数是 sw/ps/port/xil_shim.c 里"按实测重算"的结果，别按 ps7_init 的
- *    86.4 MHz 算（那样出来的是 129,600，PC 侧收到的是乱码）。
+ * 4. UART1：TX（不变） + RX 寄存器闸门 + 显式初始化
+ *    波特率：**只认宏**（SCOPE_UART_CD=6、SCOPE_UART_BAUDGEN=124、
+ *    SCOPE_UART_CLK_HZ=86.4 MHz ⇒ 115200）。旧注释里的"62.5 MHz / BAUDGEN=89"
+ *    是 11-22 的旧锚点，与宏的实际值矛盾（docs/决策_PL_UART命令通道.md §3 第 3
+ *    条已记过这件事）—— TX 行为以宏为准，一个字节都不动。
  * ============================================================================= */
+#ifndef SCOPE_HOST_TEST
+#define UART_REG(ofst) (*(volatile u32 *)(SCOPE_UART1_BASE + (ofst)))
+#endif
+
+/* UART 寄存器读写闸门：真机直接 MMIO；host 自测落到 §3a 的假 UART。
+ * 只有 uart_init()/uart_rx_poll() 走这里，TX 的 uart_putc() 在 host 上仍然
+ * 只写 g_out（不碰假 TX FIFO），这样既有 TX 的字节口径，又能测 RX 的寄存器语义。
+ * 读口只在 RX 轮询里用 ⇒ SCOPE_UART_RX_ENABLE=0 时整段不编译（避免
+ * -Wunused-function；关 RX 的构建里一个 UART 寄存器都不读）。 */
+#if SCOPE_UART_RX_ENABLE
+static u32 uart_reg_rd(u32 ofst)
+{
+#ifdef SCOPE_HOST_TEST
+    u32 v;
+
+    switch (ofst) {
+    case UART_CR_OFST:   return g_host_uart_cr;
+    case UART_SR_OFST:   return g_host_uart_sr;
+    case UART_ISR_OFST:  return g_host_uart_isr;
+    case UART_FIFO_OFST:
+        v = 0U;
+        if (g_host_uart_rd != g_host_uart_wr) {
+            v = (u32)g_host_uart_fifo[g_host_uart_rd % HOST_UART_FIFO_DEPTH];
+            g_host_uart_rd++;
+        }
+        host_uart_sr_refresh();
+        return v;
+    default:             return 0U;
+    }
+#else
+    return UART_REG(ofst);
+#endif
+}
+#endif /* SCOPE_UART_RX_ENABLE */
+
+static void uart_reg_wr(u32 ofst, u32 v)
+{
+#ifdef SCOPE_HOST_TEST
+    switch (ofst) {
+    case UART_CR_OFST:  g_host_uart_cr = v; break;
+    case UART_ISR_OFST: g_host_uart_isr &= ~v; break;   /* W1C：写 1 清 */
+    default:            break;                          /* MR/BAUD/FIFO：host 不建模 */
+    }
+#else
+    UART_REG(ofst) = v;
+#endif
+}
+
 #ifdef SCOPE_HOST_TEST
 static void uart_putc(char c) { host_out(c); }
 #else
-#define UART_REG(ofst) (*(volatile u32 *)(SCOPE_UART1_BASE + (ofst)))
-
 static void uart_putc(char c)
 {
     u32 guard = 0U;
@@ -940,18 +1083,25 @@ static void uart_init(void)
     PS_WR(0xF80007C4UL, (PS_RD(0xF80007C4UL) & ~0x00003FFFUL) | 0x000016E1UL);
     PS_WR(SLCR_BASE + SLCR_LOCK_OFST, SLCR_LOCK_KEY);
 #endif
-    UART_REG(UART_CR_OFST)       = 0x3U;                 /* RXRST | TXRST */
-    UART_REG(UART_MR_OFST)       = UART_MR_8N1;          /* 8N1，无校验 */
-    UART_REG(UART_BAUDDIV_OFST)  = SCOPE_UART_CD;        /* CD = 6 */
-    UART_REG(UART_BAUDGEN_OFST)  = SCOPE_UART_BAUDGEN;   /* BAUDGEN = 89 */
-#ifdef SCOPE_UART_KEEP_RX
-    /* 11-22 实测序列（含 RXEN）。只在怀疑 TX 不工作时打开对比。 */
-    UART_REG(UART_CR_OFST) = 0x14U;
-#else
-    /* 只开 TXEN。H2：RX 方向硬件坏死，开它没有任何好处（假字节 +
-     * 将来接中断的话会被打断死）。 */
-    UART_REG(UART_CR_OFST) = 0x4U;
 #endif
+    /* 两个复位位先脉冲一次（自清）。位号依据见 scope_v1.h §9b（UG585 Table 19-4）。 */
+    uart_reg_wr(UART_CR_OFST,      UART_CR_RXRST | UART_CR_TXRST);
+    uart_reg_wr(UART_MR_OFST,      UART_MR_8N1);          /* 8N1，无校验 */
+    uart_reg_wr(UART_BAUDDIV_OFST, SCOPE_UART_CD);        /* CD = 6 */
+    uart_reg_wr(UART_BAUDGEN_OFST, SCOPE_UART_BAUDGEN);   /* BAUDGEN = 124 */
+    /* 先清掉 BootROM/ps7_init 可能留下的接收错误位（ISR 是 W1C）：urxe 只统计
+     * 本固件打开 RX 之后真正发生的事件，而不是上电前的残值。 */
+    uart_reg_wr(UART_ISR_OFST, UART_ISR_OVER | UART_ISR_FRAMING);
+#if SCOPE_UART_RX_ENABLE
+    /* ★ 显式开接收（v2.5）：TXEN|RXEN = 0x14。整字写 0x14 天然把 RXDIS(bit3)/
+     *   TXDIS(bit5) 清掉 —— "清掉 RXDIS"不需要、也不该再置一位。
+     *   旧代码写 0x4（= 只有 RXEN）也能发 TX，是因为 TXDIS=0；那个注释"只开
+     *   TXEN"是错的（详见 scope_v1.h §9b）。这里把两位都显式置 1。 */
+    uart_reg_wr(UART_CR_OFST, UART_CR_TXEN | UART_CR_RXEN);
+#else
+    /* 只发不收：TX 路径与旧代码逐字节等价（TXDIS=0），RX 用 RXDIS 明确关掉。
+     * 注意 0x18 ≠ 旧代码的 0x4：0x4 其实是 RXEN —— "关 RX"必须写 RXDIS。 */
+    uart_reg_wr(UART_CR_OFST, UART_CR_TXEN | UART_CR_RXDIS);
 #endif
 }
 
@@ -1037,6 +1187,138 @@ static void tick_poll(void)
 static u32 elapsed_ms(u32 since)
 {
     return (g_ms >= since) ? (g_ms - since) : 0U;
+}
+
+/* =============================================================================
+ * 4b. UART1 RX：非阻塞轮询 + 拼行 + 复用 scope_exec_line()（v2.5）
+ * -----------------------------------------------------------------------------
+ * 为什么是"轮询"而不是中断：本固件没有装 IRQ 向量（start_ps_sd.S 只处理异常），
+ * 给 UART 开中断要动 GIC/向量表，风险远大于收益；115200 下 64 B ≈ 5.6 ms 才
+ * 攒满一个 FIFO，主循环的轮询密度远高于它。
+ *
+ * 每轮上限 SCOPE_URX_BUDGET = 64 字节（= RX FIFO 深度）：一次最多清空一个满
+ * FIFO。噪声 71 kB/s 时也是"每圈最多 64 B"，TX 回包/出帧始终有确定的机会
+ * 插进来（预算论据见 scope_v1.h §9c）。
+ *
+ * ★ SR 里**没有**"RX FIFO 字节数"字段（UG585 Table 19-10：bit0..4 只有
+ *   RXOVR/RXEMPTY/RXFULL/TXEMPTY/TXFULL；本机 Xilinx uartps_v3_17 的
+ *   xuartps_hw.h:276-285 也是同一组）。所以"还有多少字节"只能用 RXEMPTY 判：
+ *   空就停，非空就读一个，最多 64 个。任务书里"读 SR 的字节数"在这个 IP 上
+ *   不成立 —— 这里按证据实现，别再为一个不存在的字段写位号。
+ *
+ * 行协议与 boot-script 完全一致：\r 或 \n 结束一行，空行忽略，行尾 CR/LF 不
+ * 进正文；攒够一行就交给 scope_exec_line() —— 和 JTAG 邮箱、boot-script 是
+ * **同一个**解析/分派入口（CMDS[] 仍是 21 条，不新增命令）。
+ *
+ * 防噪声回包风暴（悬空 RX 的关键工程约束）：串口噪声很少恰好是整行可打印
+ * ASCII。行内只要混进一个非打印字节，整行丢弃、**不回复**；超长行（>63 B）
+ * 丢弃到行尾并 g_urx_over++（每行只 +1）。这样 71 kB/s 噪声不会把 TX 淹掉，
+ * 只会在 urx/urxe/urxr 上留下数字；合法命令里参数错的仍走现有 400/404。
+ * 非法字节本身不单独回 # ERR 400 —— 那会在噪声下变成回包风暴，反而看不到
+ * STAT。这是刻意取舍，不是漏实现。
+ * ========================================================================== */
+#if SCOPE_UART_RX_ENABLE
+#ifdef SCOPE_HOST_TEST
+/* host 自测可以拨这个位来跑"RX 关"分支（等价于宏=0 编译出来的空函数）。 */
+#define URX_GATE_OPEN() ((g_host_urx_off == 0U) ? 1 : 0)
+#else
+#define URX_GATE_OPEN() 1
+#endif
+
+static void urx_line_reset(void)
+{
+    g_urx_len      = 0U;
+    g_urx_dirty    = 0U;
+    g_urx_overlong = 0U;
+}
+
+/* 行尾：按三种结局收尾，然后复位行状态。 */
+static void urx_line_end(void)
+{
+    if (g_urx_overlong != 0U) {
+        g_urx_over++;                 /* 超长：整行丢弃，计数一次 */
+    } else if (g_urx_dirty != 0U) {
+        /* 混入非打印字节：噪声行，静默丢弃（理由见上面的块注释）。 */
+    } else if (g_urx_len != 0U) {
+        g_urx_line[g_urx_len] = '\0';
+        (void)scope_exec_line(g_urx_line);   /* 与 JTAG/boot-script 同一入口 */
+    }
+    /* g_urx_len == 0 且不脏 ⇒ 空行：忽略（CRLF 的第二个字节就走这里）。 */
+    urx_line_reset();
+}
+
+static void urx_line_byte(u8 b)
+{
+    if ((b == '\r') || (b == '\n')) {
+        urx_line_end();
+        return;
+    }
+    if (g_urx_overlong != 0U) { return; }        /* 已经超长：丢到行尾为止 */
+
+    if ((b >= 0x20U) && (b <= 0x7EU)) {
+        if (g_urx_len < (SCOPE_LINE_MAX - 1U)) {
+            g_urx_line[g_urx_len] = (char)b;
+            g_urx_len++;
+        } else {
+            g_urx_overlong = 1U;                 /* 超长：不再存，行尾计数 */
+        }
+        return;
+    }
+    g_urx_dirty = 1U;                            /* 控制字符/高位字节：本行作废 */
+}
+
+/* urx_rate：最近 1000 ms 的字节/秒。与 duty 的窗口同一套写法（g_ms + elapsed_ms），
+ * 窗口到期就"结算并重开"，所以它是"最近一个整秒"而不是"开机平均"。 */
+static void urx_rate_poll(void)
+{
+    u32 dms, dbytes;
+
+    if (g_urx_rate_on == 0U) {                   /* 开窗口 */
+        g_urx_rate_b0 = g_urx_bytes;
+        g_urx_rate_t0 = g_ms;
+        g_urx_rate_on = 1U;
+        return;
+    }
+    dms = elapsed_ms(g_urx_rate_t0);
+    if (dms < SCOPE_URX_RATE_WIN_MS) { return; } /* 窗口没满：保留上一次的值 */
+
+    dbytes = g_urx_bytes - g_urx_rate_b0;        /* u32 减法天然处理回绕 */
+    g_urx_rate = (u32)(((u64)dbytes * 1000ULL) / (u64)dms);
+    g_urx_rate_b0 = g_urx_bytes;                 /* 重开窗口 */
+    g_urx_rate_t0 = g_ms;
+}
+#endif /* SCOPE_UART_RX_ENABLE */
+
+/* 每圈调一次。**不阻塞**（除非读到一条命令，而命令本身的执行与 JTAG/boot-script
+ * 完全同代价）；没有字节时只读 1 次 SR + 1 次 ISR。 */
+static void uart_rx_poll(void)
+{
+#if !SCOPE_UART_RX_ENABLE
+    /* 宏=0（编译期）：空函数 —— 一个 UART 寄存器都不读，TX 行为不受影响。 */
+    return;
+#else
+    u32 n = 0U;
+    u32 isr;
+
+    if (URX_GATE_OPEN() == 0) { return; }        /* host 专用：模拟 RX 关 */
+
+    /* 错误位先数后清：ISR bit5=OVER（FIFO 满又来字节）bit6=FRAMING（停止位错），
+     * 两位都是 W1C。不清的话下一圈会把同一个事件再数一遍；只清数过的两位。 */
+    isr = uart_reg_rd(UART_ISR_OFST) & (UART_ISR_OVER | UART_ISR_FRAMING);
+    if (isr != 0U) {
+        if ((isr & UART_ISR_OVER) != 0U)    { g_urx_err++; }
+        if ((isr & UART_ISR_FRAMING) != 0U) { g_urx_err++; }
+        uart_reg_wr(UART_ISR_OFST, isr);
+    }
+
+    while (n < SCOPE_URX_BUDGET) {
+        if ((uart_reg_rd(UART_SR_OFST) & UART_SR_RXEMPTY) != 0U) { break; }
+        urx_line_byte((u8)(uart_reg_rd(UART_FIFO_OFST) & 0xFFU));
+        g_urx_bytes++;
+        n++;
+    }
+    urx_rate_poll();
+#endif
 }
 
 /* 忙等 ms 毫秒，只喂节拍（与 PLCLK TICK 同一条路径：GT 在跑就用 GT，host/兜底
@@ -2396,6 +2678,19 @@ static int fn_stat(int argc, char **argv)
     p = fmt_num(p, mmio_rd(IDX_PLSEQ));
     p = fmt_str(p, " featver=0x");
     p = fmt_hex8(p, mmio_rd(IDX_FEATVER));
+    /* ★ v2.5 尾字段（**只追加在整行最后**，前面所有字段/顺序一个都不动）：
+     *   urx=  开机以来从 UART1 RX FIFO 读出的总字节数
+     *   urxe= RX 溢出(OVER)+帧错误(FRAMING) 次数（ISR 的 W1C 位）
+     *   urxr= 最近 1000 ms 的字节/秒（窗口量；0 = 这一秒一个字节都没收到）
+     * 判读（写在 §1.9）：
+     *   urxr≈0 ⇒ RX 引脚没信号；urxr 几万且无可打印行 ⇒ 悬空收噪声；
+     *   发 HELP\r\n 能回 # HELP ⇒ 交互式通道成立。
+     * ★ 只追加，不改变老字段的任何含义：老抓包/老夹具按名字取字段，多三个
+     *   k=v 不影响解析；任何"整行完全相等"的判据才会炸（本仓的 accept.py 按
+     *   名字取，不整行比）。 */
+    p = fmt_str(p, " urx=");  p = fmt_num(p, g_urx_bytes);
+    p = fmt_str(p, " urxe="); p = fmt_num(p, g_urx_err);
+    p = fmt_str(p, " urxr="); p = fmt_num(p, g_urx_rate);
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -4074,6 +4369,17 @@ static void state_defaults(void)
     g_duty_on    = 0U;
     g_gap_ms     = 0U;
     g_gap_have   = 0U;
+    /* v2.5：UART1 RX 的观察量（热重入时从 0 开始，避免把上一次运行的噪声算进来） */
+    g_urx_bytes  = 0U;
+    g_urx_err    = 0U;
+    g_urx_rate   = 0U;
+#if SCOPE_UART_RX_ENABLE
+    g_urx_rate_b0 = 0U;
+    g_urx_rate_t0 = 0U;
+    g_urx_rate_on = 0U;
+    g_urx_over    = 0U;
+    urx_line_reset();
+#endif
     g_meas_min   = 0U;
     g_meas_max   = 0U;
     g_meas_mean  = 0U;
@@ -4414,6 +4720,11 @@ int main(void)
 
     for (;;) {
         (void)scope_poll_cmd();       /* 邮箱有命令就执行（可能阻塞发数据）*/
+        /* v2.5：UART1 RX 是**第二个**命令来源（boot-script 已在进循环前跑完）。
+         * 与 JTAG 邮箱同一个入口：这里的每一行都走 scope_exec_line()。
+         * 顺序：先 JTAG 邮箱（同一圈里它的命令先执行），再收 RX；RX 每圈都轮询，
+         * 不等邮箱空 —— 否则一条 JTAG 命令之后要白等一圈才收串口。 */
+        uart_rx_poll();
         tick_poll();                  /* 1 kHz 节拍（按绝对时间补齐）*/
         housekeeping();               /* 实测 fshw / 连续出帧 / 提示 / 看门狗 */
     }
@@ -4500,6 +4811,23 @@ int main(void)
     fs_meas_prime();
 
     printf("== scope_v1 host selftest ==\n");
+
+    /* v2.5：uart_init() 写进 CR 的值 —— 这里是"位号对不对"的第一道锁。
+     * 依据 scope_v1.h §9b（UG585 Table 19-4 + Xilinx uartps 头）：
+     *   RXEN=bit2 0x04、RXDIS=bit3 0x08、TXEN=bit4 0x10、TXDIS=bit5 0x20。
+     * 开 RX 时必须是 0x14（两位 EN 置 1、两位 DIS 为 0）；
+     * 关 RX 时必须是 0x18（TXEN=1、RXDIS=1、RXEN=0 —— 真的把接收器关掉）。 */
+#if SCOPE_UART_RX_ENABLE
+    bad += hcheck("UART CR = TXEN|RXEN (0x14), RXDIS/TXDIS clear",
+                  ((g_host_uart_cr & (UART_CR_TXEN | UART_CR_RXEN))
+                   == (UART_CR_TXEN | UART_CR_RXEN))
+                  && ((g_host_uart_cr & (UART_CR_RXDIS | UART_CR_TXDIS)) == 0U));
+#else
+    bad += hcheck("UART CR = TXEN|RXDIS (0x18): TX unchanged, RX really off",
+                  ((g_host_uart_cr & (UART_CR_TXEN | UART_CR_RXDIS))
+                   == (UART_CR_TXEN | UART_CR_RXDIS))
+                  && ((g_host_uart_cr & (UART_CR_RXEN | UART_CR_TXDIS)) == 0U));
+#endif
 
     hsend("VER");
     bad += hcheck("VER reply", strstr(g_out, "# VER fw=") != NULL);
@@ -5155,12 +5483,14 @@ int main(void)
         bad += hcheck("STAT cnt64l == cnt",
                       (hfield(" cnt=", &cnt_a) == 0)
                       && (hfield(" cnt64l=", &cnt_b) == 0) && (cnt_a == cnt_b));
-        /* v2.1：blk= 必须**追加在最后**（cnt64l 之后），且只能是 0/1 */
+        /* v2.1：blk= 必须追加在 v1/v2.0 字段之后（cnt64l 之后），且只能是 0/1。
+         * v2.5 起 urx/urxe/urxr 又排在 blk 之后 —— 本判据只看"blk 晚于 cnt64l"，
+         * 不要求它是整行最后一个字段。 */
         {
             const char *p64 = strstr(g_out, " cnt64l=");
             const char *pb  = strstr(g_out, " blk=");
 
-            bad += hcheck("STAT v2.1 blk= appended last",
+            bad += hcheck("STAT v2.1 blk= after cnt64l (urx tail follows)",
                           (p64 != NULL) && (pb != NULL) && (pb > p64)
                           && ((strstr(pb, "blk=0") != NULL) || (strstr(pb, "blk=1") != NULL)));
         }
@@ -5646,6 +5976,115 @@ int main(void)
                           (g_last_rc == 0U)
                           && (strstr(g_out, "# RVLOAD words=145 cnt=145") != NULL));
         }
+    }
+
+    /* =========================================================================
+     * v2.5：UART1 RX（§4b）的 host 判据   假 UART 见 §3a（g_host_uart_*）。
+     * 锁死五件事：分片拼行 + CRLF、裸 LF、未知命令复用 404、超长行丢弃计数、
+     * urx_rate 窗口，最后是"RX 关 ⇒ 纯 no-op"（宏=0 的编译走 #else 那条）。
+     * ====================================================================== */
+    {
+#if SCOPE_UART_RX_ENABLE
+        u32 b0, n0, rr, re;
+#else
+        u32 b0;
+#endif
+#if SCOPE_UART_RX_ENABLE
+        /* (1) 分片到达 + CRLF：ST / AT\r / \n 三片，第三片之后才执行一次 STAT */
+        host_uart_rx_clear();
+        host_out_reset();
+        b0 = g_urx_bytes;
+        host_uart_rx_inject("ST");
+        uart_rx_poll();
+        bad += hcheck("RX no dispatch before terminator", g_out_len == 0U);
+        host_uart_rx_inject("AT\r");
+        uart_rx_poll();
+        bad += hcheck("RX line assembled across fragments (CRLF)",
+                      strncmp(g_out, "# STAT ", 7) == 0);
+        host_uart_rx_inject("\n");
+        uart_rx_poll();
+        bad += hcheck("RX counts all 6 bytes incl CRLF", (g_urx_bytes - b0) == 6U);
+
+        /* (2) 裸 \n 也认（boot-script 的行尾契约就是 CR/LF 都行） */
+        host_out_reset();
+        host_uart_rx_inject("VER\n");
+        uart_rx_poll();
+        bad += hcheck("RX bare LF dispatches", strstr(g_out, "# VER fw=") != NULL);
+
+        /* (3) 未知命令走**现有** 404：证明复用的是 scope_exec_line()，不是新解析器 */
+        host_out_reset();
+        host_uart_rx_inject("BOGUS\n");
+        uart_rx_poll();
+        bad += hcheck("RX unknown cmd -> existing 404",
+                      (g_last_rc == (u32)ERR_NO_CMD)
+                      && (strstr(g_out, "# ERR 404") != NULL));
+
+        /* (4) 超长行（>SCOPE_LINE_MAX-1）：丢弃到行尾、只计一次、不执行。
+         * ★ 假 RX FIFO 只有 64 深：边灌边收，否则第 65 个字节起会被静默丢弃，
+         *   连行尾的 \r 都进不去（第一版就是这么误报的）。 */
+        host_out_reset();
+        n0 = g_urx_over;
+        for (b0 = 0U; b0 < 100U; b0++) {
+            host_uart_rx_inject_byte((u8)'Z');
+            if (host_uart_rx_pending() >= 32U) { uart_rx_poll(); }
+        }
+        host_uart_rx_inject("\r");
+        while (host_uart_rx_pending() != 0U) { uart_rx_poll(); }
+        bad += hcheck("RX overlong line dropped + counted once",
+                      (g_urx_over == (n0 + 1U)) && (g_out_len == 0U));
+
+        /* (5) urx_rate：开窗 → 灌 300 B → g_ms 前进 1000 → 300 B/s。
+         * 用空格填：可打印、不触发分派（行永远不结束），正好只测字节计数。
+         * 同样要边灌边收（FIFO 64 深）。 */
+        host_uart_rx_clear();
+        g_urx_rate    = 0U;
+        g_urx_rate_on = 0U;
+        uart_rx_poll();                       /* 开窗：b0 = 当前字节数 */
+        b0 = g_urx_bytes;
+        for (n0 = 0U; n0 < 300U; n0++) {
+            host_uart_rx_inject_byte((u8)' ');
+            if (host_uart_rx_pending() >= 32U) { uart_rx_poll(); }
+        }
+        while (host_uart_rx_pending() != 0U) { uart_rx_poll(); }
+        rr = g_urx_bytes - b0;
+        g_ms += SCOPE_URX_RATE_WIN_MS;        /* 窗口到期 */
+        uart_rx_poll();                       /* 结算 + 重开 */
+        bad += hcheck("urx_rate = bytes in the last 1000 ms",
+                      (rr == 300U) && (g_urx_rate == 300U));
+
+        /* (6) urxe：ISR 的 OVER|FRAMING 各 +1，W1C 之后不重复数 */
+        host_uart_rx_clear();
+        host_uart_rx_inject("\r");            /* 清掉 (5) 留下的超长行状态 */
+        uart_rx_poll();
+        re = g_urx_err;
+        g_host_uart_isr = UART_ISR_OVER | UART_ISR_FRAMING;
+        uart_rx_poll();
+        bad += hcheck("urxe counts OVER+FRAMING once", (g_urx_err - re) == 2U);
+        uart_rx_poll();
+        bad += hcheck("urxe W1C clears (no double count)", (g_urx_err - re) == 2U);
+
+        /* (7) RX 关：一个字节都不收、不执行、FIFO 不动（= 宏=0 的空函数行为） */
+        host_uart_rx_clear();
+        host_out_reset();
+        b0 = g_urx_bytes;
+        g_host_urx_off = 1U;
+        host_uart_rx_inject("STAT\n");
+        uart_rx_poll();
+        bad += hcheck("RX off is a pure no-op", (g_urx_bytes == b0)
+                      && (g_out_len == 0U) && (host_uart_rx_pending() == 5U));
+        g_host_urx_off = 0U;
+        while (host_uart_rx_pending() != 0U) { uart_rx_poll(); }   /* 清场 */
+#else
+        /* 宏=0 的编译：uart_rx_poll() 必须是空函数 —— 灌 VER 也不收、不执行 */
+        host_uart_rx_clear();
+        host_out_reset();
+        b0 = g_urx_bytes;
+        host_uart_rx_inject("VER\n");
+        uart_rx_poll();
+        bad += hcheck("RX off build: uart_rx_poll is a no-op",
+                      (g_urx_bytes == b0) && (g_out_len == 0U)
+                      && (host_uart_rx_pending() == 4U));
+#endif
     }
 
     housekeeping();
