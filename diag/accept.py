@@ -58,9 +58,10 @@ MAX_CMD_BYTES = 64            # SPEC §3：命令 ≤64 字节
 # `PLCLK` 已裁定为**第 16 条正式命令**（只读 PS 私有 SLCR，不碰 MMIO/AXI）。
 # v2.1（2026-11-29）：16 → 19 = v1 的 16 条 + MEAS + FFT + BODE（RVLOAD/FEATX 仍未做）。
 CMD_NAMES = ("HELP", "VER", "STAT", "PLCHK", "PLCLK", "RATE", "NS", "ENV", "CH",
-             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "PROD", "DAC", "AWG", "BODE")
+             "LVL", "TRG", "CAP", "MEAS", "FFT", "PRE", "PROD", "DAC", "AWG", "BODE",
+             "RVLOAD", "FEATX")
 ALIAS_NAMES = (("STOP", "PROD"), ("EDGE", "TRG"), ("FMT", "ENV"))
-CMD_COUNT = len(CMD_NAMES)    # == 19（v2.1：docs/协议_v1.md §2.4；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
+CMD_COUNT = len(CMD_NAMES)    # == 21（v2.3：docs/协议_v1.md §2.4；固件 sw/ps/scope_v1.c 的 ARRAY_LEN(CMDS) 同值）
 
 PASS, SKIP, FAIL = "PASS", "SKIP", "FAIL"
 
@@ -1799,13 +1800,158 @@ def c21_prod2_frames(t, ctx):
                      periods, WAVE_VPP_MIN))
 
 
+# ---- v2.3 Tier2：软核桥（#1 / #19 / #20 / #22）-----------------------------
+# 这四条在 2026-11-29 之前是 "skip"（v1 没有软核）。rv_bridge + RVLOAD/FEATX 落地后，
+# 判据的输入是 STAT 尾部三个字段（rv=/plseq=/featver=）与两条新命令的回包原文。
+# 老抓包没有这些字段/段 ⇒ **SkipCheck**（不是 FAIL），所以六份既有夹具的分数不变。
+
+def _hex_val(tok, default=None):
+    """把 '0x53434f50' / '53434f50' 统一成整数。"""
+    if tok is None:
+        return default
+    s = tok.strip().lower()
+    if s.startswith("0x"):
+        return int(s, 16)
+    if all(c in "0123456789abcdef" for c in s) and s:
+        return int(s, 16)
+    return int(s, 0)
+
+
+def c19_rv_magic(t, ctx):
+    """#19 软核 magic 可见（`rv=53434f50`）。
+
+    v2.3 的 STAT 尾部追加 ` rv=0x........`（软核程序写 idx57）。判据：
+    至少一行 STAT 带 rv=，且**最后一行**等于 0x53434F50。
+    没有任何 rv= 字段 ⇒ SKIP（老位流/老固件，这个量不可观测，不是 magic 错了）。
+    """
+    series = _stat_series(t, 8)
+    seen = [kv["rv"] for kv in series if "rv" in kv]
+    if not seen:
+        raise SkipCheck("STAT 没有 rv= 字段（软核桥之前的固件/位流：idx57 根本没人写）")
+    try:
+        vals = [_hex_val(v) for v in seen]
+    except ValueError:
+        return False, "rv= 的值不是十六进制：%s" % seen
+    want = 0x53434F50
+    if vals[-1] != want:
+        return False, "STAT 最后一行 rv=0x%08x ≠ 0x53434f50（软核没在跑 / magic 被改）" % vals[-1]
+    return True, "STAT rv=0x%08x（%d 行里 %d 行带 rv=，最后一行正确）" % (
+        vals[-1], len(series), len(seen))
+
+
+def c20_plseq_grows(t, ctx):
+    """#20 软核在发布帧（`plseq` 增长）。
+
+    判据口径：同一份抓包里两次 `STAT` 的 `plseq=` 必须**严格递增**。
+    软核程序每 1024 次 ADC 转换发布一次（~113 Hz），所以相邻两条 STAT 之间
+    通常涨几十到几百；这里只要求"涨"，并把首末值与增量写进 detail
+    （档案原文是 5722 -> 6115（+393），那是某一次实测，不是阈值）。
+    """
+    series = _stat_series(t, 8)
+    vals = []
+    for kv in series:
+        if "plseq" in kv:
+            try:
+                vals.append(int(kv["plseq"], 0))
+            except ValueError:
+                return False, "plseq= 不是十进制：%r" % kv["plseq"]
+    if len(vals) < 2:
+        raise SkipCheck("STAT 里 plseq= 不足 2 个（软核桥之前的固件，或只抓到一条 STAT）")
+    if vals[-1] <= vals[0]:
+        return False, "plseq 没有增长：%d -> %d（软核没在跑/发布点没被触发）" % (
+            vals[0], vals[-1])
+    return True, "plseq %d -> %d（+%d，%d 条 STAT；软核按 1024 次转换发布一帧）" % (
+        vals[0], vals[-1], vals[-1] - vals[0], len(vals))
+
+
+def c01_featx(t, ctx):
+    """#1 软核帧内特征与 ARM 完全一致（`# FEATX mismatch=0 items=10`）。
+
+    证据是 FEATX 的两行回包：
+        # FEATX mismatch=<0..10> items=10
+        # FEATX rv=0x........ featver=0x........ plseq=<n>
+    mismatch 由**软核**逐项比对后写 idx21；ARM 只是把两边各自算的十项搬过去/读回来。
+    `mismatch=0 且 items=10` 才 PASS；items≠10 说明软核没吃全特征块。
+    """
+    t.rewind()
+    try:
+        line1 = t.send("FEATX")
+    except SkipCheck:
+        raise SkipCheck("抓包里没有 FEATX 段（软核桥/RVLOAD 之前的固件没有这条命令）")
+    if not line1.upper().startswith("# FEATX"):
+        if "pl_not_ready" in line1:
+            return False, "FEATX 回 %r ⇒ 软核没跑起来（先看 RVLOAD/featver）" % line1
+        return False, "FEATX 第一行形状不对：%r" % line1
+    kv = parse_kv(line1)
+    if "mismatch" not in kv or "items" not in kv:
+        return False, "FEATX 第一行缺 mismatch=/items=：%r" % line1
+    try:
+        mism, items = int(kv["mismatch"], 0), int(kv["items"], 0)
+    except ValueError:
+        return False, "FEATX 的 mismatch/items 不是整数：%r" % line1
+    if items != 10:
+        return False, "items=%d ≠ 10（软核没收到完整的十项特征块）" % items
+    if mism != 0:
+        return False, "%d/10 项特征不一致（软核与 ARM 的算法/帧不同步）" % mism
+    line2 = t.send("FEATX")
+    if not line2.upper().startswith("# FEATX"):
+        return False, "FEATX 第二行没出来（SPEC_v2 §2.5 要求 rv/featver/plseq）"
+    kv2 = parse_kv(line2)
+    return True, "mismatch=0 items=10（第二行 rv=%s featver=%s plseq=%s）" % (
+        kv2.get("rv", "?"), kv2.get("featver", "?"), kv2.get("plseq", "?"))
+
+
+def c22_rvload(t, ctx):
+    """#22 `RVLOAD` 写 IROM 后新程序在跑（`featver=0x46540001`）。
+
+    回包原文（逐字判）：
+        # RVLOAD words=<n> cnt=<n> featver=0x........ magic=0x........ hann=<0|1>
+    PASS 要求 featver=0x46540001 **且** magic=0x53434f50 **且** cnt==words>0：
+      · featver 只有**载入镜像**会写（固化镜像写 0x46540000）⇒ 新程序真的在跑；
+      · cnt 是软核读过 IROM 头字后自报的字数，==words 说明它把镜像吃全了。
+    hann=1 只作为 detail 记录（Hann 表也进了 IROM），不单独判。
+    """
+    t.rewind()
+    try:
+        row = t.send("RVLOAD")
+    except SkipCheck:
+        raise SkipCheck("抓包里没有 RVLOAD 段（v2.3 之前的固件没有热加载通路）")
+    if not row.upper().startswith("# RVLOAD"):
+        if "not_impl" in row:
+            raise SkipCheck("RVLOAD 回 501 not_impl：这个位流没有 IROM 写窗口")
+        return False, "RVLOAD 没有成功回包：%r" % row
+    kv = parse_kv(row)
+    for k in ("words", "cnt", "featver", "magic"):
+        if k not in kv:
+            return False, "RVLOAD 回包缺 %s=：%r" % (k, row)
+    try:
+        words = int(kv["words"], 0)
+        cnt = int(kv["cnt"], 0)
+        featver = _hex_val(kv["featver"])
+        magic = _hex_val(kv["magic"])
+    except ValueError:
+        return False, "RVLOAD 回包的数值解析不了：%r" % row
+    if featver != 0x46540001:
+        return False, "featver=0x%08x ≠ 0x46540001（载入的新程序没跑起来）" % featver
+    if magic != 0x53434F50:
+        return False, "magic=0x%08x ≠ 0x53434f50（软核 identity 不对）" % magic
+    if (words <= 0) or (cnt != words):
+        return False, "words=%d cnt=%d（软核没有吃全镜像）" % (words, cnt)
+    return True, "words=%d cnt=%d featver=0x%08x magic=0x%08x hann=%s" % (
+        words, cnt, featver, magic, kv.get("hann", "?"))
+
+
 # ---- 22 项总表 ------------------------------------------------------------
 # 每条的 title/expect 是档案原文（照抄），impl/reason 是本框架对 v1 的诚实判定。
 
 INLINE = (
     Criterion(1, "软核帧内特征与 ARM 完全一致（10 项，`t9_phase.py`）",
               "# FEATX mismatch=0 items=10 (min/max/sum/zc/zcf/zcl/above/almn/almf/trig)",
-              "skip", "v1 命令集（SPEC §3，硬上限 16 条）没有 FEATX；软核特征块与 t9_phase.py 都不在 v1 交付范围"),
+              "impl", fn=c01_featx, transports=("raw", "replay"),
+              reason="v2.3 软核桥：`FEATX` 把 ARM 取到的那一帧与 ARM 自算的十项特征一起"
+                     "写进 IROM，软核（RISC-V 程序）读同一帧、自己算一遍、逐项比对，"
+                     "把 {items,mismatch,seq} 写 idx21；回包 `# FEATX mismatch=0 items=10` "
+                     "就是比对结果。没有 FEATX 段（v2.3 之前）⇒ SKIP，不是 FAIL"),
     Criterion(2, "`PROD 2` 自动打开 PL 块门控（软件影子）", "blk=1",
               "impl", fn=c02_prod2_blk, transports=("raw", "replay"),
               reason="v2.2 固件把 blk=（idx38.bit3 读回 OR 软件影子）追加在 STAT 最后一行，"
@@ -1871,16 +2017,24 @@ INLINE = (
               "impl", fn=c18_pst_sticky, transports=("raw", "replay"),
               reason="pst = 「抓帧时 FIFO 已溢出」的累计帧数，粘滞不清（SPEC_v2_增量 §1）"),
     Criterion(19, "软核 magic 可见", "rv=53434f50",
-              "skip", "v1 的 `VER` 只报 fw/bit/xdc 三件套（SPEC §3），rv/magic 属软核，不在 v1"),
+              "impl", fn=c19_rv_magic, transports=("raw", "replay"),
+              reason="v2.3 的 STAT 尾部追加 ` rv=0x........`（软核写 idx57 = 0x53434f50）；"
+                     "老固件的 STAT 没有 rv= ⇒ SKIP（这个量在老位流上根本不存在）"),
     Criterion(20, "软核在发布帧（`plseq` 增长）", "plseq 5722 -> 6115（+393）",
-              "skip", "plseq 是软核发布帧的序号，v1 没有软核发布通路，也没有该字段"),
+              "impl", fn=c20_plseq_grows, transports=("raw", "replay"),
+              reason="v2.3 的软核程序每 1024 次 ADC 转换发布一帧、把 idx56 加 1；"
+                     "STAT 尾部的 plseq= 两次读数的严格递增就是'软核在发布帧'。"
+                     "老固件没有 plseq= ⇒ SKIP"),
     Criterion(21, "`PROD 2` 帧里有真实数据（非 0 平线）", "22 帧 峰峰=3178 均值=1839 period=40.0",
               "impl", fn=c21_prod2_frames, transports=("raw", "replay"), needs_frames=True,
               reason="v2.2 的 PROD 2 在块门控下每帧 RESET 重新武装一块、帧真的从 UART 出来；"
                      "帧峰峰 >= 200 码、均值不贴地不贴顶、且能数出完整周期，就说明帧里是波形不是平线；"
                      "帧数 < 4 或全部帧峰峰 < 200（DAC 没接/没开）-> SKIP"),
     Criterion(22, "`RVLOAD` 写 IROM 后新程序在跑（`FEATVER`）", "featver=0x46540001",
-              "skip", "`RVLOAD` 不在 v1（SPEC §3 明确 RVLOAD 第二轮再加），没有热加载通路"),
+              "impl", fn=c22_rvload, transports=("raw", "replay"),
+              reason="v2.3 的 `RVLOAD` 把镜像写进 IROM（idx60..63，CPU 停机安全门）后放软核跑；"
+                     "回包里的 featver 只有**载入镜像**会写 0x46540001（固化镜像写 0x46540000），"
+                     "cnt==words 说明软核把镜像吃全。没有 RVLOAD 段 ⇒ SKIP"),
 )
 
 INLINE_BY_ID = {c.cid: c for c in INLINE}
@@ -2282,7 +2436,7 @@ def selftest():
     cmd_lines = [ln for ln in help_lines if ln.startswith("# HELP ") and "(alias of" not in ln]
     alias_lines = [ln for ln in help_lines if "(alias of" in ln]
     check("HELP 列出 19 条正式命令（= 固件 ARRAY_LEN(CMDS) == 19）",
-          len(cmd_lines) == CMD_COUNT == 19, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
+          len(cmd_lines) == CMD_COUNT == 21, "实际 %d 行 / CMD_COUNT=%d" % (len(cmd_lines), CMD_COUNT))
     check("HELP 输出里有 '# HELP PLCHK ' 与 '# HELP PLCLK ' 两行（PLCLK 是第 16 条正式命令）",
           "# HELP PLCHK " in help_reply and "# HELP PLCLK " in help_reply)
     check("HELP 另有 3 行别名，不占 16 条的名额",
@@ -2507,6 +2661,68 @@ def selftest():
           and not any(r.status == FAIL for r in down_res.values()),
           "PLCHK=%s #3=%s #8=%s #10=%s" % (down_pre.status, down_res[3].status,
                                            down_res[8].status, down_res[10].status))
+
+    # --- 7.4c 软核桥（#1/#19/#20/#22）：PASS / FAIL / SKIP 三条路都要验 --------
+    class _Seq(object):
+        """按调用顺序回一串文本（模拟同一命令的多次回包 / 多行回包）。"""
+
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.i = 0
+
+        def rewind(self):
+            self.i = 0
+
+        def send(self, cmd):
+            if self.i < len(self.replies):
+                v = self.replies[self.i]
+                self.i += 1
+                return v
+            return ""
+
+    _stat_ok = ("# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 "
+                "lvl=2048 cnt=0 ovf=0 run=1 env=0 fmt=0 dbg=0x0/0 duty=0 gap=0 alm=0 "
+                "almn=0 pst=0 cnt64h=0 cnt64l=0 blk=0 rv=0x%08x plseq=%d featver=0x%08x")
+
+    def _stat(rv, plseq, fv):
+        return _stat_ok % (rv, plseq, fv)
+
+    st = _stat(0x53434F50, 5722, 0x46540000)
+    st2 = _stat(0x53434F50, 6115, 0x46540001)
+    ok, det = c19_rv_magic(_Seq([st, st2]), {})
+    check("#19 STAT 尾部 rv=0x53434f50 判 PASS", ok, det)
+    ok, det = c19_rv_magic(_Seq([_stat(0xDEADBEEF, 1, 0)]), {})
+    check("#19 rv 不是 0x53434f50 判 FAIL", not ok, det)
+    ok, why = _skip_of(c19_rv_magic, _Seq([_stat_ok.split(" rv=")[0]]), "rv=")
+    check("#19 老固件 STAT 没有 rv= 判 SKIP（不是 FAIL）", ok, why)
+
+    ok, det = c20_plseq_grows(_Seq([st, st2]), {})
+    check("#20 plseq 5722 -> 6115 判 PASS 且报 +393", ok and "+393" in det, det)
+    ok, det = c20_plseq_grows(_Seq([st, st]), {})
+    check("#20 plseq 不涨判 FAIL", not ok, det)
+    ok, why = _skip_of(c20_plseq_grows, _Seq([st]), "不足 2 个")
+    check("#20 只有一条 STAT 判 SKIP", ok, why)
+
+    featx_ok = ["# FEATX mismatch=0 items=10",
+                "# FEATX rv=0x53434f50 featver=0x46540001 plseq=6115"]
+    ok, det = c01_featx(_Seq(featx_ok), {})
+    check("#1 FEATX mismatch=0 items=10 判 PASS", ok, det)
+    ok, det = c01_featx(_Seq(["# FEATX mismatch=3 items=10",
+                              "# FEATX rv=0x53434f50 featver=0x46540001 plseq=7"]), {})
+    check("#1 FEATX mismatch=3 判 FAIL", not ok, det)
+    ok, why = _skip_of(c01_featx, _Cap([]), "FEATX")
+    check("#1 抓包里没有 FEATX 段判 SKIP", ok, why)
+
+    rv_ok = ("# RVLOAD words=145 cnt=145 featver=0x46540001 "
+             "magic=0x53434f50 hann=1")
+    ok, det = c22_rvload(_Seq([rv_ok]), {})
+    check("#22 RVLOAD words=cnt 且 featver=0x46540001 判 PASS", ok, det)
+    ok, det = c22_rvload(_Seq([rv_ok.replace("0x46540001", "0x46540000")]), {})
+    check("#22 featver=0x46540000（固化镜像，没在跑新程序）判 FAIL", not ok, det)
+    ok, det = c22_rvload(_Seq([rv_ok.replace("cnt=145", "cnt=0")]), {})
+    check("#22 cnt != words（软核没吃全）判 FAIL", not ok, det)
+    ok, why = _skip_of(c22_rvload, _Cap([]), "RVLOAD")
+    check("#22 抓包里没有 RVLOAD 段判 SKIP", ok, why)
 
     # --- 7.5 好 fake 跑全量：可实现项必须 PASS ----------------------------
     ctx = {"fclk": FCLK_JTAG_HZ}

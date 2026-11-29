@@ -303,6 +303,15 @@ Invoke-Check -Name 'accept raw replay (alarm)' -Exe $python.Path -SkipReason $py
     -Expect '15 PASS / \d+ SKIP' `
     -ExpectWhat '15 PASS / N SKIP (core_e3 capture, alarm cleared by LVL re-load)'
 
+# core_e4 (soft-core bridge) capture: the four Tier 2 checks that were
+# impossible before -- soft-core magic, a growing plseq, RVLOAD reloading the
+# IROM, and FEATX's ten features matching the ARM side.  12 PASS.
+Invoke-Check -Name 'accept raw replay (rv)' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\real_20261129_235014.txt') `
+    -Expect '12 PASS / \d+ SKIP' `
+    -ExpectWhat '12 PASS / N SKIP (core_e4 soft-core bridge)'
+
 # --- iverilog lint -----------------------------------------------------------
 $lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
 [void]$script:tempFiles.Add($lintVvp)

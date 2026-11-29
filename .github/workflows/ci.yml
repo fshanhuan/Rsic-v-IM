@@ -401,6 +401,46 @@ jobs:
           }
           Write-Host "$tb OK: $line"
 
+      # v2.3 Tier2: the soft-core bridge end to end -- a real RISC-V CPU runs
+      # prog.hex out of the IROM, publishes idx55/56/57/59 over MMIO, the PS
+      # window writes a frame and reads it back (and is refused while the CPU
+      # runs), the soft core compares ten features (mismatch=0 and !=0), and the
+      # loaded image publishes featver=0x46540001. 19 checks.
+      - name: tb_rv_prog (expect 19 pass / 0 fail)
+        if: hashFiles('sim/tb_rv_prog.sv') != '' && hashFiles('board/rv_bridge.sv') != '' && hashFiles('prog.hex') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_rv_prog'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          $srcs = @(
+            'sim\tb_rv_prog.sv',
+            'rtl\add.sv', 'rtl\ALU.sv', 'rtl\Branch_Predictor.sv', 'rtl\CSR.sv',
+            'rtl\Control.sv', 'rtl\Data_hazard.sv', 'rtl\DCache.sv', 'rtl\EXU.sv',
+            'rtl\ICache.sv', 'rtl\IDU.sv', 'rtl\IFU.sv', 'rtl\LSU.sv',
+            'rtl\MDU_pipelined.sv', 'rtl\myCPU.sv', 'rtl\para.sv', 'rtl\plic_lite.sv',
+            'rtl\clint.sv', 'rtl\Reg.sv', 'rtl\Reg_Stack.sv', 'rtl\RegisterFile.sv',
+            'rtl\soc_map.sv', 'rtl\WBU.sv',
+            'board\board_top.sv', 'board\rv_bridge.sv', 'board\rec_mmio.sv',
+            'board\axil_slave.sv', 'board\soc_bus.sv', 'board\sync_mem.sv',
+            'board\sync_mem_dp.sv', 'board\dram_shared.sv', 'board\reset_sync.sv',
+            'board\ps_ctrl.sv', 'board\uart_tx.sv', 'board\uart_rx.sv',
+            'board\trigger_unit.sv', 'board\awg_dds.sv', 'board\dac0832.sv',
+            'board\xadc_sampler.sv')
+          iverilog -g2012 -I rtl -o $exe @srcs
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 19 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 19 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
       # The summary is the audit trail: every gate either RAN or is reported as
       # an explicit SKIP with the missing files. A gate can never just vanish.
       - name: Summary
@@ -426,6 +466,7 @@ jobs:
             'tb_acq_engine'                               = @('sim/tb_acq_engine.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv')
             'tb_trig_gate'                                = @('sim/tb_trig_gate.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv', 'board/trigger_unit.sv')
             'tb_rec_mmio_cap'                             = @('sim/tb_rec_mmio_cap.sv', 'sim/acq_stub.sv', 'board/rec_mmio.sv', 'board/axil_slave.sv')
+            'tb_rv_prog'                                  = @('sim/tb_rv_prog.sv', 'board/rv_bridge.sv', 'prog.hex')
           }
 
           $lines = @('### CI gates', '')
