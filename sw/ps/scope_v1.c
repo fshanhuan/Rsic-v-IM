@@ -423,6 +423,23 @@ static u32 g_tx_bytes;            /*   4 B */
 static u32 g_host_fifo[HOST_FIFO_DEPTH];
 static u32 g_host_wp;
 static u32 g_host_rp;
+/* --- v2.4：给"取帧前排空陈旧样本"建的最小模型 ---------------------------
+ * 真板上采样器**一直在转**：排空把 FIFO 里那批旧样本丢掉以后，新配置的样本
+ * 立刻又填进来。host 上没有时间基、也没有"自动转换"，所以要在 firmware 开始
+ * 等新帧的那一拍显式补一帧，否则 frame_grab() 在 host 上永远只剩 0 点。
+ *   g_host_src       "当前输入波形"一帧的**码值**：每次 host_fifo_push() 追加，
+ *                    host_fifo_fill() 重新开始记（= 换了一路信号）
+ *   g_host_src_quiet 1 = 这次 push 不进 g_host_src（灌旧样本 / 回放时用）
+ *   g_host_arm       1 = 下一次"level == 0 的 ADC_ST 读"补一帧新样本（frame_grab
+ *                    在排空之后 arm；回放只发生一次，所以短帧仍然是短帧）
+ *   g_host_lvl_stuck 故障注入：ADC_ST 的 level 位恒 1（排空上限判据）
+ *   g_host_pops      ADC_CTL.POP 的写次数（排空上限判据的确定性观测口） */
+static u32 g_host_src[HOST_FIFO_DEPTH];
+static u32 g_host_src_n;
+static u32 g_host_src_quiet;
+static u32 g_host_arm;
+static u32 g_host_lvl_stuck;
+static u32 g_host_pops;
 /* 开机顺序断言用：记录"第一次 MMIO 访问"发生的那一刻已经打印了什么。 */
 static u32 g_mmio_ops;                  /*   4 B 假 MMIO 访问次数 */
 static u32 g_out_len_at_first_mmio;     /*   4 B 第一次 MMIO 时的 g_out_len */
@@ -454,7 +471,8 @@ static void host_st_refresh(void)
 
     g_mm[IDX_ADC_LVL] = lvl;
     g_mm[IDX_ADC_ST]  = (g_mm[IDX_ADC_ST] & ADC_ST_OVF)
-                      | ((lvl != 0U) ? ADC_ST_LEVEL : 0U)
+                      | (((lvl != 0U) || (g_host_lvl_stuck != 0U))
+                         ? ADC_ST_LEVEL : 0U)
                       | ((lvl >= HOST_FIFO_DEPTH) ? ADC_ST_FULL : 0U);
 }
 
@@ -468,6 +486,10 @@ static void host_fifo_push(u32 code)
     u32 raw = (code & SCOPE_ADC_MASK) << SCOPE_ADC_SHIFT;
     u32 was_empty = (host_level() == 0U) ? 1U : 0U;
 
+    /* v2.4：把这一帧的码值记成"当前输入波形"（回放用，见上面的状态注释） */
+    if ((g_host_src_quiet == 0U) && (g_host_src_n < HOST_FIFO_DEPTH)) {
+        g_host_src[g_host_src_n++] = code & SCOPE_ADC_MASK;
+    }
     g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
     g_mm[IDX_ADC_LAST] = raw;
     if (host_level() < HOST_FIFO_DEPTH) {
@@ -482,6 +504,17 @@ static void host_fifo_push(u32 code)
      * min=100 max=1023 —— 那个 1023 就是上一条锯齿的最后一点）。 */
     if (was_empty != 0U) { g_mm[IDX_ADC_DATA] = raw; }
     host_st_refresh();
+}
+
+/* 把"当前输入波形"按原值再 push 一遍（= 排空之后采样器续上的那一帧）。
+ * quiet 保证回放不会改变波形本身（否则第二帧会越回放越长）。 */
+static void host_src_replay(void)
+{
+    u32 i, quiet = g_host_src_quiet;
+
+    g_host_src_quiet = 1U;
+    for (i = 0U; i < g_host_src_n; i++) { host_fifo_push(g_host_src[i]); }
+    g_host_src_quiet = quiet;
 }
 
 static void host_adc_convert(void)
@@ -537,6 +570,20 @@ static inline u32 mmio_rd(u32 idx)
              | (g_host_hold ? IROM_ST_HELD : 0U)
              | (g_host_irom_err ? IROM_ST_ERR : 0U);
     }
+    /* v2.4：排空把 FIFO 清空以后，采样器"立刻用新配置续上一帧"。触发点就是
+     * 取帧路径 arm 之后**第一次读到 level==0 的 ADC_ST**（排空循环的收尾读 /
+     * fifo_drain 的等待读都会命中；只补一次，所以短帧仍然按短帧收工）。
+     * 返回的仍是回放**之前**的值：排空循环看到的是"空"，紧接着的 fifo_drain
+     * 看到的是"满"，两边都不受这次补数影响。 */
+    if (idx == IDX_ADC_ST) {
+        u32 v = g_mm[IDX_ADC_ST];
+
+        if ((g_host_arm != 0U) && ((v & ADC_ST_LEVEL) == 0U)) {
+            g_host_arm = 0U;
+            host_src_replay();
+        }
+        return v;
+    }
     return g_mm[idx & 63U];
 }
 
@@ -577,6 +624,7 @@ static inline void mmio_wr(u32 idx, u32 v)
     if (idx == IDX_ADC_CTL) {
         if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
         if ((v & ADC_CTL_POP) != 0U) {
+            g_host_pops++;                     /* v2.4：排空上限判据的观测口 */
             if (host_level() != 0U) {
                 /* 队头 = 最早写进去的那个。★ v2.0 修正：RTL 的 idx35 是**连续窥视
                  * 队头**，POP 之后队头要前进一格。旧假模型是"先取 fifo[rp] 再 rp++"，
@@ -625,15 +673,46 @@ static inline void mmio_wr(u32 idx, u32 v)
 }
 
 /* 测试驱动：先清空 FIFO，再跑 n 次"转换"（idx40 因此 +n）。
- * ★ 它**不是** POP：POP 只搬读指针，永远不产生样本/计数。 */
+ * ★ 它**不是** POP：POP 只搬读指针，永远不产生样本/计数。
+ * v2.4：这一批样本同时成为"当前输入波形"（g_host_src）—— 排空把它们丢掉以后，
+ * 采样器续上的就是同一路信号的下一个帧。 */
 static void host_fifo_fill(u32 n)
 {
     u32 i;
 
     g_host_rp = g_host_wp;                       /* 清空：level = 0（mem 不清，同 RTL） */
+    g_host_src_n = 0U;                           /* 换了一路信号：重新记 */
+    g_host_arm   = 0U;
     host_st_refresh();
     for (i = 0U; i < n; i++) { host_adc_convert(); }
 }
+
+/* 测试驱动（v2.4）：往假 FIFO 里灌 n 个"旧配置"样本，**不**记进 g_host_src。
+ * 这就是真板的陈旧帧：FIFO 写满就停写，改完配置后先读到的还是这一批。 */
+static void host_fifo_preload_stale(u32 n, u32 code)
+{
+    u32 i, quiet = g_host_src_quiet;
+
+    g_host_src_quiet = 1U;
+    g_host_rp = g_host_wp;                       /* 只留这一批旧样本 */
+    g_host_arm = 0U;
+    host_st_refresh();
+    for (i = 0U; i < n; i++) { host_fifo_push(code); }
+    g_host_src_quiet = quiet;
+}
+
+/* 测试驱动（v2.4）：设定"改配置之后采样器会出的新样本"（一帧 n 点，全 code）。 */
+static void host_src_fill(u32 code, u32 n)
+{
+    u32 i;
+
+    if (n > HOST_FIFO_DEPTH) { n = HOST_FIFO_DEPTH; }
+    for (i = 0U; i < n; i++) { g_host_src[i] = code & SCOPE_ADC_MASK; }
+    g_host_src_n = n;
+}
+
+/* 测试驱动（v2.4）：frame_grab() 排空完陈旧样本后调它，告诉假模型"该续帧了"。 */
+static void host_frame_arm(void) { g_host_arm = 1U; }
 
 static void host_out(char c)
 {
@@ -1683,10 +1762,38 @@ static void alm_frame_scan(const u16 *s, u32 n)
     }
 }
 
+/* ---- v2.4：取测量帧前丢掉 FIFO 里**已经攒着**的陈旧样本 -------------------
+ * 为什么会有陈旧样本：xadc_sampler 的写使能带 `!full` 闸门 ⇒ 没人取数的这段时间
+ * FIFO 写满就**停写**，里面躺着的就是**改配置之前**那 1024 个样本。直接
+ * fifo_drain() 读到的就是它们（真板三次实证：DAC 0→128 后的 MEAS 还是 DAC 0 的
+ * 电平、AWG 之后 PRE 4 的首帧是上一种状态的平线、LVL 改窗后的 MEAS 扫到上一帧
+ * ⇒ alm 不更新）。
+ * 纪律（每一条都有判据钉着，别改）：
+ *   · 只写 ADC_CTL 的 POP 位，'en/blk/clr_ovf' 一律不动 —— 用 adc_ctl_word()，
+ *     它会把 g_blk 的 bit3 带上（块模式下一个 POP 也能把 blk 清掉）；
+ *   · 绝不用 GCTL.RESET 清 FIFO：它清 sample_cnt/frame_cnt，而 STAT 的 cnt=、
+ *     cnt64l（#101 断言 cnt64l == cnt）和 fshw 测量窗口全挂在 idx40 上；
+ *   · 不 clr_ovf：`st0`（见 frame_grab）读到的"上一帧之后攒下的溢出"是 pst 的
+ *     唯一来源，排空只是把样本丢掉。
+ * 边界：FIFO 深 1024，正常最多弹 1024 次；上限 SCOPE_STALE_GUARD（2 倍深度）。
+ * 到上限就收工，交给 fifo_drain 按原逻辑判短帧 —— 坏位流（level 恒 1）下有界、
+ * 结果确定，不会挂死。 */
+static void fifo_flush_stale(void)
+{
+    u32 tries;
+
+    for (tries = 0U; tries < SCOPE_STALE_GUARD; tries++) {
+        if ((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) == 0U) { return; }
+        mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));  /* 只弹，不动 en/blk/clr_ovf */
+    }
+}
+
 /* ---- 取一帧：CAP/PRE/PROD/MEAS/FFT **唯一**的取数入口 -------------------
- * 除了 adc_prepare + fifo_drain，还顺手做完 v2.0 的三件观察（顺序有意义）：
+ * 除了 adc_prepare + 排空陈旧样本 + fifo_drain，还顺手做完 v2.0 的三件观察
+ * （顺序有意义）：
  *   ① st0 = 进帧前的 ADC_ST：adc_prepare() 的 clr_ovf 会把 ovf 清掉，所以
- *      "上一帧之后攒下的溢出"**只能**在这之前读到；
+ *      "上一帧之后攒下的溢出"**只能**在这之前读到 —— 必须在 fifo_flush_stale()
+ *      之前，排空只丢样本、不碰 ovf；
  *   ② 抽完之后再读一次 st1："抽的过程中又溢出"；
  *   ①||② 任一置位 ⇒ pst++（保护态：这一帧的样本连续性不可信）。
  *   ③ 观察 idx40（cnt64h）+ 扫越界（alm/almn）。
@@ -1697,6 +1804,10 @@ static u32 frame_grab(u32 want)
 
     st0 = mmio_rd(IDX_ADC_ST);
     adc_prepare();
+    fifo_flush_stale();                  /* v2.4：先丢掉改配置前攒下的旧样本 */
+#ifdef SCOPE_HOST_TEST
+    host_frame_arm();                    /* 假模型没有时间基：排空后补一帧当前波形 */
+#endif
     n   = fifo_drain(want, g_samp);
     st1 = mmio_rd(IDX_ADC_ST);
 
@@ -5183,6 +5294,66 @@ int main(void)
         hsend("MEAS");
         bad += hcheck("MEAS hw_fail on dead cnt", g_last_rc == (u32)ERR_HW);
         g_mm[IDX_ADC_CNT] = 0U;
+
+        /* ---- (6b) v2.4：取测量帧前必须排空 FIFO 里已攒着的**陈旧样本** ----
+         * 真板三次实证：改完配置后第一次 MEAS/CAP/PRE 拿到的是**改之前**那一帧
+         * （FIFO 写满就停写，没人取数就一直躺着旧 1024 点）。假模型照抄这个场景：
+         *   1) 先灌 1024 个"旧配置"样本（全 100）；
+         *   2) 再把"改配置之后采样器会出的波形"设成全 900；
+         *   3) MEAS 必须报 900 —— 不排空的话这里一定是 100。
+         * 顺带钉住三条口径：排空只写 ADC_CTL.POP（不动 en/blk/clr_ovf）、
+         * 不用 GCTL.RESET（sample_cnt 不被清 0）、st0 在排空之前读（pst 照数）。 */
+        {
+            u32 p0 = g_pst, pst = 0U, pops0, cnt0;
+
+            host_fifo_fill(0U);
+            host_fifo_preload_stale(1024U, 100U);    /* 旧帧：全 100 */
+            host_src_fill(900U, 1024U);              /* 改配置之后：全 900 */
+            g_mm[IDX_ADC_ST] |= ADC_ST_OVF;          /* 上一帧之后攒下的溢出 */
+            cnt0  = g_mm[IDX_ADC_CNT];
+            pops0 = g_host_pops;
+            hsend("MEAS");
+            bad += hcheck("stale frame flushed before MEAS (900, not 100)",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, "# MEAS min=900 max=900 vpp=0 mean=900 cnt=1024")
+                              != NULL));
+            bad += hcheck("stale flush = 1024 pops + 1024 fresh drained",
+                          (g_host_pops - pops0) == 2048U);
+            bad += hcheck("stale flush leaves ADC_CTL a pure POP (no clr_ovf/en/blk)",
+                          ((g_mm[IDX_ADC_CTL]
+                            & (ADC_CTL_EN | ADC_CTL_CLR_OVF | ADC_CTL_BLK(1))) == 0U)
+                          && ((g_mm[IDX_ADC_CTL] & ADC_CTL_POP) != 0U));
+            bad += hcheck("stale flush keeps sample_cnt (no GCTL.RESET)",
+                          (g_mm[IDX_ADC_CNT] == (cnt0 + 1024U))
+                          && (g_mm[IDX_ADC_CNT] != 0U));
+            hsend("STAT");
+            (void)hfield(" pst=", &pst);
+            bad += hcheck("st0 before flush: pst counts the pre-flush ovf",
+                          pst == (p0 + 1U));
+            g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF;
+        }
+
+        /* ---- (6c) 排空的上限：level 恒 1 时必须**有界**退出（不许挂死） ----
+         * 坏位流/仿真模型让 ADC_ST.level 永远为 1。假模型把 level 位钉死，直接
+         * 数 POP 写次数：必须正好等于 SCOPE_STALE_GUARD（= 2 × 1024），然后收工，
+         * 剩下的交给 fifo_drain —— 结果确定（idx35 停在最后一个样本 100）。 */
+        {
+            u32 pops0 = g_host_pops;
+
+            host_fifo_fill(0U);
+            host_fifo_preload_stale(1024U, 100U);
+            g_host_lvl_stuck = 1U;
+            fifo_flush_stale();                      /* 直接测这个函数 */
+            bad += hcheck("stale flush bounded at SCOPE_STALE_GUARD pops",
+                          (g_host_pops - pops0) == SCOPE_STALE_GUARD);
+            hsend("MEAS");                           /* 必须**返回**、且结果确定 */
+            bad += hcheck("stuck level: MEAS still returns a deterministic frame",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, "# MEAS min=100 max=100 vpp=0 mean=100 cnt=1024")
+                              != NULL));
+            g_host_lvl_stuck = 0U;
+            host_fifo_fill(0U);                      /* 还原：空 FIFO / 清 arm */
+        }
 
         /* ---- (7) FFT：已知 bin 的正弦（bin 64 @ N=1024）---- */
         {

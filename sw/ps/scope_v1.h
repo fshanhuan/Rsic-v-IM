@@ -466,6 +466,11 @@ typedef signed long long   s64;
 #define SCOPE_LINE_MAX    64U       /* 一条命令 ≤64 字节，含 '\n'（SPEC §3） */
 #define SCOPE_ARG_MAX     6         /* 一条命令最多几个参数 */
 #define SCOPE_FIFO_GUARD  200000UL  /* 等"FIFO 有数据"的上限，超时=取完了 */
+/* v2.4：取测量帧前排空"陈旧样本"的循环上限 = 2 × FIFO 深度
+ * （board/xadc_sampler.sv 的 FIFO_AW=10 ⇒ 1024）。正常最多弹 1024 次，2 倍留
+ * 余量；坏位流/假模型让 ADC_ST.level 恒 1 时也有界退出 —— 排空不是死循环，
+ * 剩下的交给 fifo_drain 按原逻辑收工。 */
+#define SCOPE_STALE_GUARD 2048U
 #define SCOPE_HINT_MS     5000U     /* 邮箱空时的提示间隔 */
 #define SCOPE_HINT_FIRST  2000U     /* 开机后第一次提示 */
 #define SCOPE_LOOPS_PER_MS 60UL     /* 时基兜底：667 MHz 下约 1 ms 的循环数 */
