@@ -81,13 +81,13 @@
 
 ---
 
-## 3. 命令集（v1 **16 条** → v2.0 **18 条** → v2.1 **19 条**；增补契约见 `docs/SPEC_v2_增量.md` §2）
+## 3. 命令集（v1 **16 条** → v2.0 **18 条** → v2.1 **19 条** → v2.2 **21 条**；增补契约见 `docs/SPEC_v2_增量.md` §2）
 
 格式：`<CMD> [args]`，ASCII，`\n` 结尾，**≤64 字节**。回复以 `# ` 开头；出错 `# ERR <code> <msg>`。
 
 | 命令 | 语义 | 回复示例 |
 |---|---|---|
-| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（v2.1：19 条 + 3 别名） |
+| `HELP` | 命令表自文档化 | `# HELP ...` 每行一条（v2.2：21 条 + 3 别名） |
 | `VER` | 三件套配对 | `# VER fw=0.1.0 bit=b0 xdc=v1` |
 | `STAT` | 全部状态 | `# STAT fclk=36111110 fshw=115740 fs=115740 rate=1 ns=1024 ch=0 trg=0 lvl=2048 cnt=... ovf=0 run=1 env=0 fmt=0 dbg=0x.../... duty=0 gap=0 alm=0 almn=0 pst=0 cnt64h=0 cnt64l=... blk=0` |
 | `PLCHK` | PL 与采集链自检（2026-11-29 新增） | `# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=... st=0x... lvl=...`；失败 `# ERR 500 pl_not_ready id=0x...` |
@@ -107,10 +107,12 @@
 | `AWG <hz> [amp] [off] [shape]`（`AWG 0` 关） | 硬件波形发生器（v2.1：`idx22`/`idx51` 已译码；shape = 0/1/2/3 或 sin/tri/sq/saw） | `# OK AWG hz=1000 f=1000 div=15 inc=0x0232e872 shape=1 amp=128 off=128 mode=fine` / `# OK AWG off` |
 | `BODE [points]` | 扫频幅频/相频（4..16 点，缺省 12；v2.1，依赖 AWG）；`a=` 为**时域峰峰值**（12 位码），`re/im` 为 128 点 FFT | 三行：`# BODE n=12 f=100,…,19953 a=…` / `# BODE re=… im=…` / `# BODE done=1` |
 
-> 计数口径：命令表 **v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条**（`= 固件 CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
+> 计数口径：命令表 **v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条，v2.2 = 21 条**
+> （`= 固件 CMDS[]` 的正式命令数，`HELP` 逐条打出来）。
 > v2.0 在 **`CAP` 之后**追加 `MEAS`（第 17 条）与 `FFT`（第 18 条）；v2.1 在**末尾**追加
-> `BODE`（第 19 条，紧跟 `AWG`）。契约目标是 **21 条**（`docs/SPEC_v2_增量.md` §2：
-> 16 + MEAS/FFT/BODE/RVLOAD/FEATX），所以**还差 `RVLOAD`/`FEATX` 两条**（21 − 2 = 19）。
+> `BODE`（第 19 条，紧跟 `AWG`）；v2.2 追加 `RVLOAD`（第 20 条）与 `FEATX`（第 21 条），
+> **契约上限 21 条已满**（`docs/SPEC_v2_增量.md` §2）。v2.2 只改语义、不加命令：
+> `CH` 从"只写影子"变成**真的切通道**并回读自证；`STAT` 尾部追加 `rv/plseq/featver` 与 `pux/puxe/puxr`。
 > v1 的 16 条**名字、顺序、参数、回包原文一个都没动**；条数/字段的权威契约是
 > `docs/SPEC_v2_增量.md`（§2 命令、§1 STAT 尾字段），字节级细节见 `docs/协议_v1.md` §2.5。
 > `STOP` / `EDGE` / `FMT` 是 `ALIASES[]` 里的**别名**（分派到 `PROD` / `TRG` / `ENV`），
@@ -133,7 +135,8 @@
 
 **v1 不允许**出现的命令：`THD` `CAL` `AUTOCAL` `WIFI` `SD*` `RVLOAD`（第二轮其他阶段再加）。
 **v2.1 白名单**：`MEAS`/`FFT`（v2.0）与 `BODE`（v2.1）已解禁；`AWG` 从"回 501"改为真实现。
-其余仍不允许（`RVLOAD`/`FEATX` 还没做 ⇒ 命令表 19 条，契约目标 21 条）。
+**v2.2**：`RVLOAD`/`FEATX` 已落地 ⇒ 命令表 **21 条 = 契约上限**，不再有"待加命令"；
+仍不允许的只剩黑名单那一族（`THD` `CAL` `AUTOCAL` `WIFI` `SD*`）。
 
 ---
 
