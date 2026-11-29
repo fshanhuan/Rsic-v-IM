@@ -16,7 +16,7 @@
  *   0x94 / idx37  ADC 深度        RO  FIFO 里现成的样本数
  *   0x98 / idx38  ADC 控制        WO  bit0 en bit1 clr_ovf bit2 pop（无读回）
  *   0x9C / idx39  ADC 通道        WO  {ch1_en, ch1[6:0], ch0[6:0]}（无读回，H5）
- *   0xA0 / idx40  ADC 样本计数    RO  32 位，10.3 h 回绕
+ *   0xA0 / idx40  ADC 计数        RO  32 位，≈10.25 h 回绕 @116,424 Sa/s
  *   0xA4 / idx41  ADC 最新值      RO  {16'b0, adc_last}
  *   0xAC / idx43  触发阈值        WO  16 位（无读回）
  *   0xB0 / idx44  触发控制        WO  bit0 en bit1 clear bit3:2 mode
