@@ -18,6 +18,8 @@
   python tools/scope_serial.py --sim --ns 256 --shape triangle
   python tools/scope_serial.py --port COM13 --transport serial
   python tools/scope_serial.py --sim --headless --frames 200 --out artifacts/cap.csv
+  python tools/scope_serial.py --headless --in artifacts/logs/cap_X.bin \
+         --csv artifacts/demo/scope_gui.csv --png artifacts/demo/scope_gui.png
 """
 
 import argparse
@@ -39,7 +41,8 @@ TOOL_NAME = "scope_serial.py"
 TOOL_VER = "0.1.0"
 
 FS_HW = protocol.FS_HW          # 115740 Hz = fclk/312（H1，写死带注释）
-FCLK = protocol.FCLK            # 36,111,110 Hz（H1）
+FCLK = protocol.FCLK            # 36,111,110 Hz（H1 名义值；真板实测 36,324,338）
+FS_DIV = 312                    # fs = fclk/312（4×3×26，SPEC H1）；导出注释里反推 fclk 用
 
 SHAPES = ("sine", "triangle", "square", "noise")
 
@@ -550,8 +553,12 @@ def write_csv(path, frames, meta=None, fs=FS_HW):
     lines.append("# %s v%s CSV 导出" % (TOOL_NAME, TOOL_VER))
     lines.append("# exported_at=%s" % iso_now())
     lines.append("# source=%s" % meta.get("source", "?"))
+    # ★ fclk 也要优先用**实测值**：真板 `STAT` 报的是实测 fclk（2026-11-29 起），
+    #   `FCLK` 只是兜底常量（36,111,110）。以前这里固定打常量，会出现
+    #   "fclk=36111110 但 fs=116424"这种自相矛盾的行（116424×312=36,324,288）。
     lines.append("# fclk=%d fs=%d rate=%s ns=%s ch=%s env=%s"
-                 % (meta.get("fclk", FCLK), meta.get("fs", fs),
+                 % (meta.get("fclk") or (int(fs) * FS_DIV if fs else FCLK),
+                    meta.get("fs", fs),
                     meta.get("rate", 1), meta.get("ns", frames[-1]["ns"]),
                     meta.get("ch", 0), 1 if any_env else 0))
     lines.append("# trigger=%s edge=%s level=%s pre=%s"
@@ -704,6 +711,89 @@ def headless_capture(args):
              model.fs, model.bad_frames, fmt))
     print("[headless] CSV -> %s（%d 行数据）" % (out, rows))
     return 0 if (len(captured) == target and model.bad_frames == 0) else 1
+
+
+def headless_from_capture(args):
+    """`--headless --in <cap>`：把真板抓包灌进上位机自己的解析链，再导 CSV/PNG。
+
+    分工（为什么不整条都复用）：
+      * **解析**本来就是纯标准库（protocol.StreamDecoder -> ScopeModel），
+        界面上那条"串口字节 -> 帧"的路和这里**是同一段代码**，所以
+        `model.feed(cap.data)` 能证明"上位机吃得下真板帧"。
+      * **导出**直接调界面"导出"按钮用的 write_csv()，CSV 格式与界面上手点
+        出来的完全一致。
+      * **渲染**拿不出来：波形面板是 pyqtgraph/Qt 的，没有 Qt 就没有绘图路径
+        （本模块顶层不许 import Qt，否则 --selftest 就废了）。所以 PNG 交给
+        tools/plot_capture.py 的 Pillow 渲染器，喂给它的是**已经过
+        ScopeModel 的帧**——PNG 只是证据，解析链才是被证明的那一段。
+    """
+    import plot_capture      # 同目录；无 Qt/无硬件依赖，顶层只 import accept
+
+    try:
+        cap = plot_capture.load_capture(args.in_path)
+    except plot_capture.CaptureError as exc:
+        print("[headless] %s" % exc, file=sys.stderr)
+        return 2
+    fs = args.fs
+    if "fshw" in cap.facts and args.fs == FS_HW:
+        # 没显式 --fs 时用抓包里 banner/STAT 的实测 fshw，别把旧常量 115740
+        # 写进真板 CSV 的 t_us 列（2026-11-29 实测 116424，差 0.6%）。
+        fs = cap.facts["fshw"]
+    model = ScopeModel(fs=fs)
+    target = max(1, int(args.frames))
+    frames = []
+    step = 997               # 怪异的切片边界：顺便验证跨块拼帧（和 --selftest 同套路）
+    for i in range(0, len(cap.data), step):
+        frames.extend(model.feed(cap.data[i:i + step]))
+        if len(frames) >= target:
+            break
+    frames = [f for f in frames[:target] if f.get("values")]
+
+    if not frames:
+        print("[headless] 抓包里没有解出任何帧（bad_frames=%d bad_crc=%d）"
+              % (model.bad_frames, model.bad_crc))
+        return 1
+
+    n_csv = sum(1 for f in frames if f.get("source") == "csv")
+    print("[headless] %s -> %d 帧（ns=%d fs=%d bad_frames=%d bad_crc=%d gaps=%d；"
+          "CSV 档文本行 %d 帧 / A5 5A 二进制 %d 帧）"
+          % (os.path.basename(cap.path), len(frames), model.ns, fs,
+             model.bad_frames, model.bad_crc, model.seq_gaps,
+             n_csv, len(frames) - n_csv))
+
+    meta = {
+        "source": "capture:%s" % os.path.basename(cap.path),
+        "fs": fs, "rate": 1, "ns": model.ns, "ch": model.ch,
+        "trigger": 1, "edge": "R", "level": model.level, "pre": args.pre,
+        "bad_frames": model.bad_frames,
+    }
+    csv_path = args.csv_path or args.out
+    if csv_path is None:
+        ensure_dir(args.out_dir)
+        csv_path = os.path.join(args.out_dir, "scope_capture_%s.csv" % timestamp())
+    rows, fmt = write_csv(csv_path, frames, meta, fs=fs)
+    print("[headless] CSV -> %s（%d 行，fmt=%s，write_csv()）" % (csv_path, rows, fmt))
+
+    if args.png_path:
+        series = [plot_capture.Series.from_values(
+            f["seq"], f["ns"], f["ch"], int(f.get("flags", 0)), f["values"])
+            for f in frames]
+        footer = [
+            "frames: %d from %s via ScopeModel.feed() (protocol.StreamDecoder)"
+            % (len(frames), os.path.basename(cap.path)),
+            "mix   : %d CSV-mode text frame(s) / %d A5 5A binary frame(s)"
+            % (n_csv, len(frames) - n_csv),
+            "csv   : %s (%d rows, scope_serial.write_csv)"
+            % (os.path.basename(csv_path), rows),
+        ]
+        w, h = plot_capture.render_png(
+            args.png_path, series,
+            title="EES-331 via scope_serial.py --headless --in: %s"
+            % os.path.basename(cap.path),
+            footer=footer)
+        print("[headless] PNG -> %s（%d x %d px，plot_capture.render_png）"
+              % (args.png_path, w, h))
+    return 0
 
 
 # ---- 自测（无 Qt、无硬件） --------------------------------------------------
@@ -1323,6 +1413,13 @@ def parse_args(argv=None):
     act.add_argument("--headless", action="store_true", help="不开界面跑 N 帧并导 CSV")
     act.add_argument("--frames", type=int, default=200, help="headless 抓取帧数")
     act.add_argument("--out", default=None, help="headless 输出 CSV 路径")
+    act.add_argument("--in", dest="in_path", default=None, metavar="CAPTURE",
+                     help="headless 的输入改用真板抓包（cap_*.bin/.txt，"
+                          "tools/capture.py 的产物），隐含 --headless")
+    act.add_argument("--csv", dest="csv_path", default=None, metavar="OUT.CSV",
+                     help="--in 模式的 CSV 路径（同 --out；走 write_csv()）")
+    act.add_argument("--png", dest="png_path", default=None, metavar="OUT.PNG",
+                     help="--in 模式额外出一张 PNG（交给 tools/plot_capture.py 画）")
     return p.parse_args(argv)
 
 
@@ -1332,11 +1429,22 @@ def main(argv=None):
     if args.sim and args.port:
         print("--sim 和 --port 只能二选一", file=sys.stderr)
         return 2
+    if args.in_path and (args.sim or args.port):
+        print("--in 与 --sim/--port 只能二选一", file=sys.stderr)
+        return 2
     if args.selftest:
         return selftest(args)
+    if args.in_path:
+        args.headless = True       # --in 本身就是"不开界面对着一份抓包跑"
     if args.headless:
+        if args.in_path:
+            try:
+                return headless_from_capture(args)
+            except GuiUnavailable as exc:
+                print("\n[数据源不可用] %s\n" % exc, file=sys.stderr)
+                return 2
         if not args.sim and not args.port:
-            print("--headless 需要 --sim 或 --port", file=sys.stderr)
+            print("--headless 需要 --sim / --port / --in", file=sys.stderr)
             return 2
         try:
             return headless_capture(args)
