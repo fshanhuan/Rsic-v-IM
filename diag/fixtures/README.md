@@ -60,6 +60,33 @@
 > 分别断言（A: `8 PASS` + ids `0,3,7,8,10`；B: `10 PASS` + ids 追加 `102,103`），
 > 这样"新判据悄悄变成 FAIL"会红。
 
+## real_20261129_181716.{bin,txt}
+
+- 抓取时间：2026-11-29 18:17:16（`python tools/capture.py --cap 12`）
+- 位流：`core_c4`（尚未含 DAC/AWG——那是另一版）；固件：**v2.0**
+- 下发命令：`PLCHK, STAT, MEAS, FFT, LVL 2559 4, CAP, STAT, PRE 4, STAT, LVL 2048, STAT`
+- 它专为 **v2.0 的六个新判据** 造的：先空跑一次 STAT（duty=0/pst=0），
+  再 `MEAS`/`FFT`，然后把电平调进噪声带（`LVL 2559 4`）并出一帧让 `alm` 触发，
+  `PRE 4` 连续出帧把 `duty` 顶到 99%，最后 `LVL 2048` 重装把 `alm` 清回 0。
+
+复现（`9 PASS / 110 SKIP / 0 FAIL`）：
+
+```
+<python> diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_181716.txt
+```
+
+| 判据 | 结论 | 证据 |
+|---|---|---|
+| #5 `STAT` 有 duty=/gap= | PASS | 四行 STAT 的 `duty=0/0/99/99`、`gap=0/0/1/1` |
+| #9 连续出帧占空比 ≥50% | PASS | `PRE 4` 期间 `duty=99` |
+| #16 越界触发报警 | PASS | `lvl=2559` 后 `alm=1 almn=3654` |
+| #17 报警可关闭 | PASS | `LVL 2048` 重装后 `alm=0 almn=0` |
+| #18 安全态计数（粘滞） | PASS | `pst` 0→2→6→6（单调不减，重装也清不掉） |
+| #101 `cnt64l == cnt` | PASS | 四行 STAT 全部逐位相等 |
+
+> 这份夹具**不能**用来判 #7/#8/#10（没有二进制帧：全程 FMT 0 CSV 且没有 `PROD 1`），
+> 那三条由夹具 A/B 覆盖。三份夹具各自覆盖不同能力，这是故意的。
+
 ## 换一份抓包要注意
 
 1. `.bin` 与 `.txt` 必须**同名**（`accept.py` 用 `.txt` 找 `.bin`，或直接用 `.bin`）。

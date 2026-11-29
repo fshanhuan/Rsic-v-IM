@@ -263,6 +263,44 @@ jobs:
           }
           Write-Host "P1 fixture gate OK: 10 PASS / $skip SKIP / 0 FAIL, ids = $got, v1native = 2 PASS"
 
+      - name: "gate: accept.py --transport raw on the v2.0 firmware capture"
+        if: hashFiles('diag/accept.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          # Third real capture: v2.0 firmware (STAT duty/gap/alm/almn/pst/
+          # cnt64h/cnt64l, MEAS, FFT). It must light up the six archive
+          # criteria that v1 could not judge: #5 #9 #16 #17 #18 #101.
+          $bin = 'diag\fixtures\real_20261129_181716.bin'
+          $txt = 'diag\fixtures\real_20261129_181716.txt'
+          foreach ($f in @($bin, $txt)) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "fixture missing: $f" }
+            $n = (Get-Item -LiteralPath $f).Length
+            if ($n -le 20000) { throw "fixture $f is $n bytes, expected more than 20000" }
+            Write-Host "fixture $f OK ($n bytes)"
+          }
+          $env:PYTHONIOENCODING = 'utf-8'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $out = python diag/accept.py --transport raw --replay-file diag/fixtures/real_20261129_181716.txt 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "accept.py --transport raw (v2 fixture) exited $rc (expected 0)" }
+          $flat = ($out | ForEach-Object { "$_" }) -join "`n"
+          if ($flat -notmatch '合计\s+9\s+(?<skip>\d+)\s+0\s+SKIP') {
+            throw "v2 fixture: missing '合计 9 <skip> 0 SKIP' (PASS=9, FAIL=0)"
+          }
+          $skip = $Matches['skip']
+          $ids = @($out | ForEach-Object {
+            if ("$_" -match '\[PASS\]\s*#(\d+)') { $Matches[1] }
+          } | Sort-Object { [int]$_ } -Unique)
+          $got = ($ids -join ',')
+          $want = '0,3,5,9,16,17,18,101'
+          if ($got -ne $want) {
+            Write-Host "::error::v2 fixture gate: PASS criterion id set is [$got], expected [$want]"
+            exit 1
+          }
+          Write-Host "v2 fixture gate OK: 9 PASS / $skip SKIP / 0 FAIL, ids = $got"
+
       - name: Install Icarus Verilog
         if: hashFiles('board/rec_mmio.sv') != '' || hashFiles('sim/tb_axil_slave_ps.sv') != '' || hashFiles('sim/tb_acq_engine.sv') != '' || hashFiles('sim/tb_trig_gate.sv') != '' || hashFiles('sim/tb_rec_mmio_cap.sv') != ''
         continue-on-error: false
