@@ -312,6 +312,16 @@ Invoke-Check -Name 'accept raw replay (rv)' -Exe $python.Path -SkipReason $pytho
     -Expect '12 PASS / \d+ SKIP' `
     -ExpectWhat '12 PASS / N SKIP (core_e4 soft-core bridge)'
 
+# v0.2.0 stale-frame regression: this capture was taken with NO extra MEAS before
+# the PRE 4 groups, so it only scores 11 PASS if frame_grab really flushes the
+# stale samples itself (the same script scored 10 PASS with one bogus flat frame
+# before the fix).  It is the hardware proof of `fifo_flush_stale()`.
+Invoke-Check -Name 'accept raw replay (fresh)' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\real_20261130_003117.txt') `
+    -Expect '11 PASS / \d+ SKIP' `
+    -ExpectWhat '11 PASS / N SKIP (no MEAS workaround: proves the stale flush)'
+
 # --- iverilog lint -----------------------------------------------------------
 $lintVvp = Join-Path $env:TEMP 'offline_gate_lint_rec_mmio.vvp'
 [void]$script:tempFiles.Add($lintVvp)
