@@ -203,6 +203,11 @@ def main(argv=None):
                         help="capture seconds after xsdb exits (default: %(default)s)")
     parser.add_argument("--cmds", default=DEFAULT_CMDS,
                         help="comma-separated commands staged in OCM (default: %(default)s)")
+    parser.add_argument("--ps7", default=DEFAULT_PS7,
+                        help="ps7_init Tcl to source (default: %(default)s). A build with a "
+                             "different PS7 configuration (e.g. PS UART0 on EMIO) writes its own "
+                             "ps7_init.tcl next to the XPR; pass that one instead of editing the "
+                             "shared copy, so the older bitstreams keep their known-good init")
     parser.add_argument("--xsdb", default=os.environ.get("XSDB") or DEFAULT_XSDB,
                         help="xsdb.bat path, or set the XSDB environment variable "
                              "(default: %(default)s)")
@@ -216,7 +221,7 @@ def main(argv=None):
 
     bit = repo_path(args.bit)
     elf = repo_path(args.elf)
-    ps7 = repo_path(DEFAULT_PS7)
+    ps7 = repo_path(args.ps7)
     xsdb = repo_path(args.xsdb)
     cmds = [] if args.no_script else parse_cmds(args.cmds)
     for cmd in cmds:

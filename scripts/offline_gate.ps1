@@ -381,6 +381,14 @@ Invoke-Sim -Name 'tb_rec_mmio_cap' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_rec_mmio_cap.sv', 'sim\acq_stub.sv', 'board\rec_mmio.sv',
                'board\axil_slave.sv')
+# The XADC DRP write channel (v3.0, three channels) sits in the SAME FSM as the
+# 312-cycle result read.  The design claim is "reads win, writes only in S_IDLE",
+# and if that claim is ever false the sampler silently loses conversion slots --
+# fshw would drift and NOTHING on the board would explain it.  tb_awg only covers
+# the read FSM, so this bench is the one that proves the two coexist.
+Invoke-Sim -Name 'tb_xadc_cfg' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_xadc_cfg.sv', 'board\rec_mmio.sv', 'board\xadc_sampler.sv')
 
 # --- ARM firmware syntax -----------------------------------------------------
 Invoke-Check -Name 'arm fw syntax' -Exe $armGcc.Path -SkipReason $armSkip `
