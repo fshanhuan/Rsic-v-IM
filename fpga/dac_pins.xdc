@@ -112,6 +112,74 @@ set_property -dict {PACKAGE_PIN F17 IOSTANDARD LVCMOS33 PULLTYPE PULLDOWN SLEW S
 #   端口名是从 `soc_min_wrapper.v` 读出来的、**必然存在**，所以直接 set_property。
 set_property -dict {PACKAGE_PIN A18 IOSTANDARD LVCMOS33} [get_ports Vaux11_0_v_p]
 set_property -dict {PACKAGE_PIN A19 IOSTANDARD LVCMOS33} [get_ports Vaux11_0_v_n]
+
+# =============================================================================
+# v3.1（2026-11-30）：PS UART0(EMIO) → J8 的 PL_RS232，A16 = RX / A17 = TX
+# -----------------------------------------------------------------------------
+# 这两根脚属于 `-srcset core` 的 BD 端口 pl_uart_rx / pl_uart_tx
+# （fpga/build_min.tcl §5.6d：PS7 的 UART0_RX/UART0_TX 走 EMIO）。
+# 用途：板上 J8 有 CP2103（VID_10C4）USB-TTL 桥，它的 UART 侧就接在这两根脚上；
+# 用户已把 J8 跳线拨到 PL 侧 ⇒ 插 USB 后 PC 上应出现**第二个 COM 口**，
+# 固件在那里收命令、并把回包镜像回去（COM13 仍是同一个 UART1 控制台）。
+#
+# ★ 方向依据（三方一致，不是猜的）：
+#   1) `v9_board_boot.xdc:129`  `PACKAGE_PIN A16 ... [get_ports uart_rx]`
+#      `v9_board_boot.xdc:149`  `PACKAGE_PIN A17 ... [get_ports uart_tx]`
+#      —— 那份 xdc 是上板跑通过的（RISC-V console = COM9）；
+#   2) `board/board_top.sv:141` 注释原文："串口发送：接板上 J8-2 (PL_RS232_TX,
+#      引脚 A17)" ⇒ **A17 是 FPGA 发**；
+#   3) 手册 §27 的 J8 表（docs/_legacy_11-22/串口与console.md:96-103）：
+#      J8-1 = PL_RS232_**RX** 方向 **IN**  → A16（FPGA 收）
+#      J8-2 = PL_RS232_**TX** 方向 **OUT** → A17（FPGA 发）
+#      ★ 坑：手册里的 "RX/TX" 是**站在电脑/桥那侧**说的？不是 —— 表里明确写了
+#        方向列（IN/OUT 相对 FPGA），而且上面第 2 条是同一块板上的实测用法。
+#   ⇒ pl_uart_rx（input）→ A16、pl_uart_tx（output）→ A17。
+#     如果真板验出"发不出去"，第一个要怀疑的是这里把 RX/TX 当成了"模块视角"，
+#     那就把这两行对调再试 —— 但改之前先看 J8 丝印，别凭感觉。
+#
+# ★ 必须写 IOSTANDARD LVCMOS33：A16/A17 与 13 根 DAC 脚**同在 bank 35**，
+#   引脚名 IO_L9P/N_T1_DQS_AD3P/N_35（docs/档案再挖_第二回.md:62）。漏写会被
+#   Vivado 落默认 LVCMOS18 ⇒ `Place 30-372 / 30-374`（bank 35 的 VCCO 记两套账）。
+#   §2.7 第 3 条踩过；core_e1 就是死在 BIVC-1 上。
+# ★ 这里**不加** PULLTYPE/SLEW/DRIVE：串口是双向、常态驱动的推挽信号，
+#   加弱上拉只会和 CP2103 的驱动打架那几十毫秒；板子配置完成前悬空也无害
+#   （UART 空闲态是高，CP2103 的 TX 侧自己会保持高）。
+# ★ 也不要加存在性保护（`if {[llength [get_ports -quiet X]]}`）：
+#   解析阶段端口还没 elaborate，保护会把整条约束跳过 ⇒ 端口落默认 LVCMOS18，
+#   反而制造 Place 30-372（§2.7 第 7 条）。
+# =============================================================================
+set_property -dict {PACKAGE_PIN A16 IOSTANDARD LVCMOS33} [get_ports pl_uart_rx]
+set_property -dict {PACKAGE_PIN A17 IOSTANDARD LVCMOS33} [get_ports pl_uart_tx]
+
+
+# =============================================================================
+# XADC 模拟前端 AD10 / AD2（v3.0 新增，2026-11-30）
+# -----------------------------------------------------------------------------
+# 为什么加这两对：档案的 v9 序列是 {AD11, AD10, AD2}（docs/档案再挖_第二回.md:92），
+#   而 fs=fclk/312 里的 "3" 正是"序列 3 路通道"（312 = 4 × 3 × 26）。
+#   只开 AD11 时 312 拍里 ADC 其实转换了 3 次、我们只读 1 次 —— 多通道一开，
+#   每个通道的更新周期正好 = 312 拍 = 我们的轮询周期，采样率一个数都不变。
+#
+# 引脚依据（EES-331 手册 §27 的接插件管脚表，**手册原文**）：
+#   J12-1 AD10P_35 B16   J12-2 AD10P_35 B17  ← 手册末行把 N 写成 "P"，是笔误，
+#                                             按 §27「两路辅助模拟通道」的差分语义
+#                                             应读作 AD10N（docs/档案再挖_第二回.md:72-74）
+#   J21-1 AD2P_35  C15   J21-2 AD2N_35  B15
+#   引脚名形如 IO_L*_AD10P_35 ⇒ 都在 bank 35，与 13 根 DAC 脚同 bank 同 VCCO，
+#   所以 IOSTANDARD 必须写 LVCMOS33（漏了会落默认 LVCMOS18 ⇒
+#   DRC BIVC-1 / Place 30-372，§2.7 第 3 条踩过）。
+#
+# ★ 端口名来自 wrapper 的摊平结果（`Vaux11_0_v_p` 的同款规则）：
+#     input Vaux10_0_v_p / Vaux10_0_v_n / Vaux2_0_v_p / Vaux2_0_v_n
+#   ⇒ 不要写存在性保护，直接 set_property（§2.7 第 7 条：加了保护会被跳过，
+#     端口落默认电平 → Place 30-372）。
+# ★ 负端 B17 / B15 **没有上板验证过**（手册笔误 + 从未接过这两个 J 排针）；
+#   上板第一件事是量 J12-2 / J21-2 到底连到哪，见报告里的"待确认"清单。
+# =============================================================================
+set_property -dict {PACKAGE_PIN B16 IOSTANDARD LVCMOS33} [get_ports Vaux10_0_v_p]
+set_property -dict {PACKAGE_PIN B17 IOSTANDARD LVCMOS33} [get_ports Vaux10_0_v_n]
+set_property -dict {PACKAGE_PIN C15 IOSTANDARD LVCMOS33} [get_ports Vaux2_0_v_p]
+set_property -dict {PACKAGE_PIN B15 IOSTANDARD LVCMOS33} [get_ports Vaux2_0_v_n]
 # ★ 为什么这两个端口现在真的存在（2026-11-29 core_e3 的卡点与解法，别删）：
 #   `xadc_wiz` 在本版本里 `SEQUENCER_MODE` 是**禁用参数**（`[IP_Flow 19-3374]`），
 #   它永远跑 single-channel 模式；单通道转换哪一路由

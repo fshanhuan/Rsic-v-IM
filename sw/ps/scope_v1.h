@@ -213,6 +213,47 @@ typedef signed long long   s64;
 #define RV_ACK_WORD      16371U
 #define RV_MIS_WORD      16372U
 #define RV_ITEMS_WORD    16373U
+
+/* ---- v3.0（2026-11-30）：XADC 序列器运行时重配（DRP 写通道，RTL 在 board 目录） ----
+ * 为什么需要：BD 里的 `xadc_wiz:3.3` 的 CONFIG.SEQUENCER_MODE 是**禁用参数**
+ *   （[IP_Flow 19-3374] ... ignored），它永远 single-channel 启动；单通道转换哪一路
+ *   由 CONFIG.SINGLE_CHANNEL_SELECTION 的 INIT 值定死（现在 = VAUXP11 ⇒ INIT_40=0x001B）。
+ *   要用档案的 {AD11, AD10, AD2} 三通道，只能在运行时用 DRP 写配置寄存器。
+ * 寄存器面（docs/寄存器表_v1.md §9，RTL = board/rec_mmio.sv 的 v3.0 段）：
+ *   23 CFG_ADDR  RW  [6:0]  DRP 地址（0x41 = Config Reg 1，0x48 = 序列器通道使能）
+ *   24 CFG_DATA  RW  [15:0] DRP 写数据
+ *   25 CFG_GO    W   bit0=1 触发一次 DRP 写（单拍）
+ *                R   bit1=done（粘滞）bit2=busy
+ * 号的选择：docs/寄存器表_v1.md §6 的空号里挑 23/24/25（0x5C/0x60/0x64），
+ *   不碰 21（RV_RESULT）/55/56/57（软核发布）/60..63（IROM 窗口）。
+ * ---------------------------------------------------------------------------------- */
+#define IDX_XADC_CFG_ADDR 23   /* 7 位 DRP 地址，有读回 */
+#define IDX_XADC_CFG_DATA 24   /* 16 位写数据，有读回 */
+#define IDX_XADC_CFG_GO   25   /* W bit0=GO；R bit1=done bit2=busy */
+
+/* DRP 地址与目标值（依据 UG480 + xadc_wiz 的 variables.ttcl:190-219 与 xgui:4140）：
+ *   0x41 bit[15:12] = 序列器模式：0=默认 1=单次序列 2=连续序列 3=单通道
+ *        v3.0 的位流由 IP 直接生成 `INIT_41=0x21A0`（SEQ=2, 连续序列），
+ *        固件再写一遍同一个值 = 把"序列器必须是连续序列"这件事钉死在软件侧
+ *        （复位后 INIT 会重载，重载值虽然也是 0x21A0，但不该依赖它）。
+ *   0x49 bit[n] = 使能 VAUXn（★ VAUX 的使能在 **0x49**，不是 0x48！）
+ *        bit11=VAUX11(AD11) bit10=VAUX10(AD10) bit2=VAUX2(AD2) ⇒ 0x0C04。
+ *        依据：xadc_wiz 的 `calculate_output_registers` 把 VAUXPn_VAUXNn 全部累加进
+ *        `bitmap_higher`（= INIT_49），而 TEMPERATURE→bit8、VP_VN→bit11 进
+ *        `bitmap_lower`（= INIT_48）。IP 生成的 `.INIT_49(16'h0C04)` 与此一致。
+ *   0x48 = 片内通道使能（温度/电压/VP_VN），本板**不写**（IP 生成 INIT_48=0x0000，
+ *        因为 CHANNEL_ENABLE_VP_VN=false，序列正好 3 路：VAUX2→VAUX10→VAUX11）。 */
+#define XADC_DRP_CFG41    0x41U
+#define XADC_DRP_CFG49    0x49U
+#define XADC_CFG41_SEQ3   0x31A0U   /* 单通道（旧位流/复位后自证用） */
+#define XADC_CFG41_SEQ2   0x21A0U   /* 连续序列（v3.0 位流的 INIT_41 值） */
+#define XADC_CFG49_TRI    0x0C04U   /* AD11 | AD10 | AD2 */
+#define XADC_SEQ_MASK     0xF000U   /* 0x41 的 [15:12] = 序列器模式 */
+
+/* 三个通道的 DRP 结果寄存器地址（VAUXn 地址 = 0x10 + n；与 idx39 的 ch0 同口径） */
+#define XADC_CH_AD11      0x1BU    /* VAUX11 = J5-9/10  = A18/A19 */
+#define XADC_CH_AD10      0x1AU    /* VAUX10 = J12-1/2 = B16/B17 */
+#define XADC_CH_AD2       0x12U    /* VAUX2  = J21-1/2 = C15/B15 */
 #define RV_CODE_MAX_WORDS 4096U   /* SPEC_v2 §2.4 的 RVLOAD 上限 */
 
 /* idx62 IROM_CMD 的位（docs/寄存器表_v1.md 表 B + Tier2 追加的 HOLD/CLR） */
@@ -542,6 +583,77 @@ typedef signed long long   s64;
  * -------------------------------------------------------------------------- */
 /* UART1（Cadence UART），MIO48=TX / MIO49=RX */
 #define SCOPE_UART1_BASE   0xE0001000UL
+
+/* -----------------------------------------------------------------------------
+ * 9a. ★ v3.1（2026-11-30）：第二条串口 = PS **UART0** 走 **EMIO** → PL 的 A16/A17
+ * -----------------------------------------------------------------------------
+ * 为什么是 UART0/EMIO：UART1 的 **RX 在真板上收不到任何字节**（固件已开 RXEN、
+ * 主循环真的在读 FIFO，STAT 报 urx=0 urxe=0 urxr=0，发 474 B 也没有变化 ⇒
+ * RX net 没接到 FTDI 的 TX）。而 UART1 的 **TX 是唯一的控制台**（COM13），
+ * 一个字节都不许动。UART0 从 EMIO 引到 J8 的 PL_RS232（板上 CP2103 USB-TTL
+ * 桥）⇒ 还是同一颗 PS 硬件 UART，不需要新 MMIO 桥，也不需要位软 UART。
+ *
+ *   基地址：UART0 = 0xE000_0000、UART1 = 0xE000_1000。
+ *     两处独立来源：Vitis 头 `embeddedsw\...\testDefines.h:91-92`
+ *     （IOU_APB_LOW_BASE_UART0/1）+ UG585 §19 的 PS 外设地址表。
+ *   EMIO 只决定"信号从哪只脚出来"（Vivado 里 PS7 的
+ *   CONFIG.PCW_UART0_UART0_IO=EMIO），**寄存器面完全一样**：
+ *   CR/MR/ISR/SR/FIFO/BAUDGEN/BAUDDIV 的偏移在两个实例上逐位相同。
+ *
+ * ★★ 上板前必须知道的四件事（每条都有本机证据，不是猜的）★★
+ *   1) **APER 时钟门**（SLCR 0xF800012C）：
+ *        bit20 = UART0_CPU_1XCLKACT，bit21 = UART1_CPU_1XCLKACT
+ *      依据：Vivado 自己生成的 ps7_init.c 的逐字段注释
+ *        D:\vivado\2025.2\data\embeddedsw\sample_sdt\zc702\sdt\ps7_init.c:425-430
+ *        （`UART0_CPU_1XCLKACT ==> 0XF800012C[20:20]`、`UART1 ==> [21:21]`）。
+ *      我们板上真正跑的 ps7_init（artifacts/ps7/ps7_init_axil.tcl:35）写的是
+ *        mask_write 0XF800012C 0x01FFCCCD 0x016C000D
+ *      ⇒ **bit20=0（UART0 的门关着）**、bit21=1（UART1 开着）。
+ *      APER 门关 = 外设的 APB 时钟没有 ⇒ 第一次读 0xE000_0000 会**挂死**
+ *      （和 PS 访问没时钟的 PL 互连是同一种病）。所以"开 UART0"的第一步
+ *      必须是这一位，而且必须在**任何** UART0 寄存器访问之前。
+ *      ★ 千万别写成 bit21 —— 那是 UART1 的位（本仓的经典混淆点）。
+ *   2) **UART 参考时钟的实例开关**（SLCR 0xF8000154）：
+ *        bit0 = CLKACT0（UART0）、bit1 = CLKACT1（UART1）、
+ *        [5:4] = SRCSEL、[13:8] = DIVISOR
+ *      依据：同一份 ps7_init.c:312-325 的逐字段注释。
+ *      真板 `PLCLK` 打出来的 `uartclk=0x00001002` decode：
+ *        bit0=0（**UART0 的参考时钟没开**）、bit1=1、SRCSEL=0、DIVISOR=0x10=16。
+ *      ⇒ 只开 APER 位还不够：UART0 会有寄存器时钟、却没有波特率时钟，
+ *        表现是"能读寄存器、发不出也收不到"。**bit0 必须一起置 1**。
+ *   3) 两个实例共用**同一路** UART 参考时钟 ⇒ CD/BAUDGEN **必须共用**：
+ *      · SLCR 只有**一个** UART_CLK_CTRL（0xF8000154）—— 没有 UART0/UART1
+ *        各一个分频器（testDefines.h:180 的注释原文就是 "UART Reference
+ *        Clock Control"，单数）；
+ *      · PS7 的 IP 里也只有**一组** `PCW_UART_PERIPHERAL_CLKSRC /
+ *        _DIVISOR0 / _FREQMHZ`（component.xml 实测：没有
+ *        PCW_UART0_PERIPHERAL_CLKSRC 这种属性）。
+ *      ⇒ 同一个时钟、同一条公式 baud = CLK/(CD*(BAUDGEN+1))，所以 UART0 用
+ *        SCOPE_UART_CD=6 / SCOPE_UART_BAUDGEN=124 就是 115200，
+ *        **不需要**另算一套。ADR-003 §6 第 7 条也把
+ *        "86.4 MHz / 124 / 6"钉成实测锚点：动了整条回复链一起偏。
+ *   4) **回包镜像**：uart_putc() 写 UART1 的同时也写 UART0（同一字节），
+ *      这样 COM13 仍看得到全部输出、J8 那个口也看得到。g_tx_bytes_all 只
+ *      自增一次（它是 UART1 链路的 duty 分子，不能因为镜像翻倍）。
+ * -------------------------------------------------------------------------- */
+#define SCOPE_UART0_BASE   0xE0000000UL   /* UART0：EMIO → PL A16/A17（J8/CP2103） */
+#define SLCR_APER_CLK_CTRL_OFST 0x12CU    /* bit20=UART0_CPU_1XCLKACT bit21=UART1 */
+#define SLCR_APER_UART0_CPU_1X   (1UL << 20)   /* ★ UART0，不是 bit21！ */
+#define SLCR_APER_UART1_CPU_1X   (1UL << 21)   /* 仅注释/自检用，固件不改它 */
+#define UART_CLK_CTRL_CLKACT0    0x00000001UL  /* 0xF8000154 bit0：UART0 参考时钟 */
+#define UART_CLK_CTRL_CLKACT1    0x00000002UL  /* 0xF8000154 bit1：UART1 参考时钟 */
+
+/* v3.1：第二条串口（UART0/EMIO）的**总开关**。
+ *   1（缺省）= 初始化 UART0（先开两个门，再按 UART1 同一套 CD/BAUDGEN 配）、
+ *              每圈轮询它、并把 uart_putc 的每个字节镜像过去；
+ *   0        = 退回 v2.5 的单口行为：UART0 的寄存器**一个都不碰**（连门都不开）。
+ * 上板诊断顺序：J8 那个口没反应 → 先确认"插上 USB 到底有没有第二个 COM 口"
+ * （没有 = CP2103/跳线/驱动的问题，不是固件），再怀疑引脚方向；**不要**为了
+ * 排查就删代码 —— 关这个开关不会改变 COM13 的任何一个字节。 */
+#ifndef SCOPE_UART0_EMIO_ENABLE
+#define SCOPE_UART0_EMIO_ENABLE 1
+#endif
+
 #define UART_CR_OFST       0x00U
 #define UART_MR_OFST       0x04U
 #define UART_ISR_OFST      0x14U    /* 中断状态；bit5=OVER bit6=FRAMING（W1C） */

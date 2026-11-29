@@ -3,9 +3,9 @@
 /* =============================================================================
  * sw/ps/scope_v1.c -- 示波器/记录仪 v1 的 PS 侧裸机固件（Cortex-A9，无 BSP）
  * -----------------------------------------------------------------------------
- * 一句话：**单文件、无 malloc、表驱动、≤3000 行**的 v1 固件。命令从 JTAG 邮箱 /
- *         boot-script / UART1 RX 三条路进，数据从 UART1 TX 出。历史版本 490 KB /
- *         1.2 万行，这次刻意砍到骨头。
+ * 一句话：**单文件、无 malloc、表驱动**的 v1 固件。命令从 JTAG 邮箱 /
+ *         boot-script / UART1 RX / **UART0(EMIO) RX** 四条路进，数据从 UART1 TX 出
+ *         （v3.1 起同时镜像到 UART0）。历史版本 490 KB / 1.2 万行，这次刻意砍到骨头。
  *
  * 为什么这么砍（三条硬边界，来自 SPEC）：
  *   H2  PS UART1 收方向"坏死"（空跑 71,000 假字节/秒）—— 2026-11-30 复核后
@@ -14,6 +14,14 @@
  *       RX 字节进 scope_exec_line()（与 JTAG 邮箱同一个入口），并计数到 STAT 的
  *       urx=/urxe=/urxr=（见 §1.9/§4b 与 scope_v1.h §9b/§9c）。
  *       JTAG 邮箱（g_jtag_line/g_jtag_len/g_jtag_req）保留不删。
+ *   H2b ★ v3.1（2026-11-30）：真板实测 UART1 的 RX **一根字节都收不到**
+ *       （STAT 恒 urx=0 urxe=0 urxr=0，发 474 B 也不变 ⇒ RX net 没接到 FTDI 的
+ *       TX）。TX 是唯一控制台，不许动 ⇒ 另开 **PS UART0 走 EMIO 到 PL 的
+ *       A16/A17**（J8 的 PL_RS232，经板上 CP2103 USB-TTL 桥）。它是**不依赖 Vivado
+ *       的第二条命令通道（冗余）**，不是"让交互成为可能的那一步" —— JTAG 邮箱
+ *       一直可用（2026-11-30 复核）。两个口都轮询、回包镜像到两个口；STAT 尾部
+ *       只追加 ` pux= puxe= puxr=`（EMIO 口），老字段一个不动。见 §4b 与 header §9a。
+ *       两条 UART **同源同频**（SLCR 只有一个 UART_CLK_CTRL）⇒ CD/BAUDGEN 共用。
  *   H7  OCM 链接区 0x0..0x2E000，历史余量只剩 1,304 B ⇒ 全局量先算再加，
  *       一个字节的"顺手缓冲"都不许有。见下面的预算表。
  *   H8  开机标志不能放 .bss，必须钉在 0x1FFF0（link_ps_v1.ld 保证不被段覆盖）。
@@ -88,6 +96,16 @@
  *     .text   16,728 B（+80：vpp 的 min/max 扫描 + bode_win_len）
  *     .rodata  5,920 B（不变）  .data 72 B  .bss 11,072 B（不变）
  *     段末尾 = 0xA400（41,984 B），`.sd_buf` 基址仍 0xB000，链接区余量 143,360 B。
+ *
+ *   ★ v3.1（2026-11-30，第二条串口 UART0/EMIO → A16/A17）实测账单：
+ *     `arm-none-eabi-size` 之后：text 27,876 B / data 72 B / bss 21,200 B
+ *     总计 49,148 B（这一行同时含同期 v3.0 的 CH/DRP 改动，不是本改动的净增量；
+ *     .text 涨多少，链接脚本的 .sd_buf 填充就缩多少，总数基本不变）。
+ *     本改动的净增量 ≈ +450 B .text（UART0 门控/初始化/活体自检 + 参数化 RX 轮询 +
+ *     镜像写）+ 约 104 B .bss（两口各一份 urx 状态/行缓冲）。host 自测的
+ *     v3.1 判据在 `#ifdef SCOPE_HOST_TEST` 里，**不进 ARM 镜像**。
+ *     STAT 的栈上 tail[] 从 224 → 320 B（新增三个字段的十进制上限 ~47 B），
+ *     仍在 6 KB 栈里；链接区余量 > 100 KB。
  *
  * 本文件的每一个全局量（全部静态分配，无 malloc）：
  *   g_jtag_line[64]  char         64 B   JTAG 命令邮箱的数据区（非 static，见 §8）
@@ -263,34 +281,73 @@ static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
 static u32 g_awg_cfg;        /* 4 B */
 static u32 g_awg_inc;        /* 4 B */
 
-/* --- 1.9 v2.5：UART1 RX 诊断（STAT 的 urx=/urxe=/urxr=，见 §4b）-----------
+/* --- 1.9 v2.5：UART RX 诊断（STAT 的 urx=/urxe=/urxr= 与 v3.1 的 pux=/puxe=/puxr=）
+ * -----------------------------------------------------------------------------
+ * ★ v3.1：这套状态原来只有一份（UART1/MIO），现在**两个口各一份**，
+ *   所以抽成 urx_port_t 数组；下面的 g_urx_* 宏全部指向 **UART1(MIO)** 那一份，
+ *   host 自测里已有的 `g_urx_bytes / g_urx_over / g_urx_err / g_urx_rate /
+ *   g_urx_rate_on` 用法**一个字符都不用改**（宏是左值，读写都对）。
+ *
  * 三个量都是"只读观察量"，STAT 零阻塞：
- *   g_urx_bytes  上电以来从 RX FIFO 读出的总字节数（含噪声、超长行、被丢的行）
- *   g_urx_err    RX 溢出(ISR.OVER)+帧错误(ISR.FRAMING) 的次数（W1C 位，数过就清）
- *   g_urx_rate   最近一个 1000 ms 窗口的字节/秒（0 = 窗口内一个字节都没收到）
- * 上板判读（把这三行刻在脑子里，别再看现象猜）：
- *   urxr ≈ 0                          ⇒ RX 引脚没信号（没接 / 接错 / 被拉死）
- *   urxr 稳定在几万、且没有可打印行    ⇒ 悬空收噪声（控制器是好的，线没接）
- *   发 HELP\r\n 能收到 "# HELP ..."    ⇒ 交互式通道成立
+ *   bytes  上电以来从该口 RX FIFO 读出的总字节数（含噪声、超长行、被丢的行）
+ *   err    该口 RX 溢出(ISR.OVER)+帧错误(ISR.FRAMING) 的次数（W1C 位，数过就清）
+ *   rate   最近一个 1000 ms 窗口的字节/秒（0 = 窗口内一个字节都没收到）
+ * 上板判读（两个口同样的读法，把这三行刻在脑子里，别再看现象猜）：
+ *   urxr/puxr ≈ 0                     ⇒ 该口 RX 引脚没信号（没接 / 接错 / 被拉死）
+ *   urxr/puxr 稳定在几万且无可打印行   ⇒ 悬空收噪声（控制器是好的，线没接）
+ *   发 HELP\r\n 能收到 "# HELP ..."    ⇒ 该口的交互式通道成立
  *
  * 拼行状态（只在 SCOPE_UART_RX_ENABLE=1 时编译）：
- *   g_urx_len      当前行已收字节数（上限 SCOPE_LINE_MAX-1）
- *   g_urx_dirty    本行出现过非打印字节 ⇒ 行尾整行丢弃（不回复，见 §4b）
- *   g_urx_overlong 本行已超长 ⇒ 丢弃到行尾，g_urx_over++（**每次超长只 +1**）
+ *   len       当前行已收字节数（上限 SCOPE_LINE_MAX-1）
+ *   dirty     本行出现过非打印字节 ⇒ 行尾整行丢弃（不回复，见 §4b）
+ *   overlong  本行已超长 ⇒ 丢弃到行尾，over++（**每次超长只 +1**）
+ * ★ 两口各有一份 len/dirty/overlong/line：A 口半行还没拼完时 B 口来命令，
+ *   不会把 A 口的半行搅坏 —— 这是"两口同时来命令"能串行化的前提。
  * -------------------------------------------------------------------------- */
-static u32 g_urx_bytes;      /* 4 B */
-static u32 g_urx_err;        /* 4 B */
-static u32 g_urx_rate;       /* 4 B */
-#if SCOPE_UART_RX_ENABLE
-static u32 g_urx_rate_b0;    /* 4 B  窗口起点的字节数 */
-static u32 g_urx_rate_t0;    /* 4 B  窗口起点的 g_ms */
-static u32 g_urx_rate_on;    /* 4 B  1 = 窗口进行中 */
-static u32 g_urx_over;       /* 4 B  超长行计数（诊断用，不上 STAT） */
-static u32 g_urx_len;        /* 4 B  当前行长度 */
-static u32 g_urx_dirty;      /* 4 B  当前行混入过非打印字节 */
-static u32 g_urx_overlong;   /* 4 B  当前行已超长（丢弃到行尾） */
-static char g_urx_line[SCOPE_LINE_MAX];   /* 64 B  一行命令的 RX 副本 */
-#endif
+typedef struct {
+    u32 bytes;      /* 该口累计收到的字节数（STAT 的 urx= / pux=）*/
+    u32 err;        /* OVER+FRAMING 次数（STAT 的 urxe= / puxe=）*/
+    u32 rate;       /* 最近 1000 ms 的字节/秒（STAT 的 urxr= / puxr=）*/
+    u32 rate_b0;    /* 窗口起点的字节数 */
+    u32 rate_t0;    /* 窗口起点的 g_ms */
+    u32 rate_on;    /* 1 = 窗口进行中 */
+    u32 over;       /* 超长行计数（诊断用，不上 STAT）*/
+    u32 len;        /* 当前行长度 */
+    u32 dirty;      /* 当前行混入过非打印字节 */
+    u32 overlong;   /* 当前行已超长（丢弃到行尾）*/
+    char line[SCOPE_LINE_MAX];   /* 64 B：一行命令的 RX 副本 */
+} urx_port_t;
+
+/* 端口号：**不是**随便定的 —— 0/1 既是数组下标，也是"基地址"的选择依据。
+ *   URX_PORT_MIO  = UART1 @0xE0001000（MIO48/49，COM13，老字段 urx=/urxe=/urxr=）
+ *   URX_PORT_EMIO = UART0 @0xE0000000（EMIO→A16/A17，J8，新字段 pux=/puxe=/puxr=）*/
+#define URX_PORT_EMIO 0U
+#define URX_PORT_MIO  1U
+#define URX_PORT_N    2U
+
+static urx_port_t g_rx[URX_PORT_N];
+/* 兼容宏：v2.5 时代的单口名字 = UART1(MIO)。host 自测直接读写这些名字。 */
+#define g_urx_bytes    g_rx[URX_PORT_MIO].bytes
+#define g_urx_err      g_rx[URX_PORT_MIO].err
+#define g_urx_rate     g_rx[URX_PORT_MIO].rate
+#define g_urx_rate_b0  g_rx[URX_PORT_MIO].rate_b0
+#define g_urx_rate_t0  g_rx[URX_PORT_MIO].rate_t0
+#define g_urx_rate_on  g_rx[URX_PORT_MIO].rate_on
+#define g_urx_over     g_rx[URX_PORT_MIO].over
+#define g_urx_len      g_rx[URX_PORT_MIO].len
+#define g_urx_dirty    g_rx[URX_PORT_MIO].dirty
+#define g_urx_overlong g_rx[URX_PORT_MIO].overlong
+#define g_urx_line     g_rx[URX_PORT_MIO].line
+
+/* v3.1：UART0(EMIO) 的三个运行期量（各 4 B）。
+ *   g_uart0_ok     1 = 时钟门已开 + UART0 已按 115200 初始化 ⇒ 可以碰它的寄存器
+ *                  （门没开就去读 0xE000_0000 会挂死，见 header §9a 第 1 条）
+ *   g_uart0_mirror 1 = uart_putc 把每个字节也写进 UART0（回包镜像，可关）
+ *   g_uart0_sr     uart0_bringup() 之后读回的 SR 原值（活体证据，打到 banner 后面那一行；
+ *                  0x00000000 / 0xFFFFFFFF = 外设没应答，见 uart0_bringup()）*/
+static u32 g_uart0_ok;
+static u32 g_uart0_mirror;
+static u32 g_uart0_sr;
 
 /* 前向声明（host 自测要用） */
 static void host_early_init(void);
@@ -486,64 +543,104 @@ static char g_out_at_first_mmio[192];   /* 192 B 第一次 MMIO 之前的输出�
  * host 上必须是普通数组 —— 否则 boot_script_run() 会去解引用 0x1F000。 */
 static u32 g_host_script[(SCOPE_SCRIPT_MAX_LEN + 8U + 3U) / 4U];   /* 752 words */
 
-/* --- 假 UART1（§4 的 uart_reg_rd/uart_reg_wr 在 host 上落到这里）----------
+/* --- 假 UART（§4 的 uart_reg_rd/uart_reg_wr 在 host 上落到这里）----------
  * 只建模固件真正用到的东西，够 host 自测断言"位号/收支/窗口"三件事：
  *   CR  最后一次写入的值（断言 RXEN=bit2、RXDIS=bit3，见 scope_v1.h §9b）；
  *   SR  由 RX FIFO 深度组合出来：RXEMPTY/RXFULL/RXOVR（位号同 Xilinx 头）；
  *   ISR 测试注入的 OVER|FRAMING，读后按 W1C 清（真实 Cadence UART 的语义）；
  *   FIFO 64 深，uart_reg_rd(0x30) 弹一个、空时 RXEMPTY=1。
+ * ★ v3.1：模型从"一份"扩成**两个实例**（下标 = URX_PORT_EMIO / URX_PORT_MIO），
+ *   因为固件现在真的有两个 UART：UART0@0xE0000000（EMIO）与 UART1@0xE0001000。
+ *   老测试用的 host_uart_* / g_host_uart_* **名字不变**，语义仍是 UART1(MIO)；
+ *   新加的 host_uart0_* 是给 EMIO 口用的（见 §14b 的 v3.1 判据）。
  * g_host_urx_off=1 时 uart_rx_poll() 走"RX 关"的分支（纯 no-op），
  * 与 SCOPE_UART_RX_ENABLE=0 编译出来的行为一致。 */
 #define HOST_UART_FIFO_DEPTH 64U
-static u32 g_host_uart_cr;
-static u32 g_host_uart_sr = UART_SR_RXEMPTY;
-static u32 g_host_uart_isr;
-static u8  g_host_uart_fifo[HOST_UART_FIFO_DEPTH];
-static u32 g_host_uart_rd;
-static u32 g_host_uart_wr;
+typedef struct {
+    u32 cr;
+    u32 isr;
+    u32 rd;
+    u32 wr;
+    u8  fifo[HOST_UART_FIFO_DEPTH];
+} host_uart_t;
+
+static host_uart_t g_host_u[URX_PORT_N];
+/* 老名字 = UART1(MIO) 那一个实例（逐字段宏，左值可用） */
+#define g_host_uart_cr   g_host_u[URX_PORT_MIO].cr
+#define g_host_uart_isr  g_host_u[URX_PORT_MIO].isr
+#define g_host_uart_fifo g_host_u[URX_PORT_MIO].fifo
+#define g_host_uart_rd   g_host_u[URX_PORT_MIO].rd
+#define g_host_uart_wr   g_host_u[URX_PORT_MIO].wr
 #if SCOPE_UART_RX_ENABLE
-static u32 g_host_urx_off;      /* 1 = 模拟"RX 关"（测试纯 no-op 分支） */
+static u32 g_host_urx_off;      /* 1 = 模拟 MIO 口"RX 关"（测试纯 no-op 分支） */
 #endif
 
-static void host_uart_sr_refresh(void)
+/* UART 基地址 → 假模型下标（host 专用）。两个已知基址之外的一律当 MIO，
+ * 这样万一以后再加实例，host 自测也不会读到野下标。 */
+static u32 host_u_idx(u32 base)
 {
-    u32 lvl = g_host_uart_wr - g_host_uart_rd;
-
-    g_host_uart_sr = ((lvl == 0U) ? UART_SR_RXEMPTY : 0U)
-                   | ((lvl != 0U) ? UART_SR_RXOVR : 0U)       /* trigger 缺省 1 */
-                   | ((lvl >= HOST_UART_FIFO_DEPTH) ? UART_SR_RXFULL : 0U);
+    return (base == SCOPE_UART0_BASE) ? URX_PORT_EMIO : URX_PORT_MIO;
 }
 
-static void host_uart_rx_clear(void)
+/* SR 由 FIFO 深度**现算**（不再存一份状态）：这样"刚初始化还没灌字节"时
+ * SR 也天然是 RXEMPTY，不依赖调用顺序。位号与真机一致：
+ *   bit0 RXOVR（到达 trigger，缺省 1 字节）bit1 RXEMPTY bit2 RXFULL */
+static u32 host_uart_sr_p(u32 port)
 {
-    g_host_uart_rd = 0U;
-    g_host_uart_wr = 0U;
-    g_host_uart_isr = 0U;
-    host_uart_sr_refresh();
+    u32 lvl = g_host_u[port].wr - g_host_u[port].rd;
+
+    return ((lvl == 0U) ? UART_SR_RXEMPTY : 0U)
+         | ((lvl != 0U) ? UART_SR_RXOVR : 0U)
+         | ((lvl >= HOST_UART_FIFO_DEPTH) ? UART_SR_RXFULL : 0U);
+}
+
+static void host_uart_rx_clear_p(u32 port)
+{
+    g_host_u[port].rd  = 0U;
+    g_host_u[port].wr  = 0U;
+    g_host_u[port].isr = 0U;
+}
+
+static void host_uart_rx_clear(void) { host_uart_rx_clear_p(URX_PORT_MIO); }
+
+static void host_uart_rx_inject_byte_p(u32 port, u8 b)
+{
+    if ((g_host_u[port].wr - g_host_u[port].rd) < HOST_UART_FIFO_DEPTH) {
+        g_host_u[port].fifo[g_host_u[port].wr % HOST_UART_FIFO_DEPTH] = b;
+        g_host_u[port].wr++;
+    }
 }
 
 static void host_uart_rx_inject_byte(u8 b)
 {
-    if ((g_host_uart_wr - g_host_uart_rd) < HOST_UART_FIFO_DEPTH) {
-        g_host_uart_fifo[g_host_uart_wr % HOST_UART_FIFO_DEPTH] = b;
-        g_host_uart_wr++;
-    }
-    host_uart_sr_refresh();
+    host_uart_rx_inject_byte_p(URX_PORT_MIO, b);
 }
 
 /* 测试用：把一段 ASCII 灌进假 RX FIFO（溢出部分丢弃，与真机一致） */
-static void host_uart_rx_inject(const char *s)
+static void host_uart_rx_inject_p(u32 port, const char *s)
 {
     while (*s != '\0') {
-        host_uart_rx_inject_byte((u8)*s);
+        host_uart_rx_inject_byte_p(port, (u8)*s);
         s++;
     }
 }
 
-static u32 host_uart_rx_pending(void)
+static void host_uart_rx_inject(const char *s)
 {
-    return g_host_uart_wr - g_host_uart_rd;
+    host_uart_rx_inject_p(URX_PORT_MIO, s);
 }
+
+static u32 host_uart_rx_pending_p(u32 port)
+{
+    return g_host_u[port].wr - g_host_u[port].rd;
+}
+
+static u32 host_uart_rx_pending(void) { return host_uart_rx_pending_p(URX_PORT_MIO); }
+
+/* v3.1：EMIO 口（UART0）的注入/取数小工具（只给新加的判据用） */
+static void host_uart0_rx_clear(void) { host_uart_rx_clear_p(URX_PORT_EMIO); }
+static void host_uart0_rx_inject(const char *s) { host_uart_rx_inject_p(URX_PORT_EMIO, s); }
+static u32  host_uart0_rx_pending(void) { return host_uart_rx_pending_p(URX_PORT_EMIO); }
 
 /* 前向声明：定义在 §3a 末尾（mmio_wr 的 GCTL.RESET 分支要用它补块模式那一帧）。 */
 static void host_fifo_fill(u32 n);
@@ -652,6 +749,16 @@ static u32  g_host_rv_bad;             /* 故障注入：软核看到的第 0 �
 static u16  g_host_rv_frame[SCOPE_NS_MAX];
 static void host_rv_serve(void);
 
+/* v3.0：host 侧的"假 XADC 配置寄存器阵列"（只服务 CH 1/2 的读回自证）。
+ * 真板上 DRP 写要几拍、读回要等一个转换周期；host 只保证**固件走的是同一条
+ * 判定路径**（写 → done → 读 0x41/0x49 → 比较），不模拟时序，超时分支不触发。
+ * ★ 初值故意留成"旧单通道位流"的样子（0x41=0x31A0 / 0x49=0），这样如果固件
+ *   写错了寄存器（例如把 VAUX 使能写到 0x48），自证就会失败 ⇒ host 自测能抓到。 */
+static u32  g_host_cfg[64];            /* 下标 = DRP 地址低 6 位（0x40..0x5F 用得到） */
+static u32  g_host_cfg_addr;           /* idx23 的影子 */
+static u32  g_host_cfg_data;           /* idx24 的影子 */
+static u32  g_host_ch0;                /* idx39.ch0：采样器现在读哪一路 */
+
 static inline u32 mmio_rd(u32 idx)
 {
     host_note_mmio();
@@ -679,6 +786,25 @@ static inline u32 mmio_rd(u32 idx)
             host_src_replay();
         }
         return v;
+    }
+    /* v3.0：CH 1/2 的读回自证 —— 采样器把 DRP 读地址指到哪儿，idx41 就是哪儿的
+     * DRP 读值。只有 0x41/0x49 会被改写成配置寄存器内容（正常采集永远不读这两个
+     * 地址，所以 MEAS/CAP 看到的东西一个字节都不变）。
+     * ★ 真板上"配置地址的 DRP 读"经常被序列器挤掉，所以固件会盯 idx40（转换计数）
+     *   等它涨——host 这套假硬件没有"自己在跑"的转换，于是在这里补一个模型：
+     *   只要当前 ch0 是配置地址，每次读 idx40 就 +2（等于"读又完成了一次"），
+     *   否则保持原值（正常采集路径的行为一个字节都不变）。 */
+    if (idx == IDX_ADC_CNT) {
+        if ((g_host_ch0 == XADC_DRP_CFG41) || (g_host_ch0 == XADC_DRP_CFG49)) {
+            g_mm[IDX_ADC_CNT] += 2U;
+        }
+        return g_mm[idx & 63U];
+    }
+    if (idx == IDX_ADC_LAST) {
+        if ((g_host_ch0 == XADC_DRP_CFG41) || (g_host_ch0 == XADC_DRP_CFG49)) {
+            return g_host_cfg[g_host_ch0 & 0x3FU];
+        }
+        return g_mm[idx & 63U];
     }
     return g_mm[idx & 63U];
 }
@@ -714,6 +840,33 @@ static inline void mmio_wr(u32 idx, u32 v)
                 g_host_irom_addr = (g_host_irom_addr + 1U) & 0x3FFFU;
             }
         }
+        return;
+    }
+    /* v3.0：XADC DRP 写通道的假硬件。
+     *   idx23/24 = 影子（真 RTL 也是 RW 影子，写它们不产生任何 DRP 动作）；
+     *   idx25.bit0 = 一次 DRP 写 ⇒ 立刻"完成"：done=1、busy=0，被写的配置寄存器
+     *     值进 g_host_cfg ⇒ 随后把 ch0 指过去，idx41 就能读回来。
+     *   ★ 与 board/xadc_sampler.sv 的差别只有时序（真板 ~4 拍 + 一个转换周期）。 */
+    if (idx == IDX_XADC_CFG_ADDR) {
+        g_host_cfg_addr = v & 0x7FU;
+        g_mm[idx] = g_host_cfg_addr;
+        return;
+    }
+    if (idx == IDX_XADC_CFG_DATA) {
+        g_host_cfg_data = v & 0xFFFFU;
+        g_mm[idx] = g_host_cfg_data;
+        return;
+    }
+    if (idx == IDX_XADC_CFG_GO) {
+        if ((v & 1U) != 0U) {
+            g_host_cfg[g_host_cfg_addr & 0x3FU] = g_host_cfg_data;
+            g_mm[IDX_XADC_CFG_GO] = 0x2U;      /* bit1 = done（busy 已落） */
+        }
+        return;
+    }
+    if (idx == IDX_ADC_CH) {
+        g_host_ch0 = v & 0x7FU;
+        g_mm[idx] = v;                        /* H5：真硬件读恒 0，这里也不回读 */
         return;
     }
     g_mm[idx & 63U] = v;
@@ -884,6 +1037,14 @@ static void host_early_init(void)
      * featver 是固化镜像的值（0x46540000）。RVLOAD 之后由 serve() 改成载入值。 */
     g_mm[IDX_RV_MAGIC] = RV_MAGIC;
     g_mm[IDX_FEATVER]  = RV_FEATVER_BOOT;
+    /* v3.0：假 XADC 的"旧单通道位流"初值（core_e4 及更早）：
+     *   0x40 = 0x001B（single channel = VAUX11）、0x41 = 0x31A0（SEQ=3 单通道）、
+     *   0x49 = 0（VAUX 一路都没使能）。CH 1/2 必须把 0x41/0x49 改成
+     *   0x21A0/0x0C04 —— 写错寄存器就一定自证失败，这正是本模型存在的意义。 */
+    g_host_cfg[0x00]   = 0x001BU;
+    g_host_cfg[0x01]   = XADC_CFG41_SEQ3;
+    g_host_cfg[0x09]   = 0x0000U;
+    g_host_ch0         = 0x1BU;
     host_fifo_fill(1024U);
 }
 #else
@@ -967,71 +1128,100 @@ static void host_slcr_init(void)
 #endif
 
 /* =============================================================================
- * 4. UART1：TX（不变） + RX 寄存器闸门 + 显式初始化
+ * 4. UART：TX（UART1 不变 + v3.1 镜像到 UART0） + RX 寄存器闸门 + 显式初始化
  *    波特率：**只认宏**（SCOPE_UART_CD=6、SCOPE_UART_BAUDGEN=124、
  *    SCOPE_UART_CLK_HZ=86.4 MHz ⇒ 115200）。旧注释里的"62.5 MHz / BAUDGEN=89"
  *    是 11-22 的旧锚点，与宏的实际值矛盾（docs/决策_PL_UART命令通道.md §3 第 3
  *    条已记过这件事）—— TX 行为以宏为准，一个字节都不动。
+ *    ★ v3.1：两条 UART **共用同一路参考时钟**（SLCR 只有一个 UART_CLK_CTRL，
+ *      PS7 也只有一组 PCW_UART_PERIPHERAL_*；证据见 scope_v1.h §9a 第 3 条）
+ *      ⇒ UART0 用的就是同一对 CD/BAUDGEN，**不另算**。旁证：这次 BD 重新生成的
+ *      ps7_init.tcl 里，Vivado 给 UART0 算出来的正是 BAUDDIV=6 / BAUDGEN=0x7C=124。
  * ============================================================================= */
 #ifndef SCOPE_HOST_TEST
-#define UART_REG(ofst) (*(volatile u32 *)(SCOPE_UART1_BASE + (ofst)))
+#define UART_REG(base, ofst) (*(volatile u32 *)((base) + (ofst)))
 #endif
 
 /* UART 寄存器读写闸门：真机直接 MMIO；host 自测落到 §3a 的假 UART。
+ * ★ v3.1：加了 base 参数 —— 同一个函数服务 UART1(0xE0001000) 与 UART0(0xE0000000)，
+ *   两个实例的**寄存器偏移完全相同**（差别只在"门"和"脚"，见 header §9a），
+ *   所以这里不需要按端口分叉，只需要把基址传进来。
  * 只有 uart_init()/uart_rx_poll() 走这里，TX 的 uart_putc() 在 host 上仍然
  * 只写 g_out（不碰假 TX FIFO），这样既有 TX 的字节口径，又能测 RX 的寄存器语义。
  * 读口只在 RX 轮询里用 ⇒ SCOPE_UART_RX_ENABLE=0 时整段不编译（避免
  * -Wunused-function；关 RX 的构建里一个 UART 寄存器都不读）。 */
 #if SCOPE_UART_RX_ENABLE
-static u32 uart_reg_rd(u32 ofst)
+static u32 uart_reg_rd(u32 base, u32 ofst)
 {
 #ifdef SCOPE_HOST_TEST
+    u32 p = host_u_idx(base);
     u32 v;
 
     switch (ofst) {
-    case UART_CR_OFST:   return g_host_uart_cr;
-    case UART_SR_OFST:   return g_host_uart_sr;
-    case UART_ISR_OFST:  return g_host_uart_isr;
+    case UART_CR_OFST:   return g_host_u[p].cr;
+    /* SR 每次现算（不存一份状态）：wr==rd 就是 RXEMPTY，永远不会"忘刷新"。
+     * 位号与真机一致：bit0 RXOVR(trigger) bit1 RXEMPTY bit2 RXFULL。 */
+    case UART_SR_OFST:   return host_uart_sr_p(p);
+    case UART_ISR_OFST:  return g_host_u[p].isr;
     case UART_FIFO_OFST:
         v = 0U;
-        if (g_host_uart_rd != g_host_uart_wr) {
-            v = (u32)g_host_uart_fifo[g_host_uart_rd % HOST_UART_FIFO_DEPTH];
-            g_host_uart_rd++;
+        if (g_host_u[p].rd != g_host_u[p].wr) {
+            v = (u32)g_host_u[p].fifo[g_host_u[p].rd % HOST_UART_FIFO_DEPTH];
+            g_host_u[p].rd++;
         }
-        host_uart_sr_refresh();
         return v;
     default:             return 0U;
     }
 #else
-    return UART_REG(ofst);
+    return UART_REG(base, ofst);
 #endif
 }
 #endif /* SCOPE_UART_RX_ENABLE */
 
-static void uart_reg_wr(u32 ofst, u32 v)
+static void uart_reg_wr(u32 base, u32 ofst, u32 v)
 {
 #ifdef SCOPE_HOST_TEST
+    u32 p = host_u_idx(base);
+
     switch (ofst) {
-    case UART_CR_OFST:  g_host_uart_cr = v; break;
-    case UART_ISR_OFST: g_host_uart_isr &= ~v; break;   /* W1C：写 1 清 */
+    case UART_CR_OFST:  g_host_u[p].cr = v; break;
+    case UART_ISR_OFST: g_host_u[p].isr &= ~v; break;   /* W1C：写 1 清 */
     default:            break;                          /* MR/BAUD/FIFO：host 不建模 */
     }
 #else
-    UART_REG(ofst) = v;
+    UART_REG(base, ofst) = v;
 #endif
 }
+
+/* 往**一个** UART 的 TX FIFO 塞一个字节（等 TXFULL 有上限，外设异常也不挂死）。
+ * v3.1 把它从 uart_putc 里拆出来，就是为了"同一字节写两个实例"。
+ * ★ 不在这里自增 g_tx_bytes_all：那是 **UART1 链路**的 duty 分子，镜像不能让它翻倍。 */
+#ifndef SCOPE_HOST_TEST
+static void uart_tx_byte(u32 base, u8 b)
+{
+    u32 guard = 0U;
+
+    while ((UART_REG(base, UART_SR_OFST) & UART_SR_TXFULL) != 0U) {
+        if (++guard > SCOPE_UART_TX_GUARD) { break; }
+    }
+    UART_REG(base, UART_FIFO_OFST) = (u32)b;
+}
+#endif
 
 #ifdef SCOPE_HOST_TEST
 static void uart_putc(char c) { host_out(c); }
 #else
 static void uart_putc(char c)
 {
-    u32 guard = 0U;
-
-    while ((UART_REG(UART_SR_OFST) & UART_SR_TXFULL) != 0U) {
-        if (++guard > SCOPE_UART_TX_GUARD) { break; }   /* 外设异常也不挂死打印 */
+    uart_tx_byte(SCOPE_UART1_BASE, (u8)c);   /* 主控制台（COM13）：字节流不变 */
+#if SCOPE_UART0_EMIO_ENABLE
+    /* v3.1 回包镜像：同一个字节也写进 UART0（J8 那个口）。
+     * ★ 只有 g_uart0_ok=1（时钟门确实开了、UART0 已初始化）才敢碰它的寄存器：
+     *   门没开时对 0xE000_0000 的访问会挂死（header §9a 第 1 条）。 */
+    if ((g_uart0_ok != 0U) && (g_uart0_mirror != 0U)) {
+        uart_tx_byte(SCOPE_UART0_BASE, (u8)c);
     }
-    UART_REG(UART_FIFO_OFST) = (u32)(u8)c;
+#endif
     g_tx_bytes_all++;            /* 进了 TX FIFO 才算"链路要发这个字节"（duty 分子） */
 }
 #endif
@@ -1070,6 +1260,68 @@ static void uart_put_hex(u32 v)
     for (i = 7; i >= 0; i--) { uart_putc(hx[(v >> (unsigned)(i * 4)) & 0xFU]); }
 }
 
+/* 配**一个** UART 实例：8N1 + CD/BAUDGEN + 收发使能。两个口用同一套常量
+ * （同源同频，见 header §9a 第 3 条）。want_rx=0 时明确关接收（老语义）。 */
+static void uart_init_port(u32 base, int want_rx)
+{
+    /* 两个复位位先脉冲一次（自清）。位号依据见 scope_v1.h §9b（UG585 Table 19-4）。 */
+    uart_reg_wr(base, UART_CR_OFST,      UART_CR_RXRST | UART_CR_TXRST);
+    uart_reg_wr(base, UART_MR_OFST,      UART_MR_8N1);          /* 8N1，无校验 */
+    uart_reg_wr(base, UART_BAUDDIV_OFST, SCOPE_UART_CD);        /* CD = 6 */
+    uart_reg_wr(base, UART_BAUDGEN_OFST, SCOPE_UART_BAUDGEN);   /* BAUDGEN = 124 */
+    /* 先清掉 BootROM/ps7_init 可能留下的接收错误位（ISR 是 W1C）：urxe/puxe 只统计
+     * 本固件打开 RX 之后真正发生的事件，而不是上电前的残值。 */
+    uart_reg_wr(base, UART_ISR_OFST, UART_ISR_OVER | UART_ISR_FRAMING);
+    if (want_rx != 0) {
+        /* ★ 显式开接收（v2.5）：TXEN|RXEN = 0x14。整字写 0x14 天然把 RXDIS(bit3)/
+         *   TXDIS(bit5) 清掉 —— "清掉 RXDIS"不需要、也不该再置一位。
+         *   旧代码写 0x4（= 只有 RXEN）也能发 TX，是因为 TXDIS=0；那个注释"只开
+         *   TXEN"是错的（详见 scope_v1.h §9b）。这里把两位都显式置 1。 */
+        uart_reg_wr(base, UART_CR_OFST, UART_CR_TXEN | UART_CR_RXEN);
+    } else {
+        /* 只发不收：TX 路径与旧代码逐字节等价（TXDIS=0），RX 用 RXDIS 明确关掉。
+         * 注意 0x18 ≠ 旧代码的 0x4：0x4 其实是 RXEN —— "关 RX"必须写 RXDIS。 */
+        uart_reg_wr(base, UART_CR_OFST, UART_CR_TXEN | UART_CR_RXDIS);
+    }
+}
+
+/* v3.1：打开 UART0 的**两个门**（然后由 uart0_bringup 初始化）。
+ * 顺序**不能**反（header §9a 第 1/2 条）：
+ *   ① SLCR unlock；
+ *   ② APER_CLK_CTRL(0xF800012C) 的 **bit20**（UART0_CPU_1XCLKACT）= 1
+ *      —— 不开这一位，0xE000_0000 的 APB 没有时钟，第一次访问就挂死；
+ *   ③ UART_CLK_CTRL(0xF8000154) 的 **bit0**（CLKACT0）= 1
+ *      —— 不开这一位，寄存器能读，但没有波特率时钟（发不出、收不到）；
+ *   ④ SLCR lock。
+ * ★ 写 SLCR 全部是 read-modify-write，**只动自己那一位**：UART1 的 bit21/bit1
+ *   原值一个都不改（COM13 是唯一控制台，不能因为加第二个口把它弄坏）。
+ * ★ 幂等：重复调用只是把已经为 1 的位再写一遍，不改别的位。
+ *   （旁证：这次 BD 重新生成的 ps7_init.tcl 里这两条就是 0x01003 / 0x017C000D，
+ *    固件写成同样的值，所以"先 source ps7_init 再跑固件"和"只跑固件"等价。） */
+#if SCOPE_UART0_EMIO_ENABLE
+static int uart0_clock_enable(void)
+{
+#ifdef SCOPE_HOST_TEST
+    return 1;                    /* host 上没有 SLCR 时钟门这回事 */
+#else
+    u32 v;
+
+    PS_WR(SLCR_BASE + SLCR_UNLOCK_OFST, SLCR_UNLOCK_KEY);
+
+    v = PS_RD(SLCR_BASE + SLCR_APER_CLK_CTRL_OFST);
+    v |= SLCR_APER_UART0_CPU_1X;                       /* bit20：UART0，不是 bit21 */
+    PS_WR(SLCR_BASE + SLCR_APER_CLK_CTRL_OFST, v);
+
+    v = PS_RD(SLCR_BASE + UART_CLK_CTRL_OFST);
+    v |= UART_CLK_CTRL_CLKACT0;                        /* 0xF8000154 bit0 */
+    PS_WR(SLCR_BASE + UART_CLK_CTRL_OFST, v);
+
+    PS_WR(SLCR_BASE + SLCR_LOCK_OFST, SLCR_LOCK_KEY);
+    return 1;
+#endif
+}
+#endif /* SCOPE_UART0_EMIO_ENABLE */
+
 static void uart_init(void)
 {
 #ifndef SCOPE_HOST_TEST
@@ -1084,26 +1336,54 @@ static void uart_init(void)
     PS_WR(SLCR_BASE + SLCR_LOCK_OFST, SLCR_LOCK_KEY);
 #endif
 #endif
-    /* 两个复位位先脉冲一次（自清）。位号依据见 scope_v1.h §9b（UG585 Table 19-4）。 */
-    uart_reg_wr(UART_CR_OFST,      UART_CR_RXRST | UART_CR_TXRST);
-    uart_reg_wr(UART_MR_OFST,      UART_MR_8N1);          /* 8N1，无校验 */
-    uart_reg_wr(UART_BAUDDIV_OFST, SCOPE_UART_CD);        /* CD = 6 */
-    uart_reg_wr(UART_BAUDGEN_OFST, SCOPE_UART_BAUDGEN);   /* BAUDGEN = 124 */
-    /* 先清掉 BootROM/ps7_init 可能留下的接收错误位（ISR 是 W1C）：urxe 只统计
-     * 本固件打开 RX 之后真正发生的事件，而不是上电前的残值。 */
-    uart_reg_wr(UART_ISR_OFST, UART_ISR_OVER | UART_ISR_FRAMING);
+    /* UART1（MIO48/49，COM13）：**逐字节不变**，唯一的控制台。
+     * UART0（EMIO→A16/A17，J8）不在这里开 —— 见 uart0_bringup() 的顺序理由。 */
 #if SCOPE_UART_RX_ENABLE
-    /* ★ 显式开接收（v2.5）：TXEN|RXEN = 0x14。整字写 0x14 天然把 RXDIS(bit3)/
-     *   TXDIS(bit5) 清掉 —— "清掉 RXDIS"不需要、也不该再置一位。
-     *   旧代码写 0x4（= 只有 RXEN）也能发 TX，是因为 TXDIS=0；那个注释"只开
-     *   TXEN"是错的（详见 scope_v1.h §9b）。这里把两位都显式置 1。 */
-    uart_reg_wr(UART_CR_OFST, UART_CR_TXEN | UART_CR_RXEN);
+    uart_init_port(SCOPE_UART1_BASE, 1);
 #else
-    /* 只发不收：TX 路径与旧代码逐字节等价（TXDIS=0），RX 用 RXDIS 明确关掉。
-     * 注意 0x18 ≠ 旧代码的 0x4：0x4 其实是 RXEN —— "关 RX"必须写 RXDIS。 */
-    uart_reg_wr(UART_CR_OFST, UART_CR_TXEN | UART_CR_RXDIS);
+    uart_init_port(SCOPE_UART1_BASE, 0);
 #endif
 }
+
+/* ★ v3.1：UART0（EMIO→A16/A17，J8）单独一个入口，**不塞在 uart_init 里**。
+ * 为什么顺序上要晚一步（main 里放在 banner **之后**）：
+ *   开 UART0 的时钟门是在改 SLCR，而 UART0 从来没用过（ps7_init 里 bit20=0）。
+ *   万一这一位写错/外设没响应，第一次访问 0xE000_0000 会**挂死 CPU** ——
+ *   如果放在 banner 之前，现象是"串口一个字都没有"，连"我是谁"都看不到。
+ *   放在 banner 之后：COM13 至少已经把 banner 打出来了，故障现场是
+ *   "有 banner、然后静默"，一眼区分。
+ * 代价（已写进报告）：**banner 不会出现在 J8 那个口上**（那时 UART0 还没开）。
+ *   上板验证时从 J8 发一条 `VER`/`STAT` 看回包即可；uart0_bringup() 之后
+ *   还会主动往两个口打一行 `# UART0 emio ok ...` 当"TX 方向的活体标记"。 */
+#if SCOPE_UART0_EMIO_ENABLE
+static void uart0_bringup(void)
+{
+    /* 先开两个门（APER bit20 + UART_CLK_CTRL bit0），再按同一套 CD/BAUDGEN 配。 */
+    g_uart0_ok     = (uart0_clock_enable() != 0) ? 1U : 0U;
+    g_uart0_mirror = 1U;                     /* 默认镜像：两个口输出同样的字节 */
+    if (g_uart0_ok != 0U) {
+#if SCOPE_UART_RX_ENABLE
+        uart_init_port(SCOPE_UART0_BASE, 1);
+#else
+        uart_init_port(SCOPE_UART0_BASE, 0);
+#endif
+#ifndef SCOPE_HOST_TEST
+        /* 活体自检：APER 门开了之后读一次 SR。
+         *   正常：bit3 TXEMPTY=1（TX FIFO 空）、其余是 RX 侧状态；
+         *   0x00000000 / 0xFFFFFFFF：外设根本没应答（门没开/位号错）⇒
+         *   **立刻关掉镜像与轮询**。宁可 J8 那个口不工作，也不能让每个字节都
+         *   卡在 TXFULL 的 50,000 次自旋上、把 COM13 的 11 KB/s 拖成 1 KB/s。
+         *   ★ 只判这两个"明显没人"的值，不判 TXEMPTY：不同版本 FIFO 的
+         *   空标志语义有差异，拿它当硬判据容易误杀。 */
+        g_uart0_sr = PS_RD(SCOPE_UART0_BASE + UART_SR_OFST);
+        if ((g_uart0_sr == 0U) || (g_uart0_sr == 0xFFFFFFFFUL)) {
+            g_uart0_ok     = 0U;
+            g_uart0_mirror = 0U;
+        }
+#endif
+    }
+}
+#endif /* SCOPE_UART0_EMIO_ENABLE */
 
 /* =============================================================================
  * 5. 时基与 1 kHz 节拍
@@ -1190,13 +1470,19 @@ static u32 elapsed_ms(u32 since)
 }
 
 /* =============================================================================
- * 4b. UART1 RX：非阻塞轮询 + 拼行 + 复用 scope_exec_line()（v2.5）
+ * 4b. UART RX：非阻塞轮询 + 拼行 + 复用 scope_exec_line()（v2.5 单口 → v3.1 双口）
  * -----------------------------------------------------------------------------
+ * v3.1 起**两个口**共用这一份实现（参数 = 端口号），不复制代码：
+ *   URX_PORT_MIO  = UART1 @0xE0001000（MIO48/49，COM13）—— 老字段 urx=/urxe=/urxr=
+ *   URX_PORT_EMIO = UART0 @0xE0000000（EMIO→A16/A17，J8/CP2103）—— 新字段 pux=/puxe=/puxr=
+ * 两口的行状态各自独立（见 §1.9 的 urx_port_t），所以 A 口半行未拼完时 B 口来
+ * 命令不会搅坏 A 口 —— 这是"两口同时来"能**串行化**的基础。
+ *
  * 为什么是"轮询"而不是中断：本固件没有装 IRQ 向量（start_ps_sd.S 只处理异常），
  * 给 UART 开中断要动 GIC/向量表，风险远大于收益；115200 下 64 B ≈ 5.6 ms 才
  * 攒满一个 FIFO，主循环的轮询密度远高于它。
  *
- * 每轮上限 SCOPE_URX_BUDGET = 64 字节（= RX FIFO 深度）：一次最多清空一个满
+ * 每轮每口上限 SCOPE_URX_BUDGET = 64 字节（= RX FIFO 深度）：一次最多清空一个满
  * FIFO。噪声 71 kB/s 时也是"每圈最多 64 B"，TX 回包/出帧始终有确定的机会
  * 插进来（预算论据见 scope_v1.h §9c）。
  *
@@ -1212,113 +1498,162 @@ static u32 elapsed_ms(u32 since)
  *
  * 防噪声回包风暴（悬空 RX 的关键工程约束）：串口噪声很少恰好是整行可打印
  * ASCII。行内只要混进一个非打印字节，整行丢弃、**不回复**；超长行（>63 B）
- * 丢弃到行尾并 g_urx_over++（每行只 +1）。这样 71 kB/s 噪声不会把 TX 淹掉，
- * 只会在 urx/urxe/urxr 上留下数字；合法命令里参数错的仍走现有 400/404。
+ * 丢弃到行尾并 over++（每行只 +1）。这样 71 kB/s 噪声不会把 TX 淹掉，
+ * 只会在 urx/urxe/urxr（或 pux/puxe/puxr）上留下数字。
  * 非法字节本身不单独回 # ERR 400 —— 那会在噪声下变成回包风暴，反而看不到
- * STAT。这是刻意取舍，不是漏实现。
+ * STAT。这是刻意取舍，不是漏实现。**两个口规则完全相同**（超长/脏行各自计数）。
  * ========================================================================== */
 #if SCOPE_UART_RX_ENABLE
 #ifdef SCOPE_HOST_TEST
-/* host 自测可以拨这个位来跑"RX 关"分支（等价于宏=0 编译出来的空函数）。 */
+/* host 自测可以拨这个位来跑"RX 关"分支（等价于宏=0 编译出来的空函数）。
+ * 只作用于 MIO 口（老判据的语义不变）；EMIO 口用 g_host_urx_off_emio。 */
 #define URX_GATE_OPEN() ((g_host_urx_off == 0U) ? 1 : 0)
+#if SCOPE_UART0_EMIO_ENABLE
+static u32 g_host_urx_off_emio;   /* EMIO 口的"RX 关"开关（新判据用） */
+#endif
 #else
 #define URX_GATE_OPEN() 1
 #endif
 
-static void urx_line_reset(void)
+/* 端口号 → 基地址。**唯一**一处把"端口"映射到"实例"的地方。 */
+static u32 urx_base(u32 port)
 {
-    g_urx_len      = 0U;
-    g_urx_dirty    = 0U;
-    g_urx_overlong = 0U;
+    return (port == URX_PORT_EMIO) ? SCOPE_UART0_BASE : SCOPE_UART1_BASE;
 }
 
-/* 行尾：按三种结局收尾，然后复位行状态。 */
-static void urx_line_end(void)
+static void urx_line_reset_p(u32 port)
 {
-    if (g_urx_overlong != 0U) {
-        g_urx_over++;                 /* 超长：整行丢弃，计数一次 */
-    } else if (g_urx_dirty != 0U) {
+    g_rx[port].len      = 0U;
+    g_rx[port].dirty    = 0U;
+    g_rx[port].overlong = 0U;
+}
+
+static void urx_line_reset(void) { urx_line_reset_p(URX_PORT_MIO); }
+
+/* 行尾：按三种结局收尾，然后复位行状态。
+ * 返回 1 = 本行真的交给 scope_exec_line() 执行了（供"一次只执行一条"用）。 */
+static int urx_line_end_p(u32 port)
+{
+    int ran = 0;
+
+    if (g_rx[port].overlong != 0U) {
+        g_rx[port].over++;                 /* 超长：整行丢弃，计数一次 */
+    } else if (g_rx[port].dirty != 0U) {
         /* 混入非打印字节：噪声行，静默丢弃（理由见上面的块注释）。 */
-    } else if (g_urx_len != 0U) {
-        g_urx_line[g_urx_len] = '\0';
-        (void)scope_exec_line(g_urx_line);   /* 与 JTAG/boot-script 同一入口 */
+    } else if (g_rx[port].len != 0U) {
+        g_rx[port].line[g_rx[port].len] = '\0';
+        (void)scope_exec_line(g_rx[port].line);   /* 与 JTAG/boot-script 同一入口 */
+        ran = 1;
     }
-    /* g_urx_len == 0 且不脏 ⇒ 空行：忽略（CRLF 的第二个字节就走这里）。 */
-    urx_line_reset();
+    /* len == 0 且不脏 ⇒ 空行：忽略（CRLF 的第二个字节就走这里）。 */
+    urx_line_reset_p(port);
+    return ran;
 }
 
-static void urx_line_byte(u8 b)
+/* 收一个字节。返回 1 = 这一字节结束了**一条被执行的命令**。 */
+static int urx_line_byte_p(u32 port, u8 b)
 {
     if ((b == '\r') || (b == '\n')) {
-        urx_line_end();
-        return;
+        return urx_line_end_p(port);
     }
-    if (g_urx_overlong != 0U) { return; }        /* 已经超长：丢到行尾为止 */
+    if (g_rx[port].overlong != 0U) { return 0; } /* 已经超长：丢到行尾为止 */
 
     if ((b >= 0x20U) && (b <= 0x7EU)) {
-        if (g_urx_len < (SCOPE_LINE_MAX - 1U)) {
-            g_urx_line[g_urx_len] = (char)b;
-            g_urx_len++;
+        if (g_rx[port].len < (SCOPE_LINE_MAX - 1U)) {
+            g_rx[port].line[g_rx[port].len] = (char)b;
+            g_rx[port].len++;
         } else {
-            g_urx_overlong = 1U;                 /* 超长：不再存，行尾计数 */
+            g_rx[port].overlong = 1U;            /* 超长：不再存，行尾计数 */
         }
-        return;
+        return 0;
     }
-    g_urx_dirty = 1U;                            /* 控制字符/高位字节：本行作废 */
+    g_rx[port].dirty = 1U;                       /* 控制字符/高位字节：本行作废 */
+    return 0;
 }
 
 /* urx_rate：最近 1000 ms 的字节/秒。与 duty 的窗口同一套写法（g_ms + elapsed_ms），
- * 窗口到期就"结算并重开"，所以它是"最近一个整秒"而不是"开机平均"。 */
-static void urx_rate_poll(void)
+ * 窗口到期就"结算并重开"，所以它是"最近一个整秒"而不是"开机平均"。
+ * ★ v3.1：两个口各一份窗口（互不干扰，STAT 的两个 rate 字段各读各的）。 */
+static void urx_rate_poll_p(u32 port)
 {
+    urx_port_t *s = &g_rx[port];
     u32 dms, dbytes;
 
-    if (g_urx_rate_on == 0U) {                   /* 开窗口 */
-        g_urx_rate_b0 = g_urx_bytes;
-        g_urx_rate_t0 = g_ms;
-        g_urx_rate_on = 1U;
+    if (s->rate_on == 0U) {                      /* 开窗口 */
+        s->rate_b0 = s->bytes;
+        s->rate_t0 = g_ms;
+        s->rate_on = 1U;
         return;
     }
-    dms = elapsed_ms(g_urx_rate_t0);
+    dms = elapsed_ms(s->rate_t0);
     if (dms < SCOPE_URX_RATE_WIN_MS) { return; } /* 窗口没满：保留上一次的值 */
 
-    dbytes = g_urx_bytes - g_urx_rate_b0;        /* u32 减法天然处理回绕 */
-    g_urx_rate = (u32)(((u64)dbytes * 1000ULL) / (u64)dms);
-    g_urx_rate_b0 = g_urx_bytes;                 /* 重开窗口 */
-    g_urx_rate_t0 = g_ms;
+    dbytes = s->bytes - s->rate_b0;              /* u32 减法天然处理回绕 */
+    s->rate = (u32)(((u64)dbytes * 1000ULL) / (u64)dms);
+    s->rate_b0 = s->bytes;                       /* 重开窗口 */
+    s->rate_t0 = g_ms;
+}
+
+/* 轮询**一个**口。返回 1 = 这一轮执行了一条命令（调用者据此"一次只跑一条"）。
+ * 不阻塞（除非读到一条命令，而命令本身的执行与 JTAG/boot-script 完全同代价）。 */
+static int urx_poll_port(u32 port)
+{
+    u32 base = urx_base(port);
+    u32 n = 0U;
+    u32 isr;
+    int ran = 0;
+
+    /* 错误位先数后清：ISR bit5=OVER（FIFO 满又来字节）bit6=FRAMING（停止位错），
+     * 两位都是 W1C。不清的话下一圈会把同一个事件再数一遍；只清数过的两位。
+     * ★ 每个口数自己的（urxe= / puxe= 分开报，混在一起就分不清是哪个口坏了）。 */
+    isr = uart_reg_rd(base, UART_ISR_OFST) & (UART_ISR_OVER | UART_ISR_FRAMING);
+    if (isr != 0U) {
+        if ((isr & UART_ISR_OVER) != 0U)    { g_rx[port].err++; }
+        if ((isr & UART_ISR_FRAMING) != 0U) { g_rx[port].err++; }
+        uart_reg_wr(base, UART_ISR_OFST, isr);
+    }
+
+    while (n < SCOPE_URX_BUDGET) {
+        if ((uart_reg_rd(base, UART_SR_OFST) & UART_SR_RXEMPTY) != 0U) { break; }
+        if (urx_line_byte_p(port, (u8)(uart_reg_rd(base, UART_FIFO_OFST) & 0xFFU)) != 0) {
+            ran = 1;                 /* 这一字节结束了一条命令 ⇒ 本轮到此为止 */
+        }
+        g_rx[port].bytes++;
+        n++;
+        if (ran != 0) { break; }
+    }
+    urx_rate_poll_p(port);
+    return ran;
 }
 #endif /* SCOPE_UART_RX_ENABLE */
 
-/* 每圈调一次。**不阻塞**（除非读到一条命令，而命令本身的执行与 JTAG/boot-script
- * 完全同代价）；没有字节时只读 1 次 SR + 1 次 ISR。 */
+/* 每圈调一次。两个口的**串行化**就在这里：
+ *   ① 单线程主循环 ⇒ 同一时刻只有一个 urx_poll_port 在跑（不会真正重入）；
+ *   ② 每口独立的行缓冲 ⇒ 两个口各拼各的行，互不覆盖；
+ *   ③ **一次最多执行一条命令**：MIO 口这一轮执行了就直接返回，EMIO 口下一轮再来。
+ *      这样"两口同时来命令"是排队执行，不会出现"一条命令执行到一半被另一条打断"
+ *      （命令本身会阻塞发帧几百毫秒，打断的代价是帧被撕开）。
+ *   ④ 顺序固定：先 MIO（COM13 控制台），再 EMIO（J8）。老行为不变。 */
 static void uart_rx_poll(void)
 {
 #if !SCOPE_UART_RX_ENABLE
     /* 宏=0（编译期）：空函数 —— 一个 UART 寄存器都不读，TX 行为不受影响。 */
     return;
 #else
-    u32 n = 0U;
-    u32 isr;
-
-    if (URX_GATE_OPEN() == 0) { return; }        /* host 专用：模拟 RX 关 */
-
-    /* 错误位先数后清：ISR bit5=OVER（FIFO 满又来字节）bit6=FRAMING（停止位错），
-     * 两位都是 W1C。不清的话下一圈会把同一个事件再数一遍；只清数过的两位。 */
-    isr = uart_reg_rd(UART_ISR_OFST) & (UART_ISR_OVER | UART_ISR_FRAMING);
-    if (isr != 0U) {
-        if ((isr & UART_ISR_OVER) != 0U)    { g_urx_err++; }
-        if ((isr & UART_ISR_FRAMING) != 0U) { g_urx_err++; }
-        uart_reg_wr(UART_ISR_OFST, isr);
-    }
-
-    while (n < SCOPE_URX_BUDGET) {
-        if ((uart_reg_rd(UART_SR_OFST) & UART_SR_RXEMPTY) != 0U) { break; }
-        urx_line_byte((u8)(uart_reg_rd(UART_FIFO_OFST) & 0xFFU));
-        g_urx_bytes++;
-        n++;
-    }
-    urx_rate_poll();
+#ifdef SCOPE_HOST_TEST
+    if (URX_GATE_OPEN() == 0) { return; }         /* host 专用：模拟 MIO 口 RX 关 */
+    if (urx_poll_port(URX_PORT_MIO) != 0) { return; }
+#if SCOPE_UART0_EMIO_ENABLE
+    if (g_host_urx_off_emio == 0U) { (void)urx_poll_port(URX_PORT_EMIO); }
 #endif
+#else
+    if (urx_poll_port(URX_PORT_MIO) != 0) { return; }
+#if SCOPE_UART0_EMIO_ENABLE
+    /* ★ 只有 g_uart0_ok=1 才轮询 UART0：门没开时读它会挂死（header §9a 第 1 条）。 */
+    if (g_uart0_ok != 0U) { (void)urx_poll_port(URX_PORT_EMIO); }
+#endif
+#endif
+#endif /* SCOPE_UART_RX_ENABLE */
 }
 
 /* 忙等 ms 毫秒，只喂节拍（与 PLCLK TICK 同一条路径：GT 在跑就用 GT，host/兜底
@@ -2597,7 +2932,11 @@ static char *fmt_hex8(char *p, u32 v)
 static int fn_stat(int argc, char **argv)
 {
     u32 cnt, st, lvl, blk;
-    char tail[224];
+    /* ★ v3.1：从 224 加到 320 —— 尾部又多了 pux=/puxe=/puxr= 三个十进制字段
+     * （最坏各 10/10/6 位 = 26 位 + 3 个键名 17 B + 空格），
+     * 原来 224 的最坏占用已经 ~195 B，再加 47 会越界。这只是栈上缓冲，
+     * 不动任何字段顺序/含义。 */
+    char tail[320];
     char *p = tail;
 
     (void)argc;
@@ -2691,6 +3030,19 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, " urx=");  p = fmt_num(p, g_urx_bytes);
     p = fmt_str(p, " urxe="); p = fmt_num(p, g_urx_err);
     p = fmt_str(p, " urxr="); p = fmt_num(p, g_urx_rate);
+    /* ★ v3.1 尾字段（**只追加在整行最后**，前面的字段一个都不动）：
+     *   pux=   UART0(EMIO→A16/A17, J8 那个口) 开机以来收到的总字节数
+     *   puxe=  该口的 RX 溢出(OVER)+帧错误(FRAMING) 次数
+     *   puxr=  该口最近 1000 ms 的字节/秒
+     * 为什么叫 pux：urx 已经被 UART1 占了，老抓包/老夹具/accept.py 都按名字取
+     *   ` urx=`；改老名字会直接掀翻八份夹具的解析。p = PL side，前缀区分两个口。
+     * 判读与 urx 完全同构（见 §1.9）：puxr≈0 ⇒ J8 的 RX 没信号（没接/接错/被拉死）
+     * ⇒ 或 UART0 的门没开（上板第一件事看 banner 后面那行 `# UART0 emio ok`）；
+     * puxr 几万且无可打印行 ⇒ 悬空收噪声；能回 "# HELP" ⇒ 第二通道成立。
+     * ★ 门没开 / 编译期关掉时这三个恒 0（不是"读不到"，是**故意不碰**）。 */
+    p = fmt_str(p, " pux=");  p = fmt_num(p, g_rx[URX_PORT_EMIO].bytes);
+    p = fmt_str(p, " puxe="); p = fmt_num(p, g_rx[URX_PORT_EMIO].err);
+    p = fmt_str(p, " puxr="); p = fmt_num(p, g_rx[URX_PORT_EMIO].rate);
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -2774,33 +3126,233 @@ static int fn_env(int argc, char **argv)
 }
 
 /* -------------------------------- 11.6 CH / LVL / TRG -------------------- */
+/* ---- v3.0：XADC 序列器运行时重配（DRP 写通道，idx23/24/25）-----------------
+ * 为什么固件要干这件事：BD 里的 xadc_wiz 用 `STARTUP_CHANNEL_SELECTION /
+ * XADC_STARUP_SELECTION = channel_sequencer` 启动、三路 VAUX 使能（见
+ * fpga/build_min.tcl §5.6c），生成的 INIT_41=0x21A0（连续序列）、INIT_49=0x0C04。
+ * 固件这一层再做一次**显式重写 + 读回自证**，理由是：
+ *   ① 复位（xadc_0/reset_in）会把配置寄存器从 INIT_* 重载，固件不该依赖"重载值";
+ *   ② "序列器真的换了模式/真的开了三路"是这块板上唯一不可控的假设 —— 必须读回来。
+ *
+ * ★ 本文件的态度：**先写、再读回自证、证不过就明说"只有 AD11"**。
+ *   读回走的是采样器自己的 DRP 读通路：把 idx39 的 ch0 指到配置地址（0x41/0x49），
+ *   采样器下一次 DRP 读就会把该地址的值放进 last_data（idx41），读 idx41 即得。
+ *   这条通路在 sim/tb_xadc_cfg.sv 的 T4 里被钉住（idx41 必须跟着 0x41 变）。
+ * ------------------------------------------------------------------------- */
+static int xadc_cfg_write(u32 addr, u32 data)
+{
+    u32 t0;
+
+    mmio_wr(IDX_XADC_CFG_ADDR, addr & 0x7FU);
+    mmio_wr(IDX_XADC_CFG_DATA, data & 0xFFFFU);
+    mmio_wr(IDX_XADC_CFG_GO, 1U);              /* bit0 = 触发一次 DRP 写 */
+    t0 = g_ms;
+    while ((mmio_rd(IDX_XADC_CFG_GO) & 0x2U) == 0U) {   /* bit1 = done */
+        if (elapsed_ms(t0) > 5U) { return -1; }         /* 5 ms 超时：不假装成功 */
+        tick_poll();
+    }
+    return 0;
+}
+
+/* 读回一个 DRP 地址的值 —— **必须等"一次真的 DRP 读完成"，不能只等时间**。
+ * ★ 为什么（2026-11-30 上板实测，CHDBG 四行）：
+ *   序列器占着 DRP，配置寄存器的读请求经常被丢掉。实测 2 ms 窗口内的完成次数：
+ *     a=0x00（温度）217~233 次、a=0x1B（AD11 结果）127~226 次，
+ *     而 a=0x41 只有 19→0 次、a=0x49 只有 0→1 次。
+ *   固定等 2 ms 的旧写法于是读到**上一个地址留下的旧值**（表现为"晚一拍"：
+ *   读 0x49 拿到 0x21A0、CH 1 的 rb41 拿到 0x0C04）。
+ * ★ 正确做法：切完 idx39 等 **ADC_CNT 涨 2 次**（idx40 只在一次 DRP 读真的
+ *   走到 S_CAP 时才 +1），再取 idx41；同一地址连读两次要求一致，最多试 3 轮 /
+ *   总超时 20 ms。超时或两次不一致 ⇒ 返回 -1，调用者回 ERR —— **不猜**。
+ * ★ 副作用：这段窗口里 FIFO 会灌进配置字，调用者事后必须 GCTL.RESET 清掉。 */
+static int xadc_cfg_read(u32 addr, u32 *out)
+{
+    u32 t0, c0, v1, v2;
+    int tries;
+
+    mmio_wr(IDX_ADC_CH, addr & 0x7FU);         /* ch1_en=0, ch0=addr */
+    t0 = g_ms;
+    for (tries = 0; tries < 3; tries++) {
+        /* 等"至少一次真的 DRP 读完成"：ADC_CNT 只在一次读走到 S_CAP 时才 +1。
+         * 单次配置地址读的接受率很低（实测 ~1%），所以这里**等事件，不等时间**；
+         * 预算 60 ms（≈7000 次轮询 ⇒ 按 1% 算仍有 99% 以上的命中机会）。 */
+        c0 = mmio_rd(IDX_ADC_CNT);
+        while (mmio_rd(IDX_ADC_CNT) == c0) {
+            if (elapsed_ms(t0) > 60U) { return -1; }
+            tick_poll();
+        }
+        v1 = mmio_rd(IDX_ADC_LAST) & 0xFFFFU;
+        /* 再等一次完成，确认同一地址连读两次一致（防"晚一拍"的旧值） */
+        c0 = mmio_rd(IDX_ADC_CNT);
+        while (mmio_rd(IDX_ADC_CNT) == c0) {
+            if (elapsed_ms(t0) > 60U) { return -1; }
+            tick_poll();
+        }
+        v2 = mmio_rd(IDX_ADC_LAST) & 0xFFFFU;
+        if (v1 == v2) { *out = v1; return 0; }
+    }
+    return -1;
+}
+
+#ifndef SCOPE_CH_DBG
+#define SCOPE_CH_DBG 0     /* 0 = 交付固件；1 = 只给 -DSCOPE_CH_DBG=1 的诊断 ELF */
+#endif
+
+#if SCOPE_CH_DBG
+/* 临时诊断（默认不编译）：回答"读回到底可不可信"这一个问题。
+ * 对每个地址把采样器的 DRP 读地址指过去、等 2 ms、读 idx41 两次，并用 idx40 的
+ * 增量数"这段时间里真的完成了几次 DRP 读"：
+ *   dcnt ≈ 230 ⇒ 读完成过，v1/v2 就是 XADC 返回的值（读通路可信）；
+ *   dcnt ≈ 0   ⇒ 这次 DRP 读基本没完成（v1/v2 是**上一个地址**的旧值，别信）。
+ * ★ 2026-11-30 上板就是这么定位到"晚一拍"的：a=0x41 dcnt=19、a=0x49 dcnt=0，
+ *   而 a=0x00/a=0x1B 的 dcnt 是 217~233 ⇒ 配置寄存器读请求大量被序列器挤掉。
+ * 一行一条，共 4 行：0x00=温度通道(对照)、0x1B=AD11结果、0x41/0x49=配置寄存器。 */
+static void ch_dbg_probe(const char *tag)
+{
+    static const u32 addr[4] = { 0x00U, 0x1BU, 0x41U, 0x49U };
+    u32 i, c0, c1, v1, v2, t0;
+
+    for (i = 0U; i < 4U; i++) {
+        mmio_wr(IDX_ADC_CH, addr[i] & 0x7FU);
+        c0 = mmio_rd(IDX_ADC_CNT);
+        t0 = g_ms;
+        while (elapsed_ms(t0) < 2U) { tick_poll(); }
+        c1 = mmio_rd(IDX_ADC_CNT);
+        v1 = mmio_rd(IDX_ADC_LAST) & 0xFFFFU;
+        v2 = mmio_rd(IDX_ADC_LAST) & 0xFFFFU;
+        uart_puts("# CHDBG ");
+        uart_puts(tag);
+        uart_puts(" a=");
+        uart_put_u32(addr[i]);
+        uart_puts(" v1=");
+        uart_put_hex(v1);
+        uart_puts(" v2=");
+        uart_put_hex(v2);
+        uart_puts(" dcnt=");
+        uart_put_u32(c1 - c0);
+        uart_nl();
+    }
+}
+#endif
+
 static int fn_ch(int argc, char **argv)
 {
-    u32 v, reg;
+    static const u32 xadc_addr[3] = { XADC_CH_AD11, XADC_CH_AD10, XADC_CH_AD2 };
+    u32 v, rb41, rb49;
+    int rd41, rd49;
+    char msg[80];
+    char *p;
 
     if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > SCOPE_CH_MAX)) {
         err_reply(ERR_BAD_ARG, "bad_arg (CH 0|1|2)");
         return ERR_BAD_ARG;
     }
-    g_ch = v;
 
-    /* idx39 编码：{ch1_en[15], ch1[14:8], ch0[6:0]}（CSV 复位值 0x0000161B）。
-     * 0 = 只 AD11(0x1B)；1/2 = 再开 AD6(0x16) ⇒ 0x0000961B。
-     * ★ 当前 board_top_ps_rec.sv 把 XADC 通道硬接成 0x00（片内温度），所以
-     *   这颗位流下 CH 只是记在影子里 —— 正好也符合 H5"没有读回"。
-     * ★ 绝不能写 0x2 到 idx38（H3），这里写的是 idx39，无关。 */
-    switch (v) {
-    case 0U:  reg = 0x0000161BUL; break;     /* ch1_en=0, ch1=0x16, ch0=0x1B */
-    case 1U:  reg = 0x0000961BUL; break;     /* ch1_en=1 再开 AD6          */
-    default:  reg = 0x0000961BUL; break;     /* CH2 与 CH1 等价（v1 只有两路） */
+    /* CH 0 = AD11：不依赖任何重配（旧位流的 INIT_40 就是 0x1B，新位流的序列里也有
+     * VAUX11）。ch1_en 关掉 ⇒ 采样器只轮询 ch0 一路；三路由序列器在硬件里轮，
+     * FIFO 里永远是同一个通道的样本 —— 帧/测量语义与 v1 逐字一致。 */
+    if (v == 0U) {
+        g_ch = 0U;
+        mmio_wr(IDX_ADC_CH, xadc_addr[0]);
+        ok_begin();
+        uart_puts("CH 0");
+        uart_nl();
+        return 0;
     }
-    mmio_wr(IDX_ADC_CH, reg);
+
+    /* CH 1/2：先把序列器钉成"连续序列 + 三通道使能"，再读回自证。
+     * ★ VAUX 的使能在 **0x49**（bit n = VAUXn），0x48 是片内通道 —— 见 scope_v1.h 的注释。 */
+#if SCOPE_CH_DBG
+    ch_dbg_probe("pre");
+#endif
+    if ((xadc_cfg_write(XADC_DRP_CFG49, XADC_CFG49_TRI) != 0)
+        || (xadc_cfg_write(XADC_DRP_CFG41, XADC_CFG41_SEQ2) != 0)) {
+        rb41 = 0U;
+        rb49 = 0U;
+        goto fallback;
+    }
+    /* 读回自证：两次都必须"真的读到"，读不到（-1）就不猜。
+     * ★ 2026-11-30 上板事实：写是必然落地的（CFG_GO.done=1 已实测），
+     *   但**配置地址的 DRP 读经常被序列器挤掉**（2 ms 窗口内完成 0~19 次，
+     *   而同一窗口读 0x00/0x1B 能完成 217~233 次）。所以这里等"事件"不等时间；
+     *   万一真的读不回来，**不能因此否定写**（那是观测不到，不是没写成）。 */
+    rd41 = (xadc_cfg_read(XADC_DRP_CFG41, &rb41) == 0);
+    rd49 = (xadc_cfg_read(XADC_DRP_CFG49, &rb49) == 0);
+#if SCOPE_CH_DBG
+    {
+        u32 g = mmio_rd(IDX_XADC_CFG_GO);
+
+        ch_dbg_probe("post");
+        uart_puts("# CHDBG go=0x");
+        uart_put_hex(g);
+        uart_puts(" (bit1=done bit2=busy)");
+        uart_nl();
+    }
+#endif
+    /* 读到了就必须对：读回值说明配置**没**写成 ⇒ 这才是真故障 */
+    if (rd41 && ((rb41 & XADC_SEQ_MASK) != (XADC_CFG41_SEQ2 & XADC_SEQ_MASK))) {
+        goto fallback;
+    }
+    if (rd49 && ((rb49 & XADC_CFG49_TRI) != XADC_CFG49_TRI)) {
+        goto fallback;
+    }
+
+    /* 到这里：两个 DRP 写都收到了 DRDY（done），读回（若读到）也全对。
+     * 把采样器指到用户要的那一路，再清掉自证时灌进 FIFO 的配置字。
+     * ★ GCTL.RESET 只清 FIFO/计数，不改 run/en（rec_mmio 的 RESET 语义）。
+     * ★ v3.0：OK 回包里带上**读回证据**（rb41/rb49）—— 上板时这一行就是
+     *   "真的换了模式、真的开了三路"的唯一凭据。老格式 `# OK CH 1` 仍是前缀，
+     *   所以任何 strstr("# OK CH 1") 的检查照样过。
+     *   万一读回被 DRP 仲裁拒了（rd41/rd49 = 0），就明说"写成功、读不到"，
+     *   **不用 ERR 冒充故障**（写确实落地了，证据是 CFG_GO.done）。 */
+    mmio_wr(IDX_ADC_CH, xadc_addr[v]);
+    mmio_wr(IDX_GCTL, GCTL_RESET);
+    g_ch = v;
 
     ok_begin();
     uart_puts("CH ");
     uart_put_u32(v);
+    if (rd41 && rd49) {
+        uart_puts(" rb41=");
+        uart_put_hex(rb41);
+        uart_puts(" rb49=");
+        uart_put_hex(rb49);
+    } else {
+        uart_puts(" cfg=written no_cfg_readback");
+    }
     uart_nl();
     return 0;
+
+fallback:
+    /* 诚实的失败路径：写没完成 / 读不回来 / 读回值与目标不符。
+     * ★ 措辞纪律（2026-11-30 上板教训）：**只说"读到了什么"，不假设"IP 是什么"**。
+     *   原来那句 "single-channel IP" 是错的 —— e5 的序列器上电就是三通道
+     *   （INIT_41=0x21A0 / INIT_49=0x0C04，读回也证明它可读可写）。
+     *   所以这里报 drp cfg unverified + 两个读回原值，让人一眼看出是哪一步不对。 */
+    mmio_wr(IDX_ADC_CH, xadc_addr[0]);
+    mmio_wr(IDX_GCTL, GCTL_RESET);
+    g_ch = 0U;
+    {
+        static const char pre[] = "bad_arg (XADC DRP cfg unverified; rb41=0x";
+        static const char hx[]  = "0123456789abcdef";
+        u32 i = 0U;
+        int k;
+
+        p = msg;
+        while (pre[i] != '\0') { *p++ = pre[i]; i++; }
+        for (k = 3; k >= 0; k--) {
+            *p++ = hx[(rb41 >> (unsigned)(k * 4)) & 0xFU];
+        }
+        *p++ = ' '; *p++ = 'r'; *p++ = 'b'; *p++ = '4'; *p++ = '9';
+        *p++ = '='; *p++ = '0'; *p++ = 'x';
+        for (k = 3; k >= 0; k--) {
+            *p++ = hx[(rb49 >> (unsigned)(k * 4)) & 0xFU];
+        }
+        *p++ = ')';
+        *p   = '\0';
+    }
+    err_reply(ERR_BAD_ARG, msg);
+    return ERR_BAD_ARG;
 }
 
 /* LVL —— 触发电平，同时是**越界报警的电平**（v2.0）。
@@ -4379,6 +4931,19 @@ static void state_defaults(void)
     g_urx_rate_on = 0U;
     g_urx_over    = 0U;
     urx_line_reset();
+    /* v3.1：EMIO 口（UART0/J8）的观察量与行状态同样清零 —— 两个口的计数
+     * 必须各自从 0 开始，否则热重入后 pux 会带着上一轮的数。
+     * ★ 这里**不清** g_uart0_ok/g_uart0_mirror：它们是 uart0_bringup() 的结果，
+     *   而 state_defaults() 在 uart0_bringup() **之前**跑（main 的顺序：
+     *   state_defaults -> banner -> uart0_bringup）。清掉就永远不会开。 */
+    g_rx[URX_PORT_EMIO].bytes    = 0U;
+    g_rx[URX_PORT_EMIO].err      = 0U;
+    g_rx[URX_PORT_EMIO].rate     = 0U;
+    g_rx[URX_PORT_EMIO].rate_b0  = 0U;
+    g_rx[URX_PORT_EMIO].rate_t0  = 0U;
+    g_rx[URX_PORT_EMIO].rate_on  = 0U;
+    g_rx[URX_PORT_EMIO].over     = 0U;
+    urx_line_reset_p(URX_PORT_EMIO);
 #endif
     g_meas_min   = 0U;
     g_meas_max   = 0U;
@@ -4688,6 +5253,33 @@ int main(void)
     state_defaults();                 /* 纯软件状态，不碰 MMIO */
     banner(br, lvl, rst, clk, SCOPE_MAGIC_UNREAD);
 
+#if SCOPE_UART0_EMIO_ENABLE
+    /* ★ v3.1：第二条串口（UART0/EMIO→A16/A17）放在 **banner 之后**才初始化。
+     * 理由见 uart0_bringup() 的注释：万一 UART0 的时钟门/寄存器访问把 CPU 挂住，
+     * COM13 上至少已经有 banner，故障现象是"有 banner 然后静默"（可判读），
+     * 而不是"整块板子一个字都不出"（不可判读）。
+     * 活体标记：这一行同时打到 COM13 与 J8 —— J8 那边**不用先发命令**就能确认
+     * TX 方向通了（A17 → CP2103 → PC）。RX 方向要靠发一条命令来回包验证。 */
+    uart0_bringup();
+    if (g_uart0_ok != 0U) {
+        /* 三个读回值一起打：sr 是 UART0 自己的、uartclk/aper 是 SLCR 的。
+         * 上板时这一行就是"第二个口到底活没活"的第一手证据（两个口都能看到）：
+         *   sr      bit3(0x08) 应为 1 = TXEMPTY；
+         *   uartclk 应为 0x00001003（bit0 CLKACT0 + bit1 CLKACT1）；
+         *   aper    应为 0x017C000D（bit20 UART0 + bit21 UART1）。 */
+        uart_puts("# UART0 emio ok baud=115200 rx=A16 tx=A17 sr=");
+        uart_put_hex(g_uart0_sr);
+        uart_puts(" uartclk=");
+        uart_put_hex(PS_RD(SLCR_BASE + UART_CLK_CTRL_OFST));
+        uart_puts(" aper=");
+        uart_put_hex(PS_RD(SLCR_BASE + SLCR_APER_CLK_CTRL_OFST));
+        uart_nl();
+    } else {
+        uart_puts("# WARN uart0(emio) disabled: no clock/register response");
+        uart_nl();
+    }
+#endif
+
     /* ↓ 以下保持原来的启动流程（顺序不变），只是全部挪到 banner 之后了。 */
     trig_flush();
     /* v2.0：把 ALM_CTL 的缺省配置（en=1 / margin=64）真的写一次 idx20。
@@ -4800,6 +5392,11 @@ int main(void)
 
     host_early_init();
     uart_init();
+#if SCOPE_UART0_EMIO_ENABLE
+    /* v3.1：固件 main 是在 banner 之后才开 UART0 的（见 uart0_bringup 的注释），
+     * host 自测没有 banner，但要在新判据之前把同一个入口跑一遍。 */
+    uart0_bringup();
+#endif
     tick_init();
     host_slcr_init();                 /* 假 SLCR：FCLK0=0x3C01（act=0） */
     state_defaults();
@@ -4892,6 +5489,15 @@ int main(void)
 
     hsend("CH 1");
     bad += hcheck("CH ok", strstr(g_out, "# OK CH 1") != NULL);
+    /* v3.0：CH 1 必须先写序列器、再读回自证，通过了才回 OK 并记住通道 */
+    bad += hcheck("CH 1 verified 3-channel sequencer", g_ch == 1U);
+    hsend("CH 2");
+    bad += hcheck("CH 2 ok (AD2 wired)", strstr(g_out, "# OK CH 2") != NULL);
+    bad += hcheck("CH 2 remembered", g_ch == 2U);
+    hsend("CH 1");
+    bad += hcheck("CH back to 1 (restore state)", g_ch == 1U);
+    hsend("CH 3");
+    bad += hcheck("CH range err", g_last_rc == (u32)ERR_BAD_ARG);
     hsend("LVL 3000");
     bad += hcheck("LVL ok", strstr(g_out, "# OK LVL 3000") != NULL);
     hsend("TRG 1 F");
@@ -6084,6 +6690,103 @@ int main(void)
         bad += hcheck("RX off build: uart_rx_poll is a no-op",
                       (g_urx_bytes == b0) && (g_out_len == 0U)
                       && (host_uart_rx_pending() == 4U));
+#endif
+    }
+
+    /* =========================================================================
+     * v3.1：第二条串口 = PS UART0(EMIO) 的 host 判据   假 UART 见 §3a（g_host_u[]）。
+     * 锁死这几件事：两个实例都被初始化成"收发都开"、EMIO 口能执行命令、
+     * STAT 只追加的 pux/puxe/puxr 与 EMIO 口的计数一致、超长行在 EMIO 口
+     * 单独计数（不污染 urx 的老计数）、两个口同时来命令时**一次只执行一条**。
+     * 为什么这些判据值得存在：v3.1 的全部风险都在"两个实例共用一个实现"上 ——
+     * 端口号传错、行状态被对方覆盖、镜像漏写，都不会崩，只会悄悄不工作。
+     * ====================================================================== */
+    {
+#if SCOPE_UART_RX_ENABLE && SCOPE_UART0_EMIO_ENABLE
+        u32 v, b0, n0;
+
+        /* (1) 两个实例的 CR：都是 TXEN|RXEN（0x14），且 DIS 位为 0 */
+        bad += hcheck("UART0(EMIO) CR = TXEN|RXEN (same as UART1)",
+                      ((g_host_u[URX_PORT_EMIO].cr & (UART_CR_TXEN | UART_CR_RXEN))
+                       == (UART_CR_TXEN | UART_CR_RXEN))
+                      && ((g_host_u[URX_PORT_EMIO].cr
+                           & (UART_CR_RXDIS | UART_CR_TXDIS)) == 0U)
+                      && (g_host_u[URX_PORT_MIO].cr
+                          == g_host_u[URX_PORT_EMIO].cr));
+        bad += hcheck("uart0_bringup armed the mirror (ok=1 mirror=1)",
+                      (g_uart0_ok == 1U) && (g_uart0_mirror == 1U));
+
+        /* (2) EMIO 口收命令、走同一个 scope_exec_line() */
+        host_uart_rx_clear();
+        host_uart0_rx_clear();
+        host_out_reset();
+        host_uart0_rx_inject("VER\n");
+        uart_rx_poll();
+        bad += hcheck("EMIO RX dispatches through scope_exec_line",
+                      strstr(g_out, "# VER fw=") != NULL);
+
+        /* (3) 字节计数按口分开：EMIO 灌 "STAT\r\n" = 6 B，pux 必须 +6、urx 不动 */
+        host_uart0_rx_clear();
+        host_out_reset();
+        b0 = g_rx[URX_PORT_EMIO].bytes;
+        {
+            u32 m0 = g_urx_bytes;
+            host_uart0_rx_inject("STAT\r\n");
+            uart_rx_poll();                  /* \r 处执行一条，剩 \n */
+            uart_rx_poll();                  /* 空行 */
+            bad += hcheck("EMIO byte count goes to pux only",
+                          (g_rx[URX_PORT_EMIO].bytes - b0) == 6U
+                          && (g_urx_bytes == m0));
+            bad += hcheck("EMIO command replied (# STAT)",
+                          strncmp(g_out, "# STAT ", 7) == 0);
+        }
+
+        /* (4) STAT 尾部有 pux=/puxe=/puxr=，且 pux 就是 EMIO 口的字节数 */
+        hsend("STAT");
+        v = 0xFFFFFFFFUL;
+        bad += hcheck("STAT tail has pux=", hfield(" pux=", &v) == 0);
+        bad += hcheck("STAT pux == EMIO RX bytes", v == g_rx[URX_PORT_EMIO].bytes);
+        bad += hcheck("STAT tail has puxe= and puxr=",
+                      (hfield(" puxe=", &v) == 0) && (hfield(" puxr=", &v) == 0));
+
+        /* (5) 超长行在 EMIO 口单独计数：EMIO 的 over +1，MIO 的 over 不动 */
+        host_uart0_rx_clear();
+        host_out_reset();
+        {
+            u32 o0 = g_rx[URX_PORT_EMIO].over;
+            u32 m0 = g_urx_over;
+            for (n0 = 0U; n0 < 100U; n0++) {
+                host_uart0_rx_inject("Z");
+                if (host_uart0_rx_pending() >= 32U) { uart_rx_poll(); }
+            }
+            host_uart0_rx_inject("\r");
+            while (host_uart0_rx_pending() != 0U) { uart_rx_poll(); }
+            bad += hcheck("EMIO overlong line counted on its own port only",
+                          (g_rx[URX_PORT_EMIO].over == (o0 + 1U))
+                          && (g_urx_over == m0) && (g_out_len == 0U));
+        }
+
+        /* (6) 两口同时来命令：一次轮询只执行**一条**（先 MIO，后 EMIO） */
+        host_uart_rx_clear();
+        host_uart0_rx_clear();
+        host_out_reset();
+        host_uart_rx_inject("VER\n");
+        host_uart0_rx_inject("STAT\r\n");
+        uart_rx_poll();
+        bad += hcheck("two ports: 1st poll runs MIO command only",
+                      (strstr(g_out, "# VER fw=") != NULL)
+                      && (strstr(g_out, "# STAT ") == NULL)
+                      && (host_uart0_rx_pending() != 0U));
+        host_out_reset();
+        uart_rx_poll();
+        bad += hcheck("two ports: 2nd poll runs the EMIO command",
+                      strncmp(g_out, "# STAT ", 7) == 0);
+
+        /* 清场：EMIO 口别把半行留给后面的判据 */
+        host_uart0_rx_clear();
+        g_rx[URX_PORT_EMIO].len      = 0U;
+        g_rx[URX_PORT_EMIO].dirty    = 0U;
+        g_rx[URX_PORT_EMIO].overlong = 0U;
 #endif
     }
 

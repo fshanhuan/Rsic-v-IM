@@ -158,6 +158,19 @@ module rec_mmio (
     input  wire  [15:0] adc_frame_cnt,  // 采样器：已完成帧数
     input  wire  [10:0] adc_frame_pos,  // 采样器：当前帧内位置
 
+    /* ---- v3.0（2026-11-30）：XADC 序列器运行时重配（DRP 写通道）----
+     * 为什么需要：BD 里的 `xadc_wiz:3.3` 的 SEQUENCER_MODE 是禁用参数，永远
+     *   single-channel 启动；要用 {AD11,AD10,AD2} 三通道只能在运行时用 DRP 写
+     *   0x41（序列器模式）/0x48（通道使能）。寄存器面就是下面的 idx23/24/25。
+     * 号的选择：docs/寄存器表_v1.md §6 的空号里挑 **23/24/25**（0x5C/0x60/0x64）——
+     *   不碰 55/56/57（软核发布视图）、不碰 60..63（IROM 写窗口）、不碰 21。
+     * ★ 这三根是**板级内部边带**，和 idx47..50 一样：不改变 AXI 从口的形状。 */
+    output logic [ 6:0] cfg_addr,       // idx23 CFG_ADDR：7 位 DRP 地址（有读回）
+    output logic [15:0] cfg_data,       // idx24 CFG_DATA：16 位写数据（有读回）
+    output logic        cfg_go,         // idx25 CFG_GO：写 1 → 单拍请求一次 DRP 写
+    input  wire         cfg_done,       // 采样器：DRP 写完成（单拍，DRDY 收到）
+    input  wire         cfg_busy,       // 采样器：写通道还在排队/进行
+
     /* ---- S4：触发单元配置与结果 ---- */
     output logic [15:0] trig_th,
     output logic [ 1:0] trig_mode,
@@ -485,6 +498,62 @@ module rec_mmio (
         end
     end
 
+    /* ------------------ v3.0：idx23/24/25 XADC 配置写通道（DRP）------------------
+     * 一句话：**把"单通道 IP"在运行时改成三通道连续序列的唯一入口**。
+     *   idx23 CFG_ADDR  RW  [6:0] DRP 地址（例：0x41 = Config Reg 1、0x48 = 序列器通道使能）
+     *   idx24 CFG_DATA  RW  [15:0] DRP 写数据
+     *   idx25 CFG_GO    W bit0=1 触发一次写（单拍）；R bit1=done bit2=busy
+     * 语义细节（固件与 TB 都按这个来）：
+     *   · 写 CFG_ADDR/CFG_DATA 只更新影子，**不产生任何 DRP 动作**（可随时写）；
+     *   · 写 CFG_GO.bit0 ⇒ 采样器在**它读状态机的空闲拍**插入一次 DRP 写；
+     *   · 读 CFG_GO.bit1 = done **粘滞**（写完置 1，下一次写 CFG_GO.bit0 清 0，
+     *     写 CFG_GO.bit3 也能清）；bit2 = busy（采样器还在排队/进行）；
+     *   · 没有"DRP 异常"位：采样器的 256 拍看门狗一超时就放弃，done 永远不置
+     *     ⇒ 固件靠**超时**判失败（宁可报错，也不假装写成功）。
+     * ★ 复位：三个影子都清 0，done 清 0。**复位不会自动重配序列器**（固件负责）。
+     * ★ 硬件侧：XADC 的配置寄存器在 rst/reset_in 时会从 INIT_* 重新载入 ⇒
+     *   序列器回到 single-channel。固件靠**读回 0x41/0x48** 自证，不靠假设。
+     * ------------------------------------------------------------------------- */
+    logic [ 6:0] cfg_addr_r;
+    logic [15:0] cfg_data_r;
+    logic        cfg_go_r;              // 单拍请求
+    logic        cfg_done_l;            // done 粘滞位
+    /* case-equality：老 TB 上这两根悬空（z）时当 0 处理，不污染读回值 */
+    wire         cfg_done_i = (cfg_done === 1'b1);
+    wire         cfg_busy_i = (cfg_busy === 1'b1);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cfg_addr_r <= 7'd0;
+            cfg_data_r <= 16'd0;
+            cfg_go_r   <= 1'b0;
+            cfg_done_l <= 1'b0;
+        end else begin
+            cfg_go_r <= 1'b0;                   // 默认单拍
+            if (cfg_done_i) cfg_done_l <= 1'b1; // 完成 ⇒ 置粘滞
+            if (we) begin
+                case (idx)
+                    6'd23: cfg_addr_r <= wdata[6:0];
+                    6'd24: cfg_data_r <= wdata[15:0];
+                    6'd25: begin
+                        /* bit0 = 发一次写；同拍清掉上一次的 done（新的开始） */
+                        if (wdata[0]) begin
+                            cfg_go_r   <= 1'b1;
+                            cfg_done_l <= 1'b0;
+                        end
+                        /* bit3 = 只清 done（不发起写，调试/复位用） */
+                        if (wdata[3]) cfg_done_l <= 1'b0;
+                    end
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    assign cfg_addr = cfg_addr_r;
+    assign cfg_data = cfg_data_r;
+    assign cfg_go   = cfg_go_r;
+
     /* ---------------------- idx42 PL_CYCCNT（2026-11-29 新增）----------------------
      * 一句话：**fclk 的绝对频率只能靠它量**。
      * 为什么需要：固件里的 SCOPE_FCLK_HZ 一直是常量 36,111,110（来自丢失项目的
@@ -578,6 +647,11 @@ module rec_mmio (
             6'd37: rd_adc = {21'b0, adc_level};
             6'd40: rd_adc = adc_cnt;
             6'd41: rd_adc = {16'b0, adc_last};
+            /* v3.0：XADC 配置写通道。23/24 回读影子（"写进去的就是读出来的"，
+             * TB 的"写-读自洽"就判这两条）；25 的 bit2=busy bit1=done（粘滞）。 */
+            6'd23: rd_adc = {25'b0, cfg_addr_r};
+            6'd24: rd_adc = {16'b0, cfg_data_r};
+            6'd25: rd_adc = {29'b0, cfg_busy_i, cfg_done_l, 1'b0};
             /* idx42 PL_CYCCNT：自由运行的 fclk 拍数（纯增量读，无副作用）。
              * 32 位在 32.9 MHz 下 130 s 回绕 —— 测量窗口别开到分钟级。 */
             6'd42: rd_adc = cyc_cnt;

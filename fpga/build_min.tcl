@@ -593,6 +593,8 @@ current_bd_design $BD_NAME
 #   ★ 本机**没装 ZedBoard board file**（`get_board_parts *zed*` 为空），所以 PS7
 #     不能套 preset，只能配最小集：M_AXI_GP0 + FCLK0 36.363636 MHz + UART1(MIO48/49)，
 #     **不用 DDR**（PS 程序跑 OCM，256 KB 够 B1' 用）。
+#   ★ v3.1（2026-11-30）：`-srcset core` 再额外开 **UART0 + EMIO**（§5.1b），
+#     引到 PL 的 A16/A17 当第二条命令通道；其它 srcset 保持 UART0 关闭。
 #   TODO(未验证)：PCW_* 属性名以 2025.2 的 PS7 v5.5 为准；下面每一行都在设置后
 #     读回并打印，日志里 `readback` 与 `want` 不一致时就是属性名写错了。
 create_bd_cell -type ip -vlnv xilinx.com:ip:processing_system7:5.5 processing_system7_0
@@ -610,14 +612,56 @@ set _ps7_cfg [list \
     CONFIG.PCW_UIPARAM_DDR_ENABLE       {0} \
     CONFIG.PCW_UART1_PERIPHERAL_ENABLE  {1} \
     CONFIG.PCW_UART1_UART1_IO           {MIO 48 .. 49} \
-    CONFIG.PCW_UART0_PERIPHERAL_ENABLE  {0} \
     CONFIG.PCW_TTC0_PERIPHERAL_ENABLE   {0} \
 ]
+
+# ---- 5.1b ★ 第二条串口：PS **UART0** 走 **EMIO** 到 PL 引脚（2026-11-30）----
+# 为什么要第二个 UART：PS UART1 的 RX 在真板上**一根字节都收不到**
+#   （固件已开 RXEN、主循环真的在读 FIFO，STAT 报 urx=0 urxe=0 urxr=0，
+#    发 474 B 也没变化 ⇒ RX net 没接到 FTDI 的 TX）。TX 是好的（COM13 控制台），
+#   所以 UART1 保持 MIO48/49 **一个字节都不动**，另开 UART0 从 EMIO 引到
+#   J8 的 PL_RS232（A16/A17，经板上 CP2103 USB-TTL 桥）= 第二个 COM 口。
+#
+# ★ 属性名以本机 PS7 5.5 的 component.xml 为准（不是猜的）：
+#   D:\vivado\2025.2\data\ip\xilinx\processing_system7_v5_5\component.xml
+#     PCW_UART0_PERIPHERAL_ENABLE / PCW_UART0_UART0_IO / PCW_EN_EMIO_UART0
+#   ⇒ **本版本没有 PSU__UART0__PERIPHERAL__ENABLE / PSU__UART0__PERIPHERAL__IO**
+#     （component.xml 里 `PSU__` 出现 0 次）。PSU__ 那套是 PS8/ZynqMP 的名字，
+#     写在这里只会被 [IP_Flow] 当未知参数丢掉 —— 所以用 PCW_*。
+# ★ IO 取值写法：`{EMIO}`。依据是 Xilinx 自己的 preset 里同一族属性的写法：
+#   preset\ZedBoard.tcl: `CONFIG.PCW_TTC0_TTC0_IO {EMIO}`（值就是裸 `EMIO`）。
+# ★ 只对 `-srcset core` 打开：axil/mod/gpio 三个 srcset **默认不加 XDC**
+#   （§4.3），多出两个顶层端口就会撞 write_bitstream 的 NSTD-1/UCIO-1。
+# ★ 时钟：EMIO 只改"信号从哪只脚出来"，**不改** UART 的参考时钟分频，
+#   也不改 MIO 配置；UART0 的 APER 时钟门（SLCR 0xF800012C bit20）默认是关的，
+#   ps7_init 不会替我们开 —— 固件里显式开（见 sw/ps/scope_v1.c 的 uart0 段）。
+if {$SRCSET eq "core"} {
+    lappend _ps7_cfg \
+        CONFIG.PCW_UART0_PERIPHERAL_ENABLE {1} \
+        CONFIG.PCW_UART0_UART0_IO          {EMIO}
+} else {
+    lappend _ps7_cfg CONFIG.PCW_UART0_PERIPHERAL_ENABLE {0}
+}
 set_property -dict $_ps7_cfg $_ps7
 foreach {_k _v} $_ps7_cfg {
     set _got ""
     catch { set _got [get_property $_k $_ps7] }
     puts "  PS7 $_k = $_got   (want $_v)"
+}
+if {$SRCSET eq "core"} {
+    # 读回自证（**只报警、不拦截**：这里的取值字符串随 IP 版本可能被规范化，
+    # 真正的硬门在 §5.6c 末尾 —— 那里 `get_bd_pins processing_system7_0/UART0_RX`
+    # 取不到就 error，端口不存在 = EMIO 没生效，跑不到位流那一步）：
+    foreach {_k _want} [list CONFIG.PCW_UART0_UART0_IO {EMIO} \
+                             CONFIG.PCW_EN_EMIO_UART0 {1} \
+                             CONFIG.PCW_UART1_UART1_IO {MIO 48 .. 49}] {
+        set _got ""
+        catch { set _got [get_property $_k $_ps7] }
+        puts "  PS7(chk) $_k = $_got   (want $_want)"
+        if {[string trim $_got] ne [string trim $_want]} {
+            puts "WARN: PS7 $_k 读回 '$_got' 与期望 '$_want' 不一致（见 §5.1b 注释）"
+        }
+    }
 }
 
 # ---- 5.2 复位：PS 的 FCLK_RESET0_N → proc_sys_reset → 全 PL ----
@@ -861,8 +905,37 @@ if {$SRCSET eq "core"} {
     #   synth 报 `[Synth 8-11365] named port connection 'vauxp11' does not exist`。
     #   把它改成 VAUXP11_VAUXN11 ⇒ 端口出现、单通道连续转换 0x1B（正好是 DRP 读的地址，
     #   也是 `rec_mmio` idx39 的 ch0 复位值），不需要序列器。
+    #
+    # ★★★ 2026-11-30 v3.0：**从 single-channel 切到 channel_sequencer**（三通道的前提）
+    #   两个纯 Tcl 的坑，都实测过，别改顺序、别删参数：
+    #   (1) `CONFIG.SEQUENCER_MODE` 是禁用参数（set 了也被 ignored），真正管用的是
+    #       **`STARTUP_CHANNEL_SELECTION` / `XADC_STARUP_SELECTION`**（component.xml 里
+    #       两个都是 `resolve="user"` 的枚举：single_channel | channel_sequencer；
+    #       zynq 走的是后者 XADC_STARUP_SELECTION 那个分支）。
+    #   (2) **必须先设模式、再设 CHANNEL_ENABLE_\***。反过来设（先开通道再切模式）会被
+    #       IP 的参数依赖把刚开的通道**清回 false**，BD 上只剩 Vaux11 一个接口脚，
+    #       然后 build 卡在 "xadc_0 上找不到 Vaux10 的接口脚"。
+    #   证据链（都留在仓库里）：
+    #     · artifacts/core_e5_bd3.log 的 INTF 列表：Vaux10 / Vaux11 / Vaux2 三个接口脚同时出现；
+    #     · 生成的 `soc_min_xadc_0_0.v`：`input vauxp10/vauxn10/vauxp2/vauxn2` 真的出现，
+    #       且 `.INIT_41(16'h21A0)`（bit[15:12]=2 = 连续序列）、`.INIT_49(16'h0C04)`。
+    #   ★ 为什么是 INIT_49 而不是 INIT_48：XADC 的**序列器通道使能分两个寄存器**，
+    #     `0x48` = 片内通道（bit8=温度、bit11=VP_VN…），`0x49` = **VAUX0..15（bit n = VAUXn）**。
+    #     依据：`xadc_wiz_v3_3/xgui/xadc_wiz_v3_3.tcl:4140` 的 `calculate_output_registers`
+    #     —— `VAUXPn_VAUXNn` 全部累加到 `bitmap_higher`（= 0x49），而 TEMPERATURE→bit8、
+    #     VP_VN→bit11 累加到 `bitmap_lower`（= 0x48）。
+    #     ⇒ 固件的 DRP 重配要写 **0x49=0x0C04**（不是 0x48）。
+    #   ★ `CHANNEL_ENABLE_VP_VN=false`：向导默认把专用模拟对 VP_VN 也放进序列（bitmap_lower
+    #     的 bit11）。它在本板上被 xadc_gnd 钉 0，若不禁用，序列就是 **4** 路而不是 3 路
+    #     ⇒ 每个通道的刷新周期变成 4×26×4 = 416 拍，而采样器按 312 拍轮询 ⇒ 会读到重复样本、
+    #     AWG 的"每帧周期数"判据整体失真。禁掉之后序列正好 3 路、INIT_48=0x0000。
     set _xcfg [list \
+        CONFIG.STARTUP_CHANNEL_SELECTION {channel_sequencer} \
+        CONFIG.XADC_STARUP_SELECTION  {channel_sequencer} \
         CONFIG.CHANNEL_ENABLE_VAUXP11_VAUXN11 {true} \
+        CONFIG.CHANNEL_ENABLE_VAUXP10_VAUXN10 {true} \
+        CONFIG.CHANNEL_ENABLE_VAUXP2_VAUXN2 {true} \
+        CONFIG.CHANNEL_ENABLE_VP_VN   {false} \
         CONFIG.SINGLE_CHANNEL_SELECTION {VAUXP11_VAUXN11} \
         CONFIG.TIMING_MODE      {Continuous} \
         CONFIG.INTERFACE_SELECTION {ENABLE_DRP} \
@@ -873,7 +946,18 @@ if {$SRCSET eq "core"} {
             puts "WARN: xadc_0 设置 $_k=$_v 失败：$_m"
         }
     }
-    puts "==> xadc_0 配置：VAUXP11=[get_property CONFIG.CHANNEL_ENABLE_VAUXP11_VAUXN11 $_xadc] SINGLE_CH=[get_property CONFIG.SINGLE_CHANNEL_SELECTION $_xadc] TIMING=[get_property CONFIG.TIMING_MODE $_xadc]"
+    puts "==> xadc_0 配置：VAUXP11=[get_property CONFIG.CHANNEL_ENABLE_VAUXP11_VAUXN11 $_xadc] VAUXP10=[get_property CONFIG.CHANNEL_ENABLE_VAUXP10_VAUXN10 $_xadc] VAUXP2=[get_property CONFIG.CHANNEL_ENABLE_VAUXP2_VAUXN2 $_xadc] STARUP=[get_property CONFIG.XADC_STARUP_SELECTION $_xadc] SINGLE_CH=[get_property CONFIG.SINGLE_CHANNEL_SELECTION $_xadc] TIMING=[get_property CONFIG.TIMING_MODE $_xadc]"
+    # 三对模拟输入必须都出现在接口脚列表里，缺一个就立刻报错（别拖到 synth）
+    foreach _want {Vaux11 Vaux10 Vaux2} {
+        set _hit ""
+        foreach _p [get_bd_intf_pins -of_objects $_xadc] {
+            if {[string equal -nocase [get_property NAME $_p] $_want]} { set _hit $_p }
+        }
+        if {$_hit eq ""} {
+            error "xadc_0 上找不到 $_want 的接口脚（顺序？模式？先看上面 INTF 列表）"
+        }
+    }
+    puts "==> xadc_0 三对模拟接口脚齐全（Vaux11 / Vaux10 / Vaux2）"
     # ★★ 这里**不做** `reset_target/generate_target`：BD 里嵌套的 IP 只能由父设计
     #   （也就是 `soc_min.bd`）重新生成，单独对一个 BD IP 调会报
     #   `[Vivado 12-3564] The Nested sub-design ... can only be reset by its parent sub-design`。
@@ -915,22 +999,40 @@ if {$SRCSET eq "core"} {
         }
     }
 
-    # ---- 模拟脚：**接口**（diff_analog_io），必须用 make_bd_intf_pins_external ----
+    # ---------------- 模拟脚：三对差分（AD11 / AD10 / AD2）----------------
+    # ★ v3.0（2026-11-30）：档案的 v9 序列是 {AD11, AD10, AD2}（docs/档案再挖_第二回.md:92-96），
+    #   正好对上 fs = fclk/312 里那个 "3"（312 = 4 × 3 × 26）。这三对都是 bank 35 的
+    #   ADC 复用脚，手册 §27 的管脚表：
+    #       AD11: J5-9/10  = A18 / A19   (VAUXP11/N11)
+    #       AD10: J12-1/2  = B16 / B17   (VAUXP10/N10；手册末行把 N 写成 "AD10P"，笔误)
+    #       AD2 : J21-1/2  = C15 / B15   (VAUXP2 /N2 )
+    #   为什么必须把 VAUXP10/VAUXP2 也 **enable**：`xadc_wiz` 只在
+    #   `CONFIG.CHANNEL_ENABLE_VAUXPn_VAUXNn=true`（或它就是 single-channel 选中的那一路）
+    #   时才生成 `vauxpn/vauxnn` 端口 —— 见 IP 的 `ttcl/variables.ttcl:316-325`
+    #   （`c_has_VAUXP10 = 序列器使能位 10 || single_channel_num==26 || …`）。
+    #   端口不生成 ⇒ aux_channel_p[10]/[2] 被钉 0 ⇒ DRP 就算把序列器改对也采不到。
+    # ★ 注意：**不开** SINGLE_CHANNEL_SELECTION 去选它们 —— 单通道只能选一路，
+    #   而且 0x1B（AD11）是 core_e3/e4 上板验证过的唯一自环通路，不能动。
+    #   多通道靠运行时 DRP 写 0x41/0x48（固件 `CH 1/2` 干这件事）。
+    set _vaux_names [list "Vaux11" "Vaux10" "Vaux2"]
     set _vaux ""
-    foreach _p [get_bd_intf_pins -of_objects $_xadc] {
-        set _n [get_property NAME $_p]
-        if {[string match -nocase "*vaux*11*" $_n]} { set _vaux $_p }
-    }
-    if {$_vaux eq ""} {
-        error "xadc_0 上找不到 VAUX11 的接口脚（配置没落到 .xci？先看上面 INTF 列表）"
-    }
-    puts "==> VAUX11 接口脚 = [get_property NAME $_vaux]  vlnv=[get_property VLNV $_vaux]"
-    set _before [list]
-    foreach _p [get_bd_intf_ports -quiet] { lappend _before [get_property NAME $_p] }
-    make_bd_intf_pins_external $_vaux
-    foreach _p [get_bd_intf_ports -quiet] {
-        if {[lsearch -exact $_before [get_property NAME $_p]] < 0} {
-            puts "==> 新顶层接口端口: [get_property NAME $_p]  VLNV=[get_property VLNV $_p]"
+    foreach _want $_vaux_names {
+        set _hit ""
+        foreach _p [get_bd_intf_pins -of_objects $_xadc] {
+            set _n [get_property NAME $_p]
+            if {[string equal -nocase $_n $_want]} { set _hit $_p }
+        }
+        if {$_hit eq ""} {
+            error "xadc_0 上找不到 $_want 的接口脚（配置没落到 .xci？先看上面 INTF 列表）"
+        }
+        puts "==> $_want 接口脚 = [get_property NAME $_hit]  vlnv=[get_property VLNV $_hit]"
+        set _before [list]
+        foreach _p [get_bd_intf_ports -quiet] { lappend _before [get_property NAME $_p] }
+        make_bd_intf_pins_external $_hit
+        foreach _p [get_bd_intf_ports -quiet] {
+            if {[lsearch -exact $_before [get_property NAME $_p]] < 0} {
+                puts "==> 新顶层接口端口: [get_property NAME $_p]  VLNV=[get_property VLNV $_p]"
+            }
         }
     }
     puts "==> 现有全部顶层接口端口："
@@ -938,6 +1040,34 @@ if {$SRCSET eq "core"} {
         set _v ""; catch { set _v [get_property VLNV $_p] }
         puts "   INTFPORT [get_property NAME $_p]  vlnv=$_v"
     }
+
+    # ---------------- 5.6d ★ PS UART0(EMIO) → 顶层端口 pl_uart_rx / pl_uart_tx ----------------
+    # 一句话：把 §5.1b 打开的那对 EMIO 引脚**导出成顶层端口**，名字固定为
+    #   pl_uart_rx（input，PS 收）/ pl_uart_tx（output，PS 发），
+    # 由 fpga/dac_pins.xdc 钉到 A16/A17（J8 的 PL_RS232，经 CP2103 USB-TTL 桥）。
+    #
+    # ★ 为什么用 create_bd_port + connect_bd_net，而不是 make_bd_pins_external：
+    #   后者建出来的端口名跟着 pin 名走（UART0_RX/UART0_TX），要再改名；
+    #   这里要的是**固定的顶层名**（xdc 和固件测试都按这个名字认），
+    #   而且这两根 pin 是离散信号（不是 diff_analog_io 那种接口），
+    #   和 §5.6c 导出 dac_* 用的是同一种写法。
+    # ★ 方向（谁进谁出，别搞反 —— 搞反 placer 会报 "IO port ... has no driver"）：
+    #   pl_uart_rx = **input**  = PS 的 UART0_RX（PS 收）← J8-1 / A16
+    #   pl_uart_tx = **output** = PS 的 UART0_TX（PS 发）→ J8-2 / A17
+    #   引脚方向的独立证据见 fpga/dac_pins.xdc 的 v3.1 段（v9_board_boot.xdc +
+    #   手册 §27 的 J8 表 + board_top.sv:141 的注释）。
+    create_bd_port -dir I pl_uart_rx
+    create_bd_port -dir O pl_uart_tx
+    set _u0rx [get_bd_pins -quiet processing_system7_0/UART0_RX]
+    set _u0tx [get_bd_pins -quiet processing_system7_0/UART0_TX]
+    if {([llength $_u0rx] != 1) || ([llength $_u0tx] != 1)} {
+        error "PS7 上找不到 UART0_RX/UART0_TX（找到 [llength $_u0rx]/[llength $_u0tx] 个）\
+  ⇒ §5.1b 的 EMIO 配置没生效（看上面 PCW_UART0_* 的读回）"
+    }
+    connect_bd_net $_u0rx [get_bd_ports pl_uart_rx]
+    connect_bd_net $_u0tx [get_bd_ports pl_uart_tx]
+    puts "==> BD 端口：processing_system7_0/UART0_RX (I) ↔ 顶层 pl_uart_rx   (A16)"
+    puts "==> BD 端口：processing_system7_0/UART0_TX (O) ↔ 顶层 pl_uart_tx   (A17)"
 } else {
     puts "==> DAC/模拟端口：-srcset $SRCSET 不导出（只有 core 需要）"
 }

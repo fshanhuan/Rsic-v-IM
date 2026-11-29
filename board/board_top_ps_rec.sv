@@ -300,6 +300,15 @@ module board_top_ps_rec #(
     logic [15:0] adc_frame_cnt;
     logic [10:0] adc_frame_pos;
 
+    /* v3.0 配置写通道边带：rec_mmio（idx23/24/25）↔ xadc_sampler（DRP 低优先级写）
+     * 为什么要在板级连这一对：XADC 的序列器只能在运行时用 DRP 改，
+     * 而 DRP 总线是采样器独占的 ⇒ 写请求必须交进采样器，由它在空闲拍插入。 */
+    logic [ 6:0] adc_cfg_addr;
+    logic [15:0] adc_cfg_data;
+    logic        adc_cfg_go;
+    logic        adc_cfg_done;
+    logic        adc_cfg_busy;
+
     /* ================= 3a. v2：AWG / DAC 的二选一（H4 的落点） =================
      * 两个来源：
      *   · dac_sw_*  ← rec_mmio 的 idx34（软件 DAC，v1 的 `DAC n`）
@@ -426,6 +435,10 @@ module board_top_ps_rec #(
         .adc_frame_stb (adc_frame_stb),
         .adc_frame_cnt (adc_frame_cnt), .adc_frame_pos (adc_frame_pos),
 
+        /* v3.0 配置写通道（idx23/24/25）↔ 采样器（DRP 低优先级写） */
+        .cfg_addr (adc_cfg_addr), .cfg_data (adc_cfg_data), .cfg_go (adc_cfg_go),
+        .cfg_done (adc_cfg_done), .cfg_busy (adc_cfg_busy),
+
         // 触发/测量：触发三根线接真 trigger_unit（见上面的「3b. v1 触发闸门」）
         .trig_th (trig_th), .trig_mode (trig_mode), .trig_en (trig_en), .trig_clear (trig_clear),
         .trig_fired (trig_fired), .trig_above (trig_above), .trig_cnt (trig_cnt),
@@ -455,7 +468,10 @@ module board_top_ps_rec #(
         .TRIG_GATE (1'b1),
         /* ★ v2 块门控（2026-11-29）：`idx38.bit3` = blk。BLK_EN=0 时 blk 被换成常数，
          *   不接这根线的老 TB 行为逐拍一致。 */
-        .BLK_EN (1'b1)
+        .BLK_EN (1'b1),
+        /* ★ v3.0（2026-11-30）：DRP 配置写通道。这是"运行时把 single-channel IP
+         *   改成 {AD11,AD10,AD2} 连续序列"的唯一入口（见 xadc_sampler 文件头）。 */
+        .CFG_EN (1'b1)
     ) u_adc (
         .clk (fclk), .rst (rst),
         /* ★★ 2026-11-19 23:20 修：**`.en` 这一根被漏掉了**。
@@ -496,7 +512,13 @@ module board_top_ps_rec #(
         .blk       (adc_blk),
         .frame_stb (adc_frame_stb),
         .frame_cnt (adc_frame_cnt),
-        .frame_pos (adc_frame_pos)
+        .frame_pos (adc_frame_pos),
+        /* v3.0 配置写通道：rec_mmio 的 idx23/24/25 → DRP 低优先级写 */
+        .cfg_addr  (adc_cfg_addr),
+        .cfg_data  (adc_cfg_data),
+        .cfg_req   (adc_cfg_go),
+        .cfg_done  (adc_cfg_done),
+        .cfg_busy  (adc_cfg_busy)
     );
 
     /* ================= 3c. v2：DDS → DAC 的实线（RTL-A 的核心） =================

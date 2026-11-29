@@ -84,6 +84,40 @@
  *   ── `blk=0` 时 `blk_ok` 恒 1 ⇒ 写闸门/抽取相位与改前**逐拍一致**。
  *   ── `BLK_EN=0`（默认）把 `blk` 换成常数 0 ⇒ 不接这根线老 TB
  *      （tb_acq_engine / tb_trig_gate）行为完全不变，也不会被悬空的 z 污染。
+ *
+ * ★ 2026-11-30 v3.0 配置写通道（`CFG_EN=1` 时启用；板级 board_top_ps_rec 传 1）
+ *   —— 为什么必须走 DRP 写：BD 里的 `xadc_wiz:3.3` 的 `CONFIG.SEQUENCER_MODE`
+ *   是**禁用参数**（`[IP_Flow 19-3374] ... ignored`），它永远在 single-channel
+ *   模式启动，转换哪一路由 `CONFIG.SINGLE_CHANNEL_SELECTION` 的 INIT 值决定
+ *   （现在是 `VAUXP11_VAUXN11` ⇒ INIT_40=0x001B）。想在不改 IP 参数的前提下
+ *   用 {AD11, AD10, AD2} 三通道，只能在**运行时**用 DRP 写配置寄存器：
+ *       · 0x41 bit[15:12] = 序列器模式（2 = 连续序列；3 = 单通道）
+ *       · 0x48 bit[n]     = 使能 VAUXn（bit 11/10/2 = AD11/AD10/AD2）
+ *   依据：`D:\vivado\2025.2\data\ip\xilinx\xadc_wiz_v3_3\ttcl\variables.ttcl:190-219`
+ *   （`seq_mode = C_CONFIGURATION_R1 的第 1 个十六进制字符` ⇒ 就是 bit[15:12]）
+ *   与 UG480 的 Configuration Register 1 / Sequencer Channel Selection 两表。
+ *
+ *   协议（与 rec_mmio 的 idx23/24/25 一一对应）：
+ *     `cfg_req` 单拍 ⇒ 本模块把 `cfg_addr/cfg_data` 锁进影子，置 `cfg_busy`；
+ *     真正的 DRP 写只在**读状态机的空闲拍**插入（见下），完成后 `cfg_done` 打一拍。
+ *
+ *   ★★ 仲裁规则（一句话）：**读优先、写只用空闲拍**。
+ *     在 `S_IDLE` 里，`tick`（该发起一次转换结果读）优先；只有"本拍无 tick"
+ *     才发起 DRP 写。因此：
+ *       · 读的 DEN/DRDY 握手一拍都不动，采样节拍永远是 312 拍（判据 fshw 不变）；
+ *       · 写最多等一个轮询周期（312 拍 ≈ 8.6 us），固件等 done 的时间尺度是 ms；
+ *       · 写只会出现在 `S_IDLE`（新状态 `S_CFG_WAIT` 里只有 DRDY 等待），
+ *         不可能插进 `S_ISSUE/S_WAIT/S_CAP` 中间去抢 DADDR/DI。
+ *     写通路自己也有 256 拍看门狗：DRP 不回应就放弃（`cfg_done` 不置），
+ *     绝不让配置通道把整颗采样器拖死。
+ *
+ *   ★ 复位（rst / XADC 的 reset_in）会把 XADC 配置重新载入 INIT_* ⇒ 序列器
+ *     回到 single-channel（0x31A0）。这是"固件重配、复位后失效"的物理原因，
+ *     固件侧用**读回自证**（读 0x41/0x48）来判定，不靠假设。
+ *
+ *   ★ `CFG_EN=0`（默认）把 `cfg_req` 换成常数 0（并用 case-equality 防 z）⇒
+ *     不接这几根线的老 TB（tb_acq_engine / tb_awg / tb_recorder / tb_trig_gate /
+ *     tb_xadc_sampler）逐拍行为与改前完全一致。
  * ============================================================================= */
 module xadc_sampler #(
     parameter int CLK_HZ  = 50_000_000,
@@ -91,7 +125,8 @@ module xadc_sampler #(
     parameter int FIFO_AW = 10,         // 1024 深 × 16 位 = 2 KB
     parameter bit ACQ_EN  = 1'b0,       // 0 = 旧行为（兼容老 TB）；1 = v1 采集引擎
     parameter bit TRIG_GATE = 1'b0,     // 0 = 写闸门只有 RUN（兼容老 TB）；1 = 再与触发
-    parameter bit BLK_EN    = 1'b0      // 0 = 忽略 blk（兼容老 TB）；1 = v2 块门控生效
+    parameter bit BLK_EN    = 1'b0,     // 0 = 忽略 blk（兼容老 TB）；1 = v2 块门控生效
+    parameter bit CFG_EN    = 1'b0      // 0 = 忽略 cfg_*（兼容老 TB）；1 = v3 DRP 写通道
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -108,6 +143,15 @@ module xadc_sampler #(
     output logic [15:0] di,
     input  logic [15:0] do_,
     input  logic        drdy,
+
+    /* ---- v3.0 配置写通道（DRP 低优先级写；CFG_EN=0 时整组被忽略）----
+     * 用途：运行时把 XADC 序列器从 single-channel 改成连续序列 + 三通道使能，
+     * 见文件头「v3.0 配置写通道」。仲裁规则：读优先、写只用空闲拍。 */
+    input  logic [6:0]  cfg_addr,       // DRP 地址（rec_mmio idx23）
+    input  logic [15:0] cfg_data,       // DRP 写数据（rec_mmio idx24）
+    input  logic        cfg_req,        // 单拍：请求一次 DRP 写（rec_mmio idx25.bit0）
+    output logic        cfg_busy,       // 1 = 已受理、还没完成（含排队）
+    output logic        cfg_done,       // 单拍：DRDY 收到 = 写真的落地了
 
     /* ---- FIFO 读出侧 ---- */
     input  logic        rd_en,
@@ -170,15 +214,46 @@ module xadc_sampler #(
 
     /* ------------------------------ DRP 状态机 ------------------------------
      * IDLE → ISSUE（den 一拍）→ WAIT（等 drdy）→ CAP（数据已被 FIFO 块取走）
+     * v3：多两个状态给配置写通道 —— CFG_WAIT 只等 DRDY，不碰读通路。
      * ---------------------------------------------------------------- */
-    typedef enum logic [1:0] { S_IDLE, S_ISSUE, S_WAIT, S_CAP } st_t;
+    typedef enum logic [2:0] { S_IDLE, S_ISSUE, S_WAIT, S_CAP, S_CFG_WAIT } st_t;
     st_t         st;
     logic        ch_sel;
     logic [15:0] rx;
     logic [ 7:0] wdog;
 
-    assign dwe = 1'b0;
-    assign di  = 16'h0000;
+    /* ---- v3.0 配置写通道的影子 + 仲裁（见文件头「v3.0 配置写通道」）----
+     * cfg_pend 的置位/清除单独一个 always 块：这颗模块的硬规矩是
+     * "一个寄存器只在一个 always 块里被赋值"。 */
+    logic [6:0]  cfg_a;                 // 锁存的 DRP 地址
+    logic [15:0] cfg_d;                 // 锁存的 DRP 写数据
+    logic        cfg_pend;              // 1 = 有一次写还在排队/进行
+    logic        cfg_abort;             // 单拍：写超时（状态机置，cfg_pend 块清 pending）
+    /* CFG_EN=0 时恒 0；case-equality 顺便把老 TB 上悬空的 z/x 吃掉。
+     * （与 TRIG_GATE / BLK_EN 同一套写法：不接这几根线的 TB 行为逐拍不变。） */
+    wire         cfg_req_i = CFG_EN ? (cfg_req === 1'b1) : 1'b0;
+
+    assign cfg_busy = cfg_pend;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cfg_a    <= 7'd0;
+            cfg_d    <= 16'd0;
+            cfg_pend <= 1'b0;
+        end else begin
+            /* 新请求优先于"同拍完成"：同一拍两者都成立时，把新请求锁进来
+             * （旧写已经完成，cfg_done 照发；下一次再发一遍新地址）。 */
+            if (cfg_req_i) begin
+                cfg_a    <= cfg_addr;
+                cfg_d    <= cfg_data;
+                cfg_pend <= 1'b1;
+            end else if (cfg_done) begin
+                cfg_pend <= 1'b0;       // 正常完成
+            end else if (cfg_abort) begin
+                cfg_pend <= 1'b0;       // 看门狗放弃（done 不置 ⇒ 固件会超时判失败）
+            end
+        end
+    end
 
     /* 状态机只做"该不该写"这个决定，不碰指针 */
     wire cap_now = (st == S_CAP);            // 本拍刚拿到一次转换结果
@@ -298,22 +373,38 @@ module xadc_sampler #(
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            st     <= S_IDLE;
-            daddr  <= 7'h16;
-            den    <= 1'b0;
-            ch_sel <= 1'b0;
-            rx     <= 16'd0;
-            wdog   <= 8'd0;
+            st       <= S_IDLE;
+            daddr    <= 7'h16;
+            den      <= 1'b0;
+            dwe      <= 1'b0;
+            di       <= 16'd0;
+            ch_sel   <= 1'b0;
+            rx       <= 16'd0;
+            wdog     <= 8'd0;
+            cfg_done <= 1'b0;
+            cfg_abort<= 1'b0;
         end else begin
-            den <= 1'b0;
+            den       <= 1'b0;
+            cfg_done  <= 1'b0;
+            cfg_abort <= 1'b0;
 
             case (st)
                 S_IDLE: begin
                     wdog <= 8'd0;
+                    /* ★ 仲裁：读优先。tick 那一拍一定发读（采样节拍一拍不差）；
+                     *   只有"本拍没有 tick"时才把排队的 DRP 写插进来。 */
                     if (tick) begin
                         daddr <= ch_sel ? ch1 : ch0;
+                        dwe   <= 1'b0;              // 读：DWE 必须为 0（防上次写残留）
                         den   <= 1'b1;
                         st    <= S_ISSUE;
+                    end else if (cfg_pend && !cfg_done && !cfg_abort) begin
+                        /* 写：DEN 一拍 + DWE 保持到 DRDY（UG480：写由 DEN&DWE 同拍发起） */
+                        daddr <= cfg_a;
+                        di    <= cfg_d;
+                        dwe   <= 1'b1;
+                        den   <= 1'b1;
+                        st    <= S_CFG_WAIT;
                     end
                 end
 
@@ -335,6 +426,22 @@ module xadc_sampler #(
                 S_CAP: begin
                     ch_sel <= ch1_en ? ~ch_sel : 1'b0;
                     st     <= S_IDLE;
+                end
+
+                /* v3：配置写的"等 DRDY"。★ 这里**不产生 cap_now**（cap_now 只认 S_CAP），
+                 * 所以配置字的读回绝不会被当成一个样本写进 FIFO。 */
+                S_CFG_WAIT: begin
+                    if (drdy) begin
+                        dwe      <= 1'b0;
+                        cfg_done <= 1'b1;    // 单拍：DRP 写真的完成了
+                        st       <= S_IDLE;
+                    end else if (wdog == 8'hFF) begin
+                        dwe       <= 1'b0;
+                        cfg_abort <= 1'b1;   // 超时放弃：done 不置（固件会判失败）
+                        st        <= S_IDLE;
+                    end else begin
+                        wdog <= wdog + 8'd1;
+                    end
                 end
 
                 default: st <= S_IDLE;

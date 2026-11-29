@@ -26,3 +26,6 @@ idx,offset_hex,name,rw,reset,readback,desc
 61,0xF4,IROM_ADDR,RW,0x00000000,N,[todo] [13:0] IROM word address 0..16383 (16K words = 64KB); NO RTL YET
 62,0xF8,IROM_CMD,W,0x00000000,N,[todo] bit0=wr(1shot) bit1=auto-inc; ONLY register that can change CPU fetch contents - needs a CPU-halted / IROM_BOOT=0 gate; NO RTL YET
 63,0xFC,IROM_ST,R,-,N,[todo] bit0=busy bit1=done; NO RTL YET
+23,0x5C,XADC_CFG_ADDR,RW,0x00000000,Y,[impl] v3.0 XADC DRP write channel: [6:0] DRP address (0x41 = Config Reg 1 SEQ bits, 0x48 = sequencer channel enable); writing it is a pure shadow, no DRP action
+24,0x60,XADC_CFG_DATA,RW,0x00000000,Y,[impl] v3.0: [15:0] DRP write data staged for the next CFG_GO
+25,0x64,XADC_CFG_GO,W,0x00000000,Y,[impl] v3.0: write bit0=1 -> one DRP write (single cycle), bit3=1 -> clear done; read bit1=done (sticky) bit2=busy; low-priority, only in the sampler idle slot
