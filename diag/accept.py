@@ -198,6 +198,16 @@ class Transport:
     def read_frames(self, count, timeout=5.0):
         raise NotImplementedError
 
+    def rewind(self):
+        """把"离线回放"游标拨回开头。
+
+        为什么需要：同一份日志会被**跑两遍**（`t_batch1` 的 checks 里就有 3/8/10，
+        内联 22 项里又有这 3 条）。回放式传输是有状态的（读一条少一条），
+        不拨回开头就会第二遍读到空、把好证据判成 FAIL。
+        活链路（fake/serial/jtag）是 no-op：它们没有"开头"这回事。
+        """
+        return None
+
     def close(self):
         pass
 
@@ -534,6 +544,7 @@ class ReplayTransport(Transport):
 
     name = "replay"
     supports_frames = True
+    can_send = False          # 只能读日志/抓包，不能下发 ⇒ reset_state 会整组 skip（不是 FAIL）
 
     SEC = re.compile(r"^\[([^\]]+)\]$")
 
@@ -614,6 +625,188 @@ class ReplayTransport(Transport):
     def describe(self):
         return "replay（离线重放 %s）" % os.path.basename(self.path)
 
+    def rewind(self):
+        for k in self.cursors:
+            self.cursors[k] = 0
+        for k in self.frames_done:
+            self.frames_done[k] = 0
+
+
+class RawCaptureTransport(Transport):
+    """离线重放**原始抓包**：文本行与 FMT 1 二进制帧混在一起的真实串口字节流。
+
+    为什么需要（2026-11-29 上板之后加的）：EES-331 的 PS UART1 **RX 是坏的**
+    （RX 读回来是噪声，71k 假字节/s），命令只能靠 `tools/boot_script` 那一套、
+    在 `dow` 与 `con` 之间把命令预置进 OCM 0x1F000 一次性下发。所以一份真实
+    会话长得像：
+
+        # BOOT scope_v1 ...            （文本 banner）
+        [PLCHK]  # PLCHK id=... ok=1   （文本，逐命令分段）
+        [PROD 1] <A5 5A 帧><A5 5A 帧>...  （二进制，FMT 1 连续出帧）
+
+    `ReplayTransport` 只认文本 CSV 行，吃不下二进制段 ⇒ #8/#10 在**真板证据**
+    上无法判定。这里直接扫字节：`[名字]` 切小节给 `send()`，`scan_frames()`
+    扫 SOF 帧给 `read_frames()`，首行 `# SCAP bytes=/secs=/tbin=` 给 #7 算
+    真实链路吞吐（字节数 ÷ 主机墙钟时长，不依赖板上的时基）。
+
+    诚实性：`--transport raw` 的 PASS 只证明"**这份抓包**通过了判据"，
+    **不是**"板子此刻通过"——和 replay 一样，print_header 会写明。
+    """
+
+    name = "raw"
+    supports_frames = True
+    can_send = False          # 只能读日志/抓包，不能下发 ⇒ reset_state 会整组 skip（不是 FAIL）
+
+    # 小节标记：[NAME] 后面允许**空格**再换行（固件打的是 "[PLCHK]\r\n"，但手工
+    # 整理的日志常有尾随空格），名字里允许空格（"FMT 1"/"PROD 1"）。
+    HDR = re.compile(rb"\[([A-Za-z0-9][^\]\r\n]{0,30})\][ \t]*\r?\n")
+
+    def __init__(self, path):
+        if not path or not os.path.exists(path):
+            raise TransportError("raw 传输需要 --replay-file <抓包路径>")
+        low = path.lower()
+        self.raw_path = path[:-4] + ".bin" if low.endswith(".txt") else path
+        self.txt_path = path if low.endswith(".txt") else path[:-4] + ".txt"
+        if not os.path.exists(self.raw_path):
+            raise TransportError("raw 传输找不到二进制抓包：%s" % self.raw_path)
+        with open(self.raw_path, "rb") as f:
+            self.raw = f.read()
+        self.meta = {}
+        if os.path.exists(self.txt_path):
+            with open(self.txt_path, "r", encoding="utf-8", errors="replace") as f:
+                first = f.readline()
+            if first.startswith("# SCAP"):
+                # `cmds=` 的值里有空格（"FMT 1"），所以它以"到行尾"为准，
+                # 其它 k=v 一律不含空格。别用一个 `split()` 把两者混着切。
+                body, _, cmds = first.partition("cmds=")
+                self.meta["cmds"] = cmds.strip()
+                for tok in body.split()[2:]:
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        self.meta[k] = v
+        self.sections = {}
+        self.cursors = {}
+        # 名字归一化必须与 send() 一致（连续空白压成一个空格、转大写），
+        # 否则 `[PROD  1]`（双空格）永远匹配不上 `send("PROD 1")`。
+        marks = [(m.start(), m.end(),
+                  " ".join(m.group(1).decode("ascii", "replace").split()).upper())
+                 for m in self.HDR.finditer(self.raw)]
+        self.sections["__banner__"] = self._text(0, marks[0][0] if marks else len(self.raw))
+        for i, (_s, e, name) in enumerate(marks):
+            end = marks[i + 1][0] if i + 1 < len(marks) else len(self.raw)
+            self.sections.setdefault(name, []).extend(self._text(e, end))
+        for k in self.sections:
+            self.cursors[k] = 0
+        self._frames = None
+        self._frame_ends = None
+        self._scan_errors = None
+        self._frame_idx = 0
+        # 上一次 read_frames() 窗口里"线上坏帧"的条数（结构坏 = parse_frame 抛错）。
+        # c08/c10 必须看它：只数好帧会把"线上夹着坏帧"判成 PASS。
+        self.window_errors = 0
+        self.window_error_msgs = []
+
+    def _text(self, lo, hi):
+        blob = self.raw[lo:hi]
+        return [ln.strip("\r") for ln in blob.decode("ascii", "replace").split("\n")]
+
+    def send(self, cmd):
+        key = " ".join(cmd.split()).upper()
+        if key not in self.sections:
+            raise SkipCheck("raw 抓包里没有 [%s] 段（抓的时候没下发过这条命令）" % key)
+        lines = self.sections[key]
+        i = self.cursors.get(key, 0)
+        while i < len(lines):
+            ln = lines[i].strip()
+            i += 1
+            # 二进制段会被解成乱码行，只认以 # 开头的回包行
+            if ln.startswith("#"):
+                self.cursors[key] = i
+                return ln
+        self.cursors[key] = i
+        return ""
+
+    def _scan(self):
+        """扫一遍抓包，留下每帧的**结束偏移**和坏帧位置。
+
+        不直接用 `scan_frames()` 的原因：它把 errors 丢掉、也不给每帧结束偏移，
+        于是"线上坏了一帧"和"根本没发那一帧"没法区分。这里自己走一遍。
+        """
+        if self._frames is not None:
+            return
+        frames, ends, errs = [], [], []
+        off = 0
+        while True:
+            idx = self.raw.find(SOF, off)
+            if idx < 0:
+                break
+            try:
+                frame, off = parse_frame(self.raw, idx)
+                frames.append(frame)
+                ends.append(off)
+            except FrameError as exc:
+                errs.append((idx, str(exc)))
+                off = idx + 1
+        self._frames = frames
+        self._frame_ends = ends
+        self._scan_errors = errs
+
+    def read_frames(self, count, timeout=5.0):
+        self._scan()
+        lo = self._frame_idx
+        hi = lo + max(count, 0)
+        got = self._frames[lo:hi]
+        self._frame_idx = hi
+        # 本次窗口覆盖 [上帧结束, 末帧结束) —— 落在这里面的坏帧要报给判据
+        start_off = self._frame_ends[lo - 1] if lo > 0 else 0
+        end_off = self._frame_ends[hi - 1] if (hi - 1) < len(self._frame_ends) else len(self.raw)
+        self.window_error_msgs = [m for (o, m) in (self._scan_errors or [])
+                                  if start_off <= o < end_off]
+        self.window_errors = len(self.window_error_msgs)
+        return got
+
+    def rewind(self):
+        """每跑一组判据就从头回放（见 Transport.rewind 的说明）。"""
+        for k in self.cursors:
+            self.cursors[k] = 0
+        self._frame_idx = 0
+        self.window_errors = 0
+        self.window_error_msgs = []
+
+    def link_stats(self):
+        """真实链路吞吐：**二进制出帧那一段**的字节数 ÷ 同一段的主机墙钟时长。
+
+        口径要说清（否则数字很好看但没意义）：
+          · 起点 = 第一个 SOF 字节；终点 = **最后一帧的结束偏移**（不是文件末尾 ——
+            尾部的 `[STOP]`/`[PROD 1]` 回显是文本，混进来会把吞吐抬高）；
+          · 时长 = `secs - tbin`（主机墙钟，抓包脚本记的），`tbin=0` 也合法
+            （第一帧就在抓包起点）；只有 `secs<=0` 或与 `tbin` 矛盾时才判"没有元数据"。
+        """
+        secs = float(self.meta.get("secs", "0") or 0)
+        if secs <= 0:
+            return None
+        try:
+            tbin = float(self.meta.get("tbin", "0") or 0)
+        except ValueError:
+            tbin = 0.0
+        if not (0.0 <= tbin < secs):
+            tbin = 0.0
+        self._scan()
+        if not self._frame_ends:
+            return None
+        first = self.raw.find(SOF)
+        if first < 0:
+            return None
+        nbytes = self._frame_ends[-1] - first
+        dur = secs - tbin
+        if nbytes <= 0 or dur <= 0:
+            return None
+        return nbytes / 1024.0 / dur
+
+    def describe(self):
+        return "raw（离线重放原始抓包 %s，%d B，secs=%s）" % (
+            os.path.basename(self.raw_path), len(self.raw), self.meta.get("secs", "?"))
+
 
 def get_transport(kind, port=None, replay_file=None):
     """按名字造传输；fake 可离线跑，serial/jtag 缺依赖或缺板时抛 TransportError。"""
@@ -626,7 +819,9 @@ def get_transport(kind, port=None, replay_file=None):
         return JtagTransport(port)
     if kind == "replay":
         return ReplayTransport(replay_file)
-    raise TransportError("未知传输 %r（只有 fake / serial / jtag / replay）" % kind)
+    if kind == "raw":
+        return RawCaptureTransport(replay_file)
+    raise TransportError("未知传输 %r（只有 fake / serial / jtag / replay / raw）" % kind)
 
 
 # ---------------------------------------------------------------------------
@@ -781,6 +976,12 @@ def c08_prod1_crc(t, ctx):
     t.send("STOP")
     if len(frames) < 16:
         return False, "PROD 1 只收到 %d/16 帧" % len(frames)
+    # 线上坏帧：结构坏到 parse_frame 都解析不出来的那些（replay/raw 才会报）。
+    # 只数"好帧够 16"会把"线上夹着坏帧"判成 PASS —— 那不是诚实结论。
+    nerr = getattr(t, "window_errors", 0)
+    if nerr:
+        return False, "这段帧流里有 %d 个解析不了的坏帧（首个：%s）" % (
+            nerr, (getattr(t, "window_error_msgs", []) or ["?"])[0])
     bad = [f for f in frames if not f.crc_ok]
     if bad:
         first = bad[0]
@@ -803,6 +1004,9 @@ def c10_pre4(t, ctx):
     frames = t.read_frames(4, timeout=10.0)
     if len(frames) < 4:
         return False, "PRE 4 只返回 %d 帧" % len(frames)
+    nerr = getattr(t, "window_errors", 0)
+    if nerr:
+        return False, "PRE 4 的帧流里有 %d 个解析不了的坏帧" % nerr
     bad = [f for f in frames if not f.crc_ok]
     if bad:
         return False, "PRE 4 有 %d/4 帧 CRC 失败" % len(bad)
@@ -813,7 +1017,23 @@ def c10_pre4(t, ctx):
 
 
 def c07_throughput(t, ctx):
-    """#7 控制台吞吐 ≥6.5 KB/s（需要真实链路，fake 无时序意义 ⇒ 自动 SKIP）。"""
+    """#7 控制台吞吐 ≥6.5 KB/s。
+
+    三种来源，口径都是"真实链路字节速率"：
+      · serial：现场测（唯一能交互发命令的路径）
+      · raw   ：抓包首行 `# SCAP bytes=/secs=/tbin=` 里主机墙钟记下的字节速率
+      · fake/replay：没有物理时序 ⇒ SKIP（无意义，不许充数）
+    """
+    stats = getattr(t, "link_stats", None)
+    if callable(stats):
+        kbps = stats()
+        if kbps is None:
+            raise SkipCheck("这份 raw 抓包没有 # SCAP 元数据（抓包脚本未记录 bytes/secs/tbin）")
+        if kbps < THROUGHPUT_FLOOR_KBPS:
+            return False, "%.2f KB/s，低于 %.1f KB/s" % (kbps, THROUGHPUT_FLOOR_KBPS)
+        return True, "%.2f KB/s（原始抓包：二进制段字节数 ÷ 主机墙钟，下限 %.1f KB/s）" % (
+            kbps, THROUGHPUT_FLOOR_KBPS)
+
     t.send("STOP")
     t.send("FMT 1")   # v1 固件默认 0 = CSV 档；测吞吐必须走二进制档（SPEC §4）
     t.send("ENV 1")   # 预览档：每帧 256 个值 = 128 对 MIN/MAX（512 B payload），与档案 10.50 KB/s 同一档
@@ -857,8 +1077,10 @@ INLINE = (
     Criterion(6, "`WIFI GAP 60` 生效", "gap=60",
               "skip", "`WIFI` 不在 v1（SPEC §3 禁止出现 WIFI），没有可写的 gap 入口"),
     Criterion(7, "控制台吞吐 ≥6.5 KB/s", "10.50 KB/s (5.18 fps), crc bad=0",
-              "impl", fn=c07_throughput, transports=("serial",), needs_frames=True, needs_pl=True,
-              reason="判据的输入是真实链路的字节流速率；fake 传输没有物理时序，测出来没有意义"),
+              "impl", fn=c07_throughput, transports=("serial", "raw"), needs_frames=True, needs_pl=True,
+              reason="判据的输入是真实链路的字节流速率；fake 传输没有物理时序，测出来没有意义；"
+                     "真板上 PS UART1 的 RX 是坏的（读回噪声），命令只能走 boot-script 预置，"
+                     "所以真板证据只可能以 raw 抓包的形式存在（# SCAP 里带主机墙钟时长）"),
     Criterion(8, "`PROD 1` 出帧 + CRC", "16 帧 5.32 fps",
               "impl", fn=c08_prod1_crc, needs_frames=True, needs_pl=True),
     Criterion(9, "`PROD 1` 占空比 ≥50%", "duty=96.7",
@@ -1036,6 +1258,7 @@ def print_result(result):
 
 def run_inline(transport, ctx, out=sys.stdout):
     group = Group("inline", archive_total=len(INLINE))
+    transport.rewind()
     for criterion in INLINE:
         result = run_one(criterion, transport, ctx)
         group.results.append(result)
@@ -1046,6 +1269,7 @@ def run_inline(transport, ctx, out=sys.stdout):
 
 def run_suite(suite, transport, ctx, profile):
     group = Group(suite.name, archive_total=suite.archive_total, archive_note=suite.archive_note)
+    transport.rewind()
     reset = reset_state.perform(transport, profile=profile, quiet=True)
     group.reset_line = reset.summary()
     print("== %s:reset: %s  %s ==" % (suite.name, PASS if reset.ok else FAIL, reset.summary()))
@@ -1366,11 +1590,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="accept.py",
         description="v1 门禁：9 套回归 + 22 项内联判据（判据原文来自 03_验收清单_P0-P5_重建.md）")
-    parser.add_argument("--transport", choices=("fake", "serial", "jtag", "replay"), default=None,
-                        help="传输（默认 fake：离线自检用；上板用 serial/jtag）")
+    parser.add_argument("--transport", choices=("fake", "serial", "jtag", "replay", "raw"), default=None,
+                        help="传输（默认 fake：离线自检用；上板用 serial/jtag；"
+                             "replay=文本会话离线重判；raw=原始抓包离线重判）")
     parser.add_argument("--port", default=None, help="串口（如 COM13）；位置参数也接受")
     parser.add_argument("--replay-file", dest="replay_file", default=None,
-                        help="--transport replay 的会话日志（probe.py --log 或 post_power --phase all 的产物）")
+                        help="--transport replay/raw 的输入：replay=文本会话日志，"
+                             "raw=fl2.py 抓的 cap_*.bin/.txt（含 # SCAP 元数据）")
     parser.add_argument("port_positional", nargs="?", default=None, help="兼容 accept.py --all COM13 的写法")
     parser.add_argument("--all", action="store_true", help="兼容旧用法（= 跑全部，默认就是全部）")
     parser.add_argument("--profile", choices=("v1", "legacy"), default="v1",

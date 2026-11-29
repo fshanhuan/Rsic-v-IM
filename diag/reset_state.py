@@ -114,6 +114,9 @@ class Result:
             return "# RESET dry-run (%d commands)" % n
         if not self.ok:
             return "# RESET FAIL (%s)" % ", ".join(s.label for s in self.failures)
+        if self.executed == 0 and self.skipped:
+            return "# RESET skip（%d 条全部未下发：%s）" % (
+                n, self.steps[0].reason if self.steps else "")
         if self.skipped:
             return "# RESET ok (%d commands: %d executed / %d skipped)" % (
                 n, self.executed, self.skipped)
@@ -150,6 +153,19 @@ def perform(transport, profile=PROFILE_V1, dry=False, quiet=False, out=None):
     if profile not in (PROFILE_V1, PROFILE_LEGACY):
         raise ValueError("未知 profile %r（只有 v1 / legacy）" % profile)
     result = Result(profile=profile, dry=dry)
+
+    # 离线回放（--transport replay/raw）**发不出**任何命令：它只能把日志里已有的
+    # 回复读出来。这时候把 8 条复位记成 FAIL 是在冤枉板子 —— 抓包时命令是由
+    # boot-script 窗口一次性预置的，根本没有"逐条下发"这回事。诚实的记法是
+    # 整组 skip 并写明原因，让上层看到"这一组没有复位证据"。
+    if not getattr(transport, "can_send", True):
+        for cmd in RESET_COMMANDS:
+            result.steps.append(Step(cmd.label, "", status="skip",
+                                     reason="离线回放传输不能下发命令（抓包时命令是 boot-script 预置的）"))
+        if not quiet:
+            print(result.format(), file=out)
+        return result
+
     for cmd in RESET_COMMANDS:
         command = _command_for(cmd, profile)
         if command is None:

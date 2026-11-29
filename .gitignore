@@ -107,3 +107,9 @@ sw/build/
 # sim build artifacts
 sim/build/
 *.vvp
+
+# MSVC host-selftest leftovers (cl.exe drops these in the repo root)
+*.obj
+*.exe
+*.pdb
+*.ilk
