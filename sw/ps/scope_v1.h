@@ -143,8 +143,8 @@ typedef signed long long   s64;
 #define IDX_MEAS_MEAN    18   /* v2: 同上 mean（整数除法，向零截断） */
 #define IDX_MEAS_CNT     19   /* v2: 本次测量的样本数 */
 #define IDX_ALM_CTL      20   /* v2: bit0=en bit1=clr [15:8]=margin（固件影子） */
-#define IDX_ALM_ST       32   /* v2: bit0=alm [31:16]=almn 低 16 位（固件影子） */
-#define IDX_PST_CNT      33   /* v2: 保护态（pst）粘滞计数（固件影子） */
+#define IDX_ALM_ST       32   /* v2 遗留号（W7：idx32 写 = 武装 tap ⇒ 该影子写已删，见 §10.5） */
+#define IDX_PST_CNT      33   /* v2 遗留号（W7：idx33 只读；同上，已无引用点） */
 #define IDX_AWG_CFG      22   /* csv: AWG_CFG  v2.1 RTL 已译码（只写，无读回，见 §2b） */
 #define IDX_DAC          34   /* csv: DAC      W, 复位 0xFF */
 #define IDX_ADC_DATA     35   /* csv: ADC_DATA R, 只窥视不弹 */
@@ -216,10 +216,10 @@ typedef signed long long   s64;
 
 /* ---- W7（2026-12-01）：RVZ-v1 软核帧压缩（idx 26..33）--------------------------
  * 契约 = `docs/规格_W7软核压缩.md`（**唯一来源**，位号/字节序/CRC 定义都不许自己改）。
- * 数据通路：xadc_sampler 每写一个样本也写 `rv_zip.tap`（2048x16 双缓冲），
- *   FIFO 填满那一拍冻结；软核把冻结帧压成 0.2–0.8 KB，ARM 只读结果、自己解压、
- *   与**同一帧** `(sample >> 4)` 逐点比对。压缩是 frame_grab() 之后的一步，
- *   **不改变取数语义**（规格 §10 明说不替代）。
+ * 数据通路：`rv_zip.tap`（2048x16 双缓冲）→ **PS 写 idx32 武装** → 从下一个**被弹出的**
+ *   FIFO 样本开始录 → 第 1024 个弹出样本落盘那一拍冻结；软核把冻结帧压成 0.2–0.8 KB，
+ *   ARM 只读结果、自己解压、与**同一帧** `(sample >> 4)` 逐点比对。压缩是 frame_grab()
+ *   之后的一步，**不改变取数语义**（规格 §10 明说不替代）。
  *
  *   idx  名字          读写  语义
  *   26   RV_TAP_ADDR   RW   [9:0] 冻结缓冲内的样本号（CPU 或 PS 写）
@@ -231,14 +231,19 @@ typedef signed long long   s64;
  *   30   RV_RES_LEN    RW   CPU 写 = 压缩流字数（发布：res_done=1、pub_cnt++、清 res_err）
  *                           PS 写 0 = 应答（清 res_done）并清 tap_ready / tap_drop
  *   31   RV_RES_CRC    RW   CPU 写 = CRC-32/ISO-HDLC（规格 §5）
- *   32   RV_RES_ST     R    状态（见下面 RV_RES_ST_* 位）
+ *   32   RV_RES_ST     RW   写 = **武装 tap**（PS 专用、值任意：从**下一个被弹出的**样本
+ *                           开始录一整帧，第 1024 个弹出样本落盘时冻结；写不动
+ *                           tap_ready / res_done / tap_drop）
+ *                           读 = 状态（见下面 RV_RES_ST_* 位）
  *   33   RV_ZIP_VER    R    0x525A0001；**老位流读到 0 ⇒ 固件整段跳过，一个字节都不多读**
  *
  * ★ 老位流（rec_mmio 没译码 26..33）对未实现 idx 返回 0 ⇒ 固件只在 idx33 == MAGIC
  *   时走 W7；判定结果缓存在 `g_rvz_feat` 里，全生命周期只读一次 idx33。
  * ★ idx32/33 在 v2.0 曾是 ALM_ST / PST_CNT 的"固件影子"（RTL 从未译码）。W7 位流上
- *   二者变成**只读**状态寄存器：那两笔影子写按规格"只读 ⇒ 写忽略"处理，变成空操作，
- *   不改变软件自洽（判据只看 STAT 尾字段）。此冲突已写进 docs/寄存器表_v1.md §10。
+ *   idx33 是只读状态、**idx32 的写 = 武装 tap** ⇒ 那两笔影子写已在 2026-12-01 删除：
+ *   否则每次 STAT 都替固件武装 tap，下一次 frame_grab 的 fifo_flush_stale() 会把
+ *   1024 个陈旧样本录进 tap ⇒ 冻出一帧旧数据 ⇒ rvz=badcmp。STAT 的字段/数值不变
+ *   （alm/almn/pst 仍来自软件影子 g_alm/g_almn/g_pst）。见 docs/寄存器表_v1.md §10.5。
  */
 #define IDX_RV_TAP_ADDR   26
 #define IDX_RV_TAP_DATA   27

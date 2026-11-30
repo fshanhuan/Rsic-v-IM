@@ -846,14 +846,23 @@ static u32  host_uart0_rx_pending(void) { return host_uart_rx_pending_p(URX_PORT
 static void host_fifo_fill(u32 n);
 
 /* --- W7：假 rv_zip（tap + 结果区 + 握手 + C 参考编码器）-------------------
- * 真板上的时序（规格 §2.1/§3.1）：
- *   采样器每写一个样本 → tap[wr_sel][wp]；FIFO 填满那一拍（adc_full 上升沿）
- *   ⇒ rd_sel<=wr_sel、wr_sel<=~wr_sel、tap_ready<=1；软核轮询 idx32 看到
- *   tap_ready → 写 idx28 取走 → 压缩 → 逐字压 idx29 → idx31=crc → idx30=len 发布。
+ * 真板上的时序（规格 §2/§2.1/§3.1，**2026-12-01 改成抓"弹出"之后**的版本）：
+ *   PS 写 idx32（值任意）= 武装 tap（tap_arm<=1、tap_cnt<=0）；
+ *   之后每**弹出一个** FIFO 样本（pop_en）录 1 个：tap[{wr_sel,tap_cnt}] <= pop_data；
+ *   第 1024 个落盘那一拍冻结（rd_sel<=wr_sel、wr_sel<=~wr_sel、tap_ready<=1）；
+ *   软核轮询 idx32 看到 tap_ready → 写 idx28 取走 → 压缩 → 逐字压 idx29 → idx31=crc
+ *   → idx30=len 发布。
+ * ★★ 为什么**不再**按"FIFO 写入 / 填满"建模：固件的 fifo_drain() 是"边到边弹"
+ *   （等一个、弹一个），FIFO 的 level 永远到不了 1024 ⇒ full 的上升沿根本不会出现。
+ *   旧模型"第 1024 次 push 冻结"于是和真板第一版 RTL 一样压到另一窗数据；并且
+ *   一次 frame_grab 里排空丢弃的旧样本 + 回放的新样本会各凑满 1024 ⇒ 发布两次。
  * host 上没有自治 CPU，所以这个模型把"软核看到 tap_ready 之后的整段"在**冻结那一拍**
  * 同步跑完（叫它"假软核跑一趟"）：
- *   · 采样器写 tap  → 在 host_fifo_push() 里逐个追加（`v<<4`，与 FIFO 里的 16 位字同口径）；
- *   · 冻结          → host_zip_freeze()（第 1024 个样本写进来那一刻）；
+ *   · 武装          → mmio_wr(idx32) ⇒ g_host_tap_arm=1、g_host_tap_n=0；
+ *   · 录 tap        → 只在 ADC_CTL.POP **真的弹出一个样本**时追加（`v<<4`，与 FIFO 里的
+ *                     16 位字同口径）；未武装时的弹出（= fifo_flush_stale() 丢掉的陈旧
+ *                     样本）一个也不录 —— 这就是"arm 必须在 flush 之后"的可观测效果；
+ *   · 冻结          → 第 1024 个**被弹出的**样本落盘那一刻（host_zip_freeze()）；
  *   · 压缩          → rvz_encode()（§2c，照规格 §4 的 C 参考实现）；
  *   · 发布          → idx30/31/32 的可见效果（res_done/pub_cnt/res_len/res_crc）。
  * 对 ARM（= 同一份 frame_grab/rvz_fetch 代码）可见的效果与真硬件一致；固件不多一个分支。
@@ -864,8 +873,9 @@ static void host_fifo_fill(u32 n);
  *   g_host_zip_badlen 非 0 = 发布这个字数（0 或 >1024 ⇒ badlen） */
 #define HOST_ZIP_TAP_N 1024U
 static u32 g_host_zip_ver = RV_ZIP_VER_MAGIC;  /* idx33 读回值；0 = 老位流 */
-static u32 g_host_tap[HOST_ZIP_TAP_N];         /* 冻结缓冲（存 v<<4） */
-static u32 g_host_tap_n;                       /* 写缓冲里已经写了几点 */
+static u32 g_host_tap[HOST_ZIP_TAP_N];         /* tap 缓冲（存 v<<4） */
+static u32 g_host_tap_n;                       /* 武装之后已经录了几个（弹出计数 0..1024） */
+static u32 g_host_tap_arm;                     /* 1 = PS 写过 idx32，正在录这一帧 */
 static u32 g_host_tap_addr;
 static u32 g_host_tap_ready;
 static u32 g_host_tap_drop;
@@ -885,14 +895,15 @@ static u32 g_host_zip_badlen;   /* 非 0 = 发布这个字数（>1024 ⇒ badlen
 static u32 g_host_zip_len0;     /* 1 = 发布 len=0（另一条 badlen 边界） */
 static u32 g_host_zip_ops;      /* 固件**读** idx26..33 的次数（"一次也不多读"判据） */
 
-/* 冻结 + 假软核跑一趟（在写满 1024 点那一拍调用，见上面的注释）。 */
+/* 冻结 + 假软核跑一趟（第 1024 个**被弹出**的样本落盘那一拍调用，见上面的注释）。
+ * 调用点已经清掉 g_host_tap_arm（= RTL 的 tap_arm<=0），这里只负责换半区 + 发布。 */
 static void host_zip_freeze(void)
 {
     u16 v[HOST_ZIP_TAP_N];
     u8  buf[2048];
     u32 i, nbytes, len, crc, word;
 
-    g_host_tap_n   = 0U;                        /* 写缓冲换到另一半（下一帧） */
+    g_host_tap_n   = 0U;                        /* 写缓冲换到另一半（下一帧从 0 开始录） */
     g_host_tap_seq = g_mm[IDX_ADC_CNT] & 0xFFFFU;
     if (g_host_zip_ver != RV_ZIP_VER_MAGIC) { return; }   /* 老位流：没有软核 */
     /* 规格 §2.1：上一帧还没被应答（res_done 还挂着）⇒ 这一帧只能丢，
@@ -999,12 +1010,8 @@ static void host_fifo_push(u32 code)
     g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
     g_mm[IDX_ADC_LAST] = raw;
     host_dac_latch();               /* v2.5：一次转换 = dac_d 锁存一拍（FIFO 满也锁） */
-    /* W7：采样器的 do_wr 同时写 tap（wr_sel 那一半、按帧内 wp 递增）。
-     * 第 1024 个样本写进来 = adc_full 上升沿 ⇒ 冻结 + 假软核跑一趟。 */
-    if (g_host_tap_n < HOST_ZIP_TAP_N) {
-        g_host_tap[g_host_tap_n++] = raw;
-        if (g_host_tap_n == HOST_ZIP_TAP_N) { host_zip_freeze(); }
-    }
+    /* ★ W7（2026-12-01）：这里**不再**录 tap。RTL 抓的是"被弹出的样本"（pop_en），
+     * 不是 FIFO 写入；录制点见 mmio_wr(IDX_ADC_CTL) 的 POP 分支。 */
     if (host_level() < HOST_FIFO_DEPTH) {
         g_host_fifo[g_host_wp % HOST_FIFO_DEPTH] = raw;
         g_host_wp++;
@@ -1236,8 +1243,10 @@ static inline void mmio_wr(u32 idx, u32 v)
      *   · PS 写 idx28 = 只是设结果区读地址 + 锁存该字（软核的"取走这一帧"由
      *     host_zip_freeze() 在冻结那一拍完成，见它的注释）；
      *   · PS 写 idx30 = 应答（清 res_done / tap_ready / tap_drop）；
+     *   · **PS 写 idx32 = 武装 tap（值任意）**，见 §2(2026-12-01)：清 tap_cnt、置
+     *     tap_arm ⇒ 之后第 1024 个**被弹出的**样本落盘时冻结（记录点在 POP 分支）；
      *   · idx29/31 的 CPU 写口仍然实现（假 CPU 也可以走寄存器发布，当前不必要），
-     *     idx32/33 是**只读** ⇒ 写忽略（真 RTL 同样丢弃）。 */
+     *     idx27/33 只读 ⇒ 写忽略（真 RTL 同样丢弃）。 */
     if ((idx >= IDX_RV_TAP_ADDR) && (idx <= IDX_RV_ZIP_VER)) {
         if (idx == IDX_RV_TAP_ADDR) {
             g_host_tap_addr = v & (HOST_ZIP_TAP_N - 1U);
@@ -1264,8 +1273,13 @@ static inline void mmio_wr(u32 idx, u32 v)
             }
         } else if (idx == IDX_RV_RES_CRC) {
             g_host_res_crc = v;
+        } else if (idx == IDX_RV_RES_ST) {
+            /* PS 写 = 武装（规格 §2.1）：值无所谓，只看"写了这个 idx"。
+             * 软核只读 idx32 轮询，不写；所以这里不必区分主设备。 */
+            g_host_tap_arm = 1U;
+            g_host_tap_n   = 0U;
         }
-        /* idx27（只读）/ idx32 / idx33（只读）：写忽略 */
+        /* idx27（只读）/ idx33（只读）：写忽略 */
         return;
     }
     g_mm[idx & 63U] = v;
@@ -1274,6 +1288,26 @@ static inline void mmio_wr(u32 idx, u32 v)
         if ((v & ADC_CTL_POP) != 0U) {
             g_host_pops++;                     /* v2.4：排空上限判据的观测口 */
             if (host_level() != 0U) {
+                u32 popped = g_host_fifo[g_host_rp % HOST_FIFO_DEPTH];
+
+                /* W7（2026-12-01）：RTL 的 tap 录的是**被弹出的样本**（pop_en），
+                 * 不跟 FIFO 写入走。所以：
+                 *   · 只有武装之后弹出来的才进 tap —— fifo_flush_stale() 丢掉的陈旧
+                 *     样本在 rvz_arm() 之前弹出，一个也录不进来；
+                 *   · 第 1024 个落盘 = RTL 的冻结那一拍：清 tap_arm（= tap_arm<=0），
+                 *     假软核同步跑一趟（编码 + 发布 len/crc/pub_cnt/res_done）。
+                 * 队头 = 最早写进去的那个（idx35 窥视的就是它），所以 popped 与
+                 * fifo_drain() 收进 g_samp[] 的是同一个 16 位字 —— tap[a] 恒等于
+                 * ARM 读到的第 a 个样本，不需要基址/旋转。 */
+                if (g_host_tap_arm != 0U) {
+                    if (g_host_tap_n < HOST_ZIP_TAP_N) {
+                        g_host_tap[g_host_tap_n++] = popped;
+                    }
+                    if (g_host_tap_n == HOST_ZIP_TAP_N) {
+                        g_host_tap_arm = 0U;
+                        host_zip_freeze();
+                    }
+                }
                 /* 队头 = 最早写进去的那个。★ v2.0 修正：RTL 的 idx35 是**连续窥视
                  * 队头**，POP 之后队头要前进一格。旧假模型是"先取 fifo[rp] 再 rp++"，
                  * 于是 POP 后 idx35 仍停在刚弹掉的那个样本上 —— 整条 drain 的每个
@@ -1341,9 +1375,10 @@ static void host_fifo_fill(u32 n)
     g_host_rp = g_host_wp;                       /* 清空：level = 0（mem 不清，同 RTL） */
     g_host_src_n = 0U;                           /* 换了一路信号：重新记 */
     g_host_arm   = 0U;
-    /* W7：这批样本是"新的一帧"，tap 的帧内写指针跟着回到 0
-     * （真板上它由 adc_full 帧边界归零；host 的帧边界就是测试驱动的这次 fill）。 */
-    g_host_tap_n = 0U;
+    /* ★ W7（2026-12-01）：这里**不再**碰 tap —— tap 的录制由 PS 写 idx32 武装，
+     * 在 POP 分支按"弹出了几个"计数（见 §3a 的模型注释）。灌样本只是 push，
+     * 一个 tap 点也不录；旧模型在这里把帧内写指针归零、并靠第 1024 次 push 冻结，
+     * 会与真硬件"抓弹出"语义不符（一次 frame_grab 里排空 + 回放能凑两次冻结）。 */
     host_st_refresh();
     for (i = 0U; i < n; i++) { host_adc_convert(); }
 }
@@ -1357,7 +1392,6 @@ static void host_fifo_preload_stale(u32 n, u32 code)
     g_host_src_quiet = 1U;
     g_host_rp = g_host_wp;                       /* 只留这一批旧样本 */
     g_host_arm = 0U;
-    g_host_tap_n = 0U;                           /* W7：同上，这一批是新的帧 */
     host_st_refresh();
     for (i = 0U; i < n; i++) { host_fifo_push(code); }
     g_host_src_quiet = quiet;
@@ -2882,6 +2916,20 @@ static void rvz_ack(void)
     mmio_wr(IDX_RV_RES_LEN, 0U);
 }
 
+/* 武装 tap：写 idx32（值任意）= "从下一个被弹出的样本开始录一整帧"（规格 §2/§2.1）。
+ * ★ 全仓只有 frame_grab() 一个调用点，而且必须**紧跟在 fifo_flush_stale() 之后、
+ *   fifo_drain() 之前**（两边都是错的）：
+ *   · 早了（flush 之前）：排空弹出的那批**陈旧样本**会被录进 tap，tap[a] 就不再是
+ *     ARM 读到的第 a 个样本（与 2026-12-01 真板 rvz=badcmp 同一个病，只是换了个来源）；
+ *   · 晚了（drain 之后）：整帧已经弹完，tap 一个点也没录到 ⇒ 永远不冻结，软核只能压
+ *     到下一窗数据（= 旧版"抓写入 + 等 full"的死法）。
+ * ★ 条件与 rvz_try 完全一致：只有"这颗位流有 W7（idx33 == MAGIC）"且"这一帧正好
+ *   RV_ZIP_NS_REQUIRED=1024 点"才写这一笔；老位流 / NS != 1024 时连写都不发生。 */
+static void rvz_arm(void)
+{
+    mmio_wr(IDX_RV_RES_ST, 1U);          /* 值任意：RTL 只看"PS 写了这个 idx" */
+}
+
 /* 拉结果 + 校验 + 解压 + 逐点比对。返回 0 = rvz=ok，<0 = 已经写进 g_rvz_state 的失败。
  * st_out（可 NULL）拿回 idx32 的最后一个读值（含 pub_cnt/tap_seq，诊断用）。 */
 static int rvz_fetch(u32 *st_out)
@@ -3017,6 +3065,18 @@ static u32 frame_grab(u32 want)
     st0 = mmio_rd(IDX_ADC_ST);
     adc_prepare();
     fifo_flush_stale();                  /* v2.4：先丢掉改配置前攒下的旧样本 */
+#if SCOPE_RVZIP_EN
+    /* ★ W7（规格 §2.1/§3.2）：**排空之后**才武装 tap —— 顺序是硬要求，别挪：
+     *   · 早了（放在 fifo_flush_stale() 之前 / 甚至 adc_prepare 之前）：排空弹出的
+     *     那 1024 个**陈旧样本**会被 tap 录进去，tap[a] 就不再是 ARM 读到的第 a 个
+     *     样本 ⇒ 软核压的是"改配置前的那一帧"，ARM 判 rvz=badcmp（换了个来源的同一
+     *     个病，真板上正是这样：FIFO 满时排空正好弹 1024 个）；
+     *   · 晚了（放在 fifo_drain() 之后）：这一帧已经从 FIFO 弹完，tap 一个点都没录到，
+     *     永远等不到冻结 ⇒ 软核去压下一窗数据（第一版 RTL/假模型的 old bug）。
+     * 条件与 rvz_try 逐位相同：只有"这颗位流有 W7"且"want == 1024"才写这一笔；
+     * 老位流 / NS != 1024 时连武装都不做（判据 ⑤：一个字节都不多碰）。 */
+    if (rvz_try != 0U) { rvz_arm(); }
+#endif
 #ifdef SCOPE_HOST_TEST
     host_frame_arm();                    /* 假模型没有时间基：排空后补一帧当前波形 */
 #endif
@@ -3712,10 +3772,17 @@ static int fn_stat(int argc, char **argv)
     /* ★ cnt64h 的观察点就在这：先看这次读到的 cnt 是否比上次小（回绕），
      *   再把它**同一次读到的值**打成 cnt64l —— 所以两者逐位相等（#101）。 */
     cnt64_observe(cnt);
-    /* 把报警/保护态影子同步到 SPEC_v2 §3 的 idx32/33（RTL 未译码时写丢弃）。
-     * 放在 STAT 里做，是为了不让每帧都多两次 AXI 写。 */
-    mmio_wr(IDX_ALM_ST, (g_alm & ALM_ST_ALM) | ((g_almn & 0xFFFFU) << 16));
-    mmio_wr(IDX_PST_CNT, g_pst);
+    /* ★ W7（2026-12-01）：这里原来还有两笔"影子同步"写
+     *     mmio_wr(IDX_ALM_ST, …) / mmio_wr(IDX_PST_CNT, g_pst)
+     * 指向 idx32/33。v2.0 的 RTL 从没译码这两个号（写丢弃），所以它们一直是空操作；
+     * 但 W7 位流把 **idx32 的写译成了"武装 tap"**（规格 §2.1：值任意）⇒ 一次 STAT
+     * 就会武装 tap。下一次 frame_grab 的 fifo_flush_stale() 在 rvz_arm() **之前**
+     * 弹出 1024 个陈旧样本（FIFO 满时正好 1024）⇒ tap 录满、冻出一帧旧数据并发布，
+     * ARM 随后读到它 ⇒ rvz=badcmp。这正是本函数上面那条"武装必须在排空之后"的
+     * 顺序要求被从背后破坏掉的方式，所以这两笔写必须删（docs/寄存器表_v1.md §10.5
+     * 早就写明"若 RTL 把 idx32/33 的写也译码，必须先删掉这两笔写"）。
+     * 老位流上这两个号写进去本来就被丢弃 ⇒ 删除对老位流零影响；STAT 的字段顺序/
+     * 数值也一个都没动（alm/almn/pst 三个尾字段仍然来自软件影子 g_alm/g_almn/g_pst）。 */
 
     uart_puts("# STAT fclk=");
     /* ★ fclk 现在是**实测值**（idx42 自由运行拍数 / 同一窗口的时长），
