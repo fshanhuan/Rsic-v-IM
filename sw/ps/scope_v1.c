@@ -2854,6 +2854,7 @@ static u32 g_rvz_words_n;                   /* 4 B  最近一帧的 len（字数
 static u32 g_rvz_crc;                       /* 4 B  最近一帧的 CRC32（硬件发布值） */
 static u32 g_rvz_frac1000;                  /* 4 B  压缩率千分数 1000*len*4/2048 */
 static u32 g_rvz_drc;                       /* 4 B  解压失败负码（诊断；0 = 没失败） */
+static u32 g_rvz_st;                        /* 4 B  最后一次读到的 idx32（诊断：drop/err/pub_cnt/tap_seq） */
 static u32 g_rvz_words[RV_ZIP_MAX_WORDS];   /* 4,096 B 结果区快照（1024 x 32） */
 static u16 g_rvz_samp[RV_ZIP_NS_REQUIRED];  /* 2,048 B 解压出来的 1024 个样本 */
 static u8  g_rvz_feat = 0xFFU;              /* 1 B  0xFF=没读过 / 0=老位流 / 1=有 W7 */
@@ -2892,12 +2893,14 @@ static int rvz_fetch(u32 *st_out)
     g_rvz_crc      = 0U;
     g_rvz_frac1000 = 0U;
     g_rvz_drc      = 0U;
+    g_rvz_st       = 0U;
 
     /* 1) 等软核发布（规格 §3.2：轮询 idx32[1]，超时 ~200 ms） */
     for (spin = 0U; spin < RVZ_SPIN; spin++) {
         st = mmio_rd(IDX_RV_RES_ST);
         if ((st & RV_RES_ST_RES_DONE) != 0U) { break; }
     }
+    g_rvz_st = st;
     if (st_out != NULL) { *st_out = st; }
     if ((st & RV_RES_ST_RES_DONE) == 0U) {
         g_rvz_state = (u8)RVZ_ST_SKIP;      /* 软核没发布（没载入 zip 镜像 / 还没跑） */
@@ -3816,8 +3819,10 @@ static int fn_stat(int argc, char **argv)
      *   rvzn= 压缩流字数 len（字节数 = 4*rvzn）
      *   rvzc= idx31 的 CRC32（硬件发布值，8 位小写十六进制，与 FEATX 的 rv= 同格式）
      *   rvzf= 压缩率千分数 = 1000*len*4/2048（压缩后字节占原始 2048 B 的千分比；
-     *         552 B 的正弦帧 ⇒ 1078，不是"占 4096 B 的百分比"）
-     * 无 W7 时固定 none/0/00000000/0 —— PC 侧按名字取，缺字段比错值更难查。 */
+     *         552 B 的正弦帧 ⇒ 269，不是"占 4096 B 的百分比"）
+     *   rvzs= 最后一次读到的 idx32 原值（诊断：bit0 ready bit1 done bit2 err
+     *         bit3 drop [15:8] pub_cnt [31:16] tap_seq）—— 判"软核没压"要它
+     * 无 W7 时固定 none/0/00000000/0/00000000 —— PC 侧按名字取，缺字段比错值更难查。 */
 #if SCOPE_RVZIP_EN
     p = fmt_str(p, " rvz=");
     p = fmt_str(p, rvz_names[(g_rvz_state < (u8)ARRAY_LEN(rvz_names))
@@ -3825,8 +3830,9 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, " rvzn="); p = fmt_num(p, g_rvz_words_n);
     p = fmt_str(p, " rvzc="); p = fmt_hex8(p, g_rvz_crc);
     p = fmt_str(p, " rvzf="); p = fmt_num(p, g_rvz_frac1000);
+    p = fmt_str(p, " rvzs="); p = fmt_hex8(p, g_rvz_st);
 #else
-    p = fmt_str(p, " rvz=none rvzn=0 rvzc=00000000 rvzf=0");
+    p = fmt_str(p, " rvz=none rvzn=0 rvzc=00000000 rvzf=0 rvzs=00000000");
 #endif
     *p = '\0';
     uart_puts(tail);
