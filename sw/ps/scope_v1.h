@@ -214,6 +214,57 @@ typedef signed long long   s64;
 #define RV_MIS_WORD      16372U
 #define RV_ITEMS_WORD    16373U
 
+/* ---- W7（2026-12-01）：RVZ-v1 软核帧压缩（idx 26..33）--------------------------
+ * 契约 = `docs/规格_W7软核压缩.md`（**唯一来源**，位号/字节序/CRC 定义都不许自己改）。
+ * 数据通路：xadc_sampler 每写一个样本也写 `rv_zip.tap`（2048x16 双缓冲），
+ *   FIFO 填满那一拍冻结；软核把冻结帧压成 0.2–0.8 KB，ARM 只读结果、自己解压、
+ *   与**同一帧** `(sample >> 4)` 逐点比对。压缩是 frame_grab() 之后的一步，
+ *   **不改变取数语义**（规格 §10 明说不替代）。
+ *
+ *   idx  名字          读写  语义
+ *   26   RV_TAP_ADDR   RW   [9:0] 冻结缓冲内的样本号（CPU 或 PS 写）
+ *   27   RV_TAP_DATA   R    {16'h0, tap[rd_sel][addr]}；组合/一拍寄存、无副作用、不弹队
+ *   28   RV_RES_ADDR   RW   PS 写 = 结果区读地址（同拍把该字打进读寄存器）
+ *                           CPU 写 = 结果区写指针，**同时清 tap_ready**
+ *   29   RV_RES_DATA   RW   CPU 写 = 压进结果区（wptr++，越过 1023 置 res_err）
+ *                           PS 读 = 由 idx28 写操作锁存的那个字
+ *   30   RV_RES_LEN    RW   CPU 写 = 压缩流字数（发布：res_done=1、pub_cnt++、清 res_err）
+ *                           PS 写 0 = 应答（清 res_done）并清 tap_ready / tap_drop
+ *   31   RV_RES_CRC    RW   CPU 写 = CRC-32/ISO-HDLC（规格 §5）
+ *   32   RV_RES_ST     R    状态（见下面 RV_RES_ST_* 位）
+ *   33   RV_ZIP_VER    R    0x525A0001；**老位流读到 0 ⇒ 固件整段跳过，一个字节都不多读**
+ *
+ * ★ 老位流（rec_mmio 没译码 26..33）对未实现 idx 返回 0 ⇒ 固件只在 idx33 == MAGIC
+ *   时走 W7；判定结果缓存在 `g_rvz_feat` 里，全生命周期只读一次 idx33。
+ * ★ idx32/33 在 v2.0 曾是 ALM_ST / PST_CNT 的"固件影子"（RTL 从未译码）。W7 位流上
+ *   二者变成**只读**状态寄存器：那两笔影子写按规格"只读 ⇒ 写忽略"处理，变成空操作，
+ *   不改变软件自洽（判据只看 STAT 尾字段）。此冲突已写进 docs/寄存器表_v1.md §10。
+ */
+#define IDX_RV_TAP_ADDR   26
+#define IDX_RV_TAP_DATA   27
+#define IDX_RV_RES_ADDR   28
+#define IDX_RV_RES_DATA   29
+#define IDX_RV_RES_LEN    30
+#define IDX_RV_RES_CRC    31
+#define IDX_RV_RES_ST     32
+#define IDX_RV_ZIP_VER    33
+
+#define RV_ZIP_VER_MAGIC   0x525A0001UL  /* idx33 的魔术（"RZ" | ver 1） */
+#define RV_ZIP_MAX_WORDS   1024U         /* 结果区字数上限（越界 = res_err） */
+#define RV_ZIP_NS_REQUIRED 1024U         /* tap 只在 FIFO 填满 1024 点时冻结 */
+#define RV_ZIP_BLOCKS      32U           /* 规格 §4.1：B = 32 块 */
+#define RV_ZIP_BLOCK_LEN   32U           /* 每块 32 个残差 */
+#define RV_ZIP_W_MAX       14U           /* 单块残差位宽上限（规格 §4.3） */
+#define SCOPE_RVZIP_EN     1             /* 编译开关：0 = 整条 W7 路径不编进镜像 */
+
+/* idx32 RV_RES_ST 的位（规格 §2） */
+#define RV_RES_ST_TAP_READY 0x1U   /* 冻结缓冲里有一整帧等软核压 */
+#define RV_RES_ST_RES_DONE  0x2U   /* 软核已发布结果，等 PS 应答 */
+#define RV_RES_ST_RES_ERR   0x4U   /* 结果区写越界（正常永不发生） */
+#define RV_RES_ST_TAP_DROP  0x8U   /* 有一帧被丢弃（粘滞，idx30 写时清） */
+#define RV_RES_ST_PUB_SHIFT 8      /* [15:8]  pub_cnt（软核发布次数，8 位回绕） */
+#define RV_RES_ST_SEQ_SHIFT 16     /* [31:16] tap_seq（冻结那帧的 sample_cnt[15:0]） */
+
 /* ---- v3.0（2026-11-30）：XADC 序列器运行时重配（DRP 写通道，RTL 在 board 目录） ----
  * 为什么需要：BD 里的 `xadc_wiz:3.3` 的 CONFIG.SEQUENCER_MODE 是**禁用参数**
  *   （[IP_Flow 19-3374] ... ignored），它永远 single-channel 启动；单通道转换哪一路

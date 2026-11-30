@@ -192,6 +192,7 @@ set BRD_CORE [list \
     "$BRD_DIR/dram_shared.sv" "$BRD_DIR/ps_ctrl.sv" \
     "$BRD_DIR/uart_rx.sv" "$BRD_DIR/uart_tx.sv" "$BRD_DIR/boot_loader.sv" \
     "$BRD_DIR/axil_slave.sv" "$BRD_DIR/rec_mmio.sv" "$BRD_DIR/xadc_sampler.sv" \
+    "$BRD_DIR/rv_bridge.sv" "$BRD_DIR/rv_zip.sv" \
 ]
 
 switch -- $SRCSET {

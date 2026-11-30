@@ -260,7 +260,14 @@ module board_top_ps_rec #(
 
     /* CPU 的 MMIO 读值 = rec_mmio 的组合读 mux（含 rv_bridge 的软核寄存器）。
      * EXT_MMIO=1 时 board_top 的读 mux 在 idx>=16 就取这根线。 */
-    assign ext_rdata = mmio_rdata_comb;
+    /* ★ W7（2026-12-01）：idx26..33 是**软核的数据通路**，它也走这条
+     * `mmio_idx` 两主 mux，而那个 mux 的优先级是"PS 优先"⇒ PS 发事务的那一拍
+     * 软核读到的 idx 会被抢走（最坏读成 idx37 = FIFO level，奇数时 bit0=1 bit1=0，
+     * 与"有一帧等我压"同形）。所以软核侧这 8 个号**用 rv_zip 自己的第二份译码**
+     * 覆盖掉，PS 侧照旧走 mmio_rdata_comb（下面 §2c 的 cpu_rd_data）。
+     * 其它 idx（0..25 / 34..63）仍然是"PS 优先"，与既有行为逐位一致。 */
+    assign ext_rdata = ((ext_idx >= 6'd26) && (ext_idx <= 6'd33))
+                       ? rv_zip_cpu_rd_data : mmio_rdata_comb;
 
     /* ================= 2b. v2.3 Tier2：软核桥（IROM 写窗口 + 发布寄存器）================= */
     rv_bridge u_rv (
@@ -308,6 +315,51 @@ module board_top_ps_rec #(
     logic        adc_cfg_go;
     logic        adc_cfg_done;
     logic        adc_cfg_busy;
+
+    /* ================= 2c. W7（2026-12-01）：软核压缩的硬件半边 =================
+     * `board/rv_zip.sv`：tap 2048×16 双缓冲（写 = 采样器 FIFO 写侧，读 = 软核）
+     * + 结果区 1024×32（写 = 软核 push，读 = PS）+ idx26..33 的寄存器面。
+     *
+     * 读口与 u_rv 同源（`mmio_idx` = PS 优先的两主 mux）；PS 写口用 `m_req & m_we`
+     * + `m_addr[7:2]` + `m_wdata`（与 u_rv 逐根一致）；软核写口用 EXT_MMIO 的
+     * `ext_we/ext_idx/ext_wdata`。
+     *
+     * ★ idx 不重叠：rv_bridge 认 21/55..63，rv_zip 只认 26..33。rec_mmio 的读数据
+     *   是纯 OR（`rdata = rd_adc | rd_sys | rv_rdata`，rec_mmio.sv:688），所以两路
+     *   或起来直接送 `.rv_rdata` 就是对的，不需要给 rec_mmio 加端口。
+     * ★ ext_we 只在 `bus_mmio_idx >= 16` 时有效（board_top 的 EXT_MMIO 译码），
+     *   所以软核永远碰不到 0..15 的采集控制寄存器。 */
+    logic [31:0] rv_zip_rd_data;
+    logic [31:0] rv_zip_cpu_rd_data;
+    logic [31:0] rv_all_rdata;
+    logic        adc_fifo_wr;
+    logic [ 9:0] adc_fifo_waddr;
+    logic [15:0] adc_fifo_wdata;
+
+    assign rv_all_rdata = rv_rd_data | rv_zip_rd_data;
+
+    rv_zip u_zip (
+        .clk        (fclk),
+        .rst        (rst),
+        .rd_idx     (mmio_idx),
+        .rd_data    (rv_zip_rd_data),
+        /* 软核专用读视图：idx 恒为 ext_idx（不被 PS 事务抢读） */
+        .cpu_rd_idx  (ext_idx),
+        .cpu_rd_data (rv_zip_cpu_rd_data),
+        .ps_we      (m_req & m_we),
+        .ps_idx     (m_addr[7:2]),
+        .ps_wdata   (m_wdata),
+        .cpu_we     (ext_we),
+        .cpu_idx    (ext_idx),
+        .cpu_wdata  (ext_wdata),
+        /* 采样器抽头（u_adc 的 W7 新端口：FIFO 写侧旁路）+ 顶层已有信号 */
+        .fifo_wr    (adc_fifo_wr),
+        .fifo_waddr (adc_fifo_waddr),
+        .fifo_wdata (adc_fifo_wdata),
+        .adc_full   (adc_full),
+        .acq_reset  (adc_acq_reset),
+        .sample_cnt (adc_cnt)
+    );
 
     /* ================= 3a. v2：AWG / DAC 的二选一（H4 的落点） =================
      * 两个来源：
@@ -394,7 +446,7 @@ module board_top_ps_rec #(
     rec_mmio u_rec (
         .clk (fclk), .rst (rst),
         .we (m_req & m_we), .idx (mmio_idx), .wdata (m_wdata),
-        .rdata (mmio_rdata_comb), .rv_rdata (rv_rd_data),
+        .rdata (mmio_rdata_comb), .rv_rdata (rv_all_rdata),
 
         // I2C：本工程不接器件，全部钉住
         .h_scl_oe (), .h_sda_oe (), .h_sda_rd (1'b1),
@@ -518,7 +570,12 @@ module board_top_ps_rec #(
         .cfg_data  (adc_cfg_data),
         .cfg_req   (adc_cfg_go),
         .cfg_done  (adc_cfg_done),
-        .cfg_busy  (adc_cfg_busy)
+        .cfg_busy  (adc_cfg_busy),
+
+        /* W7：FIFO 写侧抽头 → rv_zip.tap（只旁路 do_wr/wp/rx，不改 FIFO 行为） */
+        .fifo_wr    (adc_fifo_wr),
+        .fifo_waddr (adc_fifo_waddr),
+        .fifo_wdata (adc_fifo_wdata)
     );
 
     /* ================= 3c. v2：DDS → DAC 的实线（RTL-A 的核心） =================

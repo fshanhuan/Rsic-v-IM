@@ -187,7 +187,14 @@ module xadc_sampler #(
     input  logic        blk,            // idx38.bit3：1 = 只填一块 frame_ns 就停写
     output logic        frame_stb,      // 每收满 NS 个入队样本打一拍（块模式下 = 块完成）
     output logic [15:0] frame_cnt,      // 已完成的帧数（16 位回绕）
-    output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
+    output logic [10:0] frame_pos,      // 当前帧已收样本数（0..NS-1）
+
+    /* ---- W7（2026-12-01）：FIFO 写侧抽头，给 board/rv_zip.sv 的 tap 双缓冲 ----
+     * 只是把**已经发生的写**（do_wr / wp / rx）旁路出去复制一份，FIFO 的判决、
+     * 指针、mem 的推断模板一个字都没动（三根线就是下面三条纯 assign）。 */
+    output logic            fifo_wr,      // = do_wr：本拍真的写进 FIFO
+    output logic [FIFO_AW-1:0] fifo_waddr,// = wp：本拍写入的地址（自增前的指针）
+    output logic [15:0]     fifo_wdata    // = rx：本次转换结果（16 位）
 );
 
     localparam int PERIOD = (CLK_HZ / POLL_HZ < 2) ? 2 : (CLK_HZ / POLL_HZ);
@@ -463,6 +470,13 @@ module xadc_sampler #(
     assign full    = (cnt == DEPTH);
     assign level   = cnt;
     assign rd_data = mem[rp];
+
+    /* W7 抽头（2026-12-01）：三条纯 assign，只旁路 FIFO 写侧，不参与任何判决。
+     * `wp` 是自增前的指针，与 `mem[wp] <= rx` 那一条同拍 ⇒ fifo_waddr 就是本次
+     * 写入的地址（rv_zip 用 {wr_sel, fifo_waddr} 复制进 tap）。 */
+    assign fifo_wr    = do_wr;
+    assign fifo_waddr = wp;
+    assign fifo_wdata = rx;
 
     always_ff @(posedge clk) begin
         if (rst) begin

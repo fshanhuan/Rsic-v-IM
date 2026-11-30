@@ -1,0 +1,5 @@
+ramp 56 ad98d5f5
+square 124 a4a89023
+tri100 792 102a4043
+lcg 1832 2d4f9732
+dc 88 c1960bac

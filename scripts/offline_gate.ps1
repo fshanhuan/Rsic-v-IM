@@ -8,7 +8,7 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the four testbenches;
+#   * compile + run of the six testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC).
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
@@ -415,6 +415,36 @@ Invoke-Sim -Name 'tb_rec_mmio_cap' -Iverilog $iverilog.Path -Vvp $vvp.Path `
 Invoke-Sim -Name 'tb_xadc_cfg' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_xadc_cfg.sv', 'board\rec_mmio.sv', 'board\xadc_sampler.sv')
+
+# --- W7: soft-core offload (2026-12-01) ---------------------------------------
+# rv_zip is the pair of windows the RISC-V core reads a whole frame through
+# (tap, 2048x16 double buffered) and writes its compressed stream into (result
+# area, 1024x32).  Both are BRAM with a REGISTERED read, so the only things that
+# can break them silently are the "write the address, read one cycle later"
+# contract and "one store = one push" -- neither shows up on the bench (the frame
+# would just come back shifted or duplicated), so both are pinned here.
+Invoke-Sim -Name 'tb_rv_zip' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_rv_zip.sv', 'board\rv_zip.sv')
+
+# The compressor program itself.  The RV32 image sim\prog_zip.hex is executed by
+# the real myCPU against a behavioural model of idx26..33, and the 198-word
+# stream it produces must equal the Python reference encoder byte for byte
+# (tri100 vector, 792 bytes).  The product criterion "CAP -> STAT rvz=ok" rests
+# on exactly this equality, so it is a gate item and not a bench note.
+# ★ `-I rtl` is required: board_top.sv does `include "para.sv"`.
+$zipProgSources = @('-I', 'rtl', 'sim\tb_rv_zip_prog.sv',
+    'board\board_top.sv', 'board\rv_bridge.sv', 'board\rec_mmio.sv',
+    'board\axil_slave.sv', 'board\soc_bus.sv', 'board\sync_mem.sv',
+    'board\sync_mem_dp.sv', 'board\dram_shared.sv', 'board\reset_sync.sv',
+    'board\ps_ctrl.sv', 'board\uart_tx.sv', 'board\uart_rx.sv',
+    'board\trigger_unit.sv', 'board\awg_dds.sv', 'board\dac0832.sv',
+    'board\xadc_sampler.sv', 'board\boot_loader.sv')
+$zipProgSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
+                     ForEach-Object { $_.FullName })
+Invoke-Sim -Name 'tb_rv_zip_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources $zipProgSources
 
 # --- ARM firmware syntax -----------------------------------------------------
 Invoke-Check -Name 'arm fw syntax' -Exe $armGcc.Path -SkipReason $armSkip `

@@ -126,6 +126,8 @@
  * ============================================================================= */
 #include "scope_v1.h"
 #include "rv_prog.h"      /* v2.3：RVLOAD 的内置镜像（sim/gen_rv_prog.py 生成） */
+#include "rv_zip_prog.h"  /* W7：RVLOAD zip 的内置镜像（sim/gen_rv_zip.py 生成；
+                           * 现在是**占位版 1 字**，真镜像由 lead 之后重新生成） */
 
 #ifdef SCOPE_HOST_TEST
 #include <stdio.h>
@@ -480,6 +482,176 @@ static void feat10(const u16 *s, u32 n, u32 *f)
 }
 
 /* =============================================================================
+ * 2c. W7：RVZ-v1 编解码（**逐位**照 docs/规格_W7软核压缩.md §4/§5）
+ * -----------------------------------------------------------------------------
+ * 这里只有两样东西：
+ *   crc32_le()   CRC-32/ISO-HDLC（反射、poly 0xEDB88320、init/xorout 全 F）；
+ *                固件用逐位循环（ARM 667 MHz 不在乎），规格 §5 明说允许。
+ *   rvz_decode() RVZ-v1 解压（ARM 用；host 假软核用 rvz_encode() 造流，反方向）。
+ * ★ 位打包/字节序**不许自己发明**：8 字节头 + 32 个块（1 字节 w + 4*w 字节
+ *   负载，LSB-first）+ 末尾补 0 到 4 字节对齐；字节 k 在字 k/4 的 [8*(k%4)+:8]。
+ *   固件与 host 都是小端机器，所以 `u32 数组`的内存字节序 == 规格 §4.2 的字节流，
+ *   这也是 rvz_fetch() 敢把 (u8 *)g_rvz_words 直接喂给 CRC 的原因。
+ * ========================================================================== */
+#if SCOPE_RVZIP_EN || defined(SCOPE_HOST_TEST)
+static u32 crc32_le(const u8 *p, u32 n)
+{
+    u32 crc = 0xFFFFFFFFUL;
+    u32 i;
+    int b;
+
+    for (i = 0U; i < n; i++) {
+        crc ^= (u32)p[i];
+        for (b = 0; b < 8; b++) {
+            if ((crc & 1U) != 0U) { crc = (crc >> 1) ^ 0xEDB88320UL; }
+            else                  { crc = (crc >> 1); }
+        }
+    }
+    return ~crc;
+}
+#endif /* SCOPE_RVZIP_EN || SCOPE_HOST_TEST */
+
+/* zig-zag 逆变换：r 是规格 §4.3 的无符号残差，返回有符号差分 d。 */
+#if SCOPE_RVZIP_EN || defined(SCOPE_HOST_TEST)
+static s32 rvz_unzz(u32 r)
+{
+    if ((r & 1U) != 0U) { return -(s32)((r + 1U) >> 1); }
+    return (s32)(r >> 1);
+}
+
+/* RVZ-v1 解压：in 指压缩流起始、nbytes = 前 4*len 字节；out 收 n 个 12 位样本。
+ * 返回 0 = 成功；负码**说明是哪一条不成立**（规格 §4.2 的四个头部字段 + 位宽）：
+ *   -1 魔数（b0/b1 != 'R''Z'）      -2 版本（b2 != 0x01）
+ *   -3 块数（b3 != 0x20）           -4 长度（nbytes 不够 / 头里的 N != n）
+ *   -5 位宽（某块 w > 14，或该块负载越出 nbytes）
+ * 解出来的样本按规格 §4.3 钳 12 位：v[i] = (预测 + d) & 0xFFF。 */
+static int rvz_decode(const u8 *in, u32 nbytes, u16 *out, u32 n)
+{
+    u32 pos, b, j, i, bitpos, w, bit, r, nstream;
+    s32 d, prev, prev2, val;
+
+    if ((nbytes < 8U) || (n == 0U)) { return -4; }
+    if ((in[0] != 0x52U) || (in[1] != 0x5AU)) { return -1; }   /* "RZ" */
+    if (in[2] != 0x01U) { return -2; }
+    if (in[3] != (u8)RV_ZIP_BLOCKS) { return -3; }
+    nstream = (u32)in[4] | ((u32)in[5] << 8);                   /* b4..b5 = N 小端 */
+    if (nstream != n) { return -4; }
+
+    pos = 8U;
+    for (b = 0U; b < RV_ZIP_BLOCKS; b++) {
+        if (pos >= nbytes) { return -4; }
+        w = (u32)in[pos++];
+        if (w > RV_ZIP_W_MAX) { return -5; }
+        if ((pos + (4U * w)) > nbytes) { return -4; }
+
+        for (j = 0U; j < RV_ZIP_BLOCK_LEN; j++) {
+            i = (b * RV_ZIP_BLOCK_LEN) + j;
+            /* 残差 r_j 从 bitpos = j*w 开始，低位先（规格 §4.3 的第二句） */
+            bitpos = j * w;
+            r = 0U;
+            for (bit = 0U; bit < w; bit++) {
+                u32 bp = bitpos + bit;
+
+                if ((((u32)in[pos + (bp >> 3)]) >> (bp & 7U)) & 1U) {
+                    r |= (1U << bit);
+                }
+            }
+            if (i == 0U) {
+                out[0] = (u16)(r & 0xFFFU);        /* i==0：r 就是无符号 v[0] */
+            } else if (i == 1U) {
+                d = rvz_unzz(r);
+                out[1] = (u16)(((s32)out[0] + d) & 0xFFF);
+            } else {
+                d    = rvz_unzz(r);
+                prev = (s32)out[i - 1U];
+                prev2 = (s32)out[i - 2U];
+                val  = (2 * prev) - prev2 + d;     /* p = 2*v[i-1] - v[i-2] */
+                out[i] = (u16)(val & 0xFFF);
+            }
+        }
+        pos += 4U * w;
+    }
+    return 0;
+}
+#endif /* SCOPE_RVZIP_EN || SCOPE_HOST_TEST */
+
+#ifdef SCOPE_HOST_TEST
+/* ---------------------------------------------------------------------------
+ * 参考编码器（规格 §4）：host 的假软核用它把"当前帧"压成结果区内容。
+ * ★ 只在 SCOPE_HOST_TEST 里编 —— 板子固件不需要编码器（软核程序负责压），
+ *   留在镜像里只是白占 OCM。C 侧与 Python（sim/gen_rv_zip.py）必须逐字节一致：
+ *   §9 的 5 组向量就是拿它打出来的 `name len crc32hex`（见 14b 的判据）。
+ * 返回字节数（含末尾补零，4 的倍数）；0 = 参数/容量不对。
+ * ------------------------------------------------------------------------- */
+static u32 rvz_zz(s32 d)
+{
+    if (d >= 0) { return (u32)(d * 2); }
+    return (u32)((-d * 2) - 1);
+}
+
+/* 第 i 个样本的残差 r（i 是**全局**样本号，规格 §4.3）。v 里是 12 位码。 */
+static u32 rvz_residual(const u16 *v, u32 i)
+{
+    s32 d, p;
+
+    if (i == 0U) { return (u32)v[0] & 0xFFFU; }
+    if (i == 1U) { return rvz_zz((s32)v[1] - (s32)v[0]); }
+    p = (2 * (s32)v[i - 1U]) - (s32)v[i - 2U];
+    d = (s32)v[i] - p;
+    return rvz_zz(d);
+}
+
+static u32 rvz_encode(const u16 *v, u32 n, u8 *out, u32 cap)
+{
+    u32 rs[RV_ZIP_BLOCK_LEN];
+    u32 pos, b, j, i, w, maxr, r, bit, bitpos, bp;
+
+    if ((n != RV_ZIP_NS_REQUIRED) || (cap < 8U)) { return 0U; }
+    out[0] = 0x52U;                        /* 'R' */
+    out[1] = 0x5AU;                        /* 'Z' */
+    out[2] = 0x01U;                        /* version */
+    out[3] = (u8)RV_ZIP_BLOCKS;            /* block count = 0x20 */
+    out[4] = (u8)(n & 0xFFU);              /* N = 1024 小端 */
+    out[5] = (u8)((n >> 8) & 0xFFU);
+    out[6] = 0x00U;                        /* reserved */
+    out[7] = 0x00U;
+    pos = 8U;
+
+    for (b = 0U; b < RV_ZIP_BLOCKS; b++) {
+        maxr = 0U;
+        for (j = 0U; j < RV_ZIP_BLOCK_LEN; j++) {
+            i = (b * RV_ZIP_BLOCK_LEN) + j;
+            r = rvz_residual(v, i);
+            rs[j] = r;
+            if (r > maxr) { maxr = r; }
+        }
+        /* w = "装得下 max_r 的最少位数"；max_r==0 ⇒ w=0（规格 §4.3） */
+        w = 0U;
+        while ((w < RV_ZIP_W_MAX) && (((u32)1U << w) <= maxr)) { w++; }
+
+        if ((pos + 1U + (4U * w)) > cap) { return 0U; }
+        out[pos++] = (u8)w;
+        for (j = 0U; j < (4U * w); j++) { out[pos + j] = 0x00U; }
+        for (j = 0U; j < RV_ZIP_BLOCK_LEN; j++) {
+            bitpos = j * w;
+            for (bit = 0U; bit < w; bit++) {
+                if (((rs[j] >> bit) & 1U) != 0U) {
+                    bp = bitpos + bit;
+                    out[pos + (bp >> 3)] |= (u8)(1U << (bp & 7U));
+                }
+            }
+        }
+        pos += 4U * w;
+    }
+    while ((pos & 3U) != 0U) {             /* 末尾补 0x00 到 4 字节对齐 */
+        if (pos >= cap) { return 0U; }
+        out[pos++] = 0x00U;
+    }
+    return pos;
+}
+#endif /* SCOPE_HOST_TEST */
+
+/* =============================================================================
  * 3. MMIO 层
  *    所有对 PL 寄存器的访问都走 mmio_rd/mmio_wr —— 只有一个地方写地址，
  *    host 自测时整层换成内存假模型（同一份命令代码，两边都跑）。
@@ -673,6 +845,88 @@ static u32  host_uart0_rx_pending(void) { return host_uart_rx_pending_p(URX_PORT
 /* 前向声明：定义在 §3a 末尾（mmio_wr 的 GCTL.RESET 分支要用它补块模式那一帧）。 */
 static void host_fifo_fill(u32 n);
 
+/* --- W7：假 rv_zip（tap + 结果区 + 握手 + C 参考编码器）-------------------
+ * 真板上的时序（规格 §2.1/§3.1）：
+ *   采样器每写一个样本 → tap[wr_sel][wp]；FIFO 填满那一拍（adc_full 上升沿）
+ *   ⇒ rd_sel<=wr_sel、wr_sel<=~wr_sel、tap_ready<=1；软核轮询 idx32 看到
+ *   tap_ready → 写 idx28 取走 → 压缩 → 逐字压 idx29 → idx31=crc → idx30=len 发布。
+ * host 上没有自治 CPU，所以这个模型把"软核看到 tap_ready 之后的整段"在**冻结那一拍**
+ * 同步跑完（叫它"假软核跑一趟"）：
+ *   · 采样器写 tap  → 在 host_fifo_push() 里逐个追加（`v<<4`，与 FIFO 里的 16 位字同口径）；
+ *   · 冻结          → host_zip_freeze()（第 1024 个样本写进来那一刻）；
+ *   · 压缩          → rvz_encode()（§2c，照规格 §4 的 C 参考实现）；
+ *   · 发布          → idx30/31/32 的可见效果（res_done/pub_cnt/res_len/res_crc）。
+ * 对 ARM（= 同一份 frame_grab/rvz_fetch 代码）可见的效果与真硬件一致；固件不多一个分支。
+ * ★ 老位流：g_host_zip_ver = 0 ⇒ idx33 读 0、整段不动作 ⇒ 固件必须报 rvz=none。
+ * ★ 故障注入（判据用，正常全 0）：
+ *   g_host_zip_badcrc 发布的 CRC 故意错 1 位（⇒ badcrc）
+ *   g_host_zip_badcmp 编码器看到的第 0 点被改（CRC 仍自洽 ⇒ badcmp）
+ *   g_host_zip_badlen 非 0 = 发布这个字数（0 或 >1024 ⇒ badlen） */
+#define HOST_ZIP_TAP_N 1024U
+static u32 g_host_zip_ver = RV_ZIP_VER_MAGIC;  /* idx33 读回值；0 = 老位流 */
+static u32 g_host_tap[HOST_ZIP_TAP_N];         /* 冻结缓冲（存 v<<4） */
+static u32 g_host_tap_n;                       /* 写缓冲里已经写了几点 */
+static u32 g_host_tap_addr;
+static u32 g_host_tap_ready;
+static u32 g_host_tap_drop;
+static u32 g_host_tap_seq;
+static u32 g_host_res[HOST_ZIP_TAP_N];         /* 结果区 1024x32 */
+static u32 g_host_res_wptr;
+static u32 g_host_res_addr;
+static u32 g_host_res_rd;                      /* idx28 写操作锁存的那个字 */
+static u32 g_host_res_len;
+static u32 g_host_res_crc;
+static u32 g_host_res_done;
+static u32 g_host_res_err;
+static u32 g_host_pub_cnt;
+static u32 g_host_zip_badcrc;
+static u32 g_host_zip_badcmp;
+static u32 g_host_zip_badlen;   /* 非 0 = 发布这个字数（>1024 ⇒ badlen 边界） */
+static u32 g_host_zip_len0;     /* 1 = 发布 len=0（另一条 badlen 边界） */
+static u32 g_host_zip_ops;      /* 固件**读** idx26..33 的次数（"一次也不多读"判据） */
+
+/* 冻结 + 假软核跑一趟（在写满 1024 点那一拍调用，见上面的注释）。 */
+static void host_zip_freeze(void)
+{
+    u16 v[HOST_ZIP_TAP_N];
+    u8  buf[2048];
+    u32 i, nbytes, len, crc, word;
+
+    g_host_tap_n   = 0U;                        /* 写缓冲换到另一半（下一帧） */
+    g_host_tap_seq = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+    if (g_host_zip_ver != RV_ZIP_VER_MAGIC) { return; }   /* 老位流：没有软核 */
+    /* 规格 §2.1：上一帧还没被应答（res_done 还挂着）⇒ 这一帧只能丢，
+     * **不覆盖**已经冻结的那一帧，只置粘滞的 tap_drop。 */
+    if ((g_host_res_done != 0U) || (g_host_tap_ready != 0U)) {
+        g_host_tap_drop = 1U;
+        return;
+    }
+    g_host_tap_ready = 1U;
+    /* 假软核：看到 tap_ready → 声明取走这一帧（清 tap_ready）→ 压缩 → 发布 */
+    g_host_tap_ready = 0U;
+    g_host_res_err   = 0U;
+    g_host_res_wptr  = 0U;
+    for (i = 0U; i < HOST_ZIP_TAP_N; i++) {
+        v[i] = (u16)((g_host_tap[i] >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
+    }
+    if (g_host_zip_badcmp != 0U) { v[0] = (u16)((v[0] + 1U) & SCOPE_ADC_MASK); }
+    nbytes = rvz_encode(v, HOST_ZIP_TAP_N, buf, (u32)sizeof(buf));
+    if (nbytes == 0U) { return; }
+    crc = crc32_le(buf, nbytes);
+    len = nbytes / 4U;
+    if (g_host_zip_len0 != 0U)   { len = 0U; }
+    if (g_host_zip_badlen != 0U) { len = g_host_zip_badlen; }
+    for (i = 0U; (i < len) && (i < HOST_ZIP_TAP_N); i++) {
+        word = ((u32)buf[4U * i]) | ((u32)buf[(4U * i) + 1U] << 8)
+             | ((u32)buf[(4U * i) + 2U] << 16) | ((u32)buf[(4U * i) + 3U] << 24);
+        g_host_res[i] = word;
+    }
+    g_host_res_crc  = crc ^ ((g_host_zip_badcrc != 0U) ? 1U : 0U);
+    g_host_res_len  = len;
+    g_host_res_done = 1U;
+    g_host_pub_cnt++;
+}
+
 /* 方波 + 锯齿，12 位码，按 XADC 的**左对齐 16 位**摆放（[15:4] 是码） */
 static u32 host_wave(void)
 {
@@ -745,6 +999,12 @@ static void host_fifo_push(u32 code)
     g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
     g_mm[IDX_ADC_LAST] = raw;
     host_dac_latch();               /* v2.5：一次转换 = dac_d 锁存一拍（FIFO 满也锁） */
+    /* W7：采样器的 do_wr 同时写 tap（wr_sel 那一半、按帧内 wp 递增）。
+     * 第 1024 个样本写进来 = adc_full 上升沿 ⇒ 冻结 + 假软核跑一趟。 */
+    if (g_host_tap_n < HOST_ZIP_TAP_N) {
+        g_host_tap[g_host_tap_n++] = raw;
+        if (g_host_tap_n == HOST_ZIP_TAP_N) { host_zip_freeze(); }
+    }
     if (host_level() < HOST_FIFO_DEPTH) {
         g_host_fifo[g_host_wp % HOST_FIFO_DEPTH] = raw;
         g_host_wp++;
@@ -876,6 +1136,38 @@ static inline u32 mmio_rd(u32 idx)
         if ((g_host_awg_present == 0U) || (g_host_awg_rb == 0U)) { return 0U; }
         return g_mm[IDX_AWG_CFG] & ~(u32)0x8U;
     }
+    /* W7（idx26..33）：假 rv_zip 的读口（语义逐条见 scope_v1.h 的 W7 段）。
+     * ★ idx33 返回 g_host_zip_ver：测试把它拨成 0 就等于"老位流没译码这 8 个号"
+     *   （真板读未实现 idx 也是 0）—— 固件必须据此报 rvz=none、一个字节都不多读。 */
+    if ((idx >= IDX_RV_TAP_ADDR) && (idx <= IDX_RV_ZIP_VER)) {
+        g_host_zip_ops++;
+        switch (idx) {
+        case IDX_RV_TAP_ADDR:
+            return g_host_tap_addr;
+        case IDX_RV_TAP_DATA:
+            /* 组合读：addr 由 idx26 给，无副作用、不弹队 */
+            return g_host_tap[g_host_tap_addr & (HOST_ZIP_TAP_N - 1U)] & 0xFFFFU;
+        case IDX_RV_RES_ADDR:
+            return g_host_res_addr;
+        case IDX_RV_RES_DATA:
+            return g_host_res_rd;          /* idx28 写操作锁存的那个字 */
+        case IDX_RV_RES_LEN:
+            return g_host_res_len;
+        case IDX_RV_RES_CRC:
+            return g_host_res_crc;
+        case IDX_RV_RES_ST:
+            return (g_host_tap_ready ? RV_RES_ST_TAP_READY : 0U)
+                 | (g_host_res_done ? RV_RES_ST_RES_DONE : 0U)
+                 | (g_host_res_err ? RV_RES_ST_RES_ERR : 0U)
+                 | (g_host_tap_drop ? RV_RES_ST_TAP_DROP : 0U)
+                 | ((g_host_pub_cnt & 0xFFU) << RV_RES_ST_PUB_SHIFT)
+                 | ((g_host_tap_seq & 0xFFFFU) << RV_RES_ST_SEQ_SHIFT);
+        case IDX_RV_ZIP_VER:
+            return g_host_zip_ver;
+        default:
+            break;
+        }
+    }
     return g_mm[idx & 63U];
 }
 
@@ -937,6 +1229,43 @@ static inline void mmio_wr(u32 idx, u32 v)
     if (idx == IDX_ADC_CH) {
         g_host_ch0 = v & 0x7FU;
         g_mm[idx] = v;                        /* H5：真硬件读恒 0，这里也不回读 */
+        return;
+    }
+    /* W7（idx26..33）：假 rv_zip 的写口。★ 真 RTL 里 PS 与 CPU 写同一个 idx28/30
+     * 但语义不同；这里按"谁写"分开建模：
+     *   · PS 写 idx28 = 只是设结果区读地址 + 锁存该字（软核的"取走这一帧"由
+     *     host_zip_freeze() 在冻结那一拍完成，见它的注释）；
+     *   · PS 写 idx30 = 应答（清 res_done / tap_ready / tap_drop）；
+     *   · idx29/31 的 CPU 写口仍然实现（假 CPU 也可以走寄存器发布，当前不必要），
+     *     idx32/33 是**只读** ⇒ 写忽略（真 RTL 同样丢弃）。 */
+    if ((idx >= IDX_RV_TAP_ADDR) && (idx <= IDX_RV_ZIP_VER)) {
+        if (idx == IDX_RV_TAP_ADDR) {
+            g_host_tap_addr = v & (HOST_ZIP_TAP_N - 1U);
+        } else if (idx == IDX_RV_RES_ADDR) {
+            g_host_res_addr = v & (HOST_ZIP_TAP_N - 1U);
+            g_host_res_rd   = g_host_res[g_host_res_addr];
+        } else if (idx == IDX_RV_RES_DATA) {               /* CPU：压进结果区、wptr++ */
+            if (g_host_res_wptr < HOST_ZIP_TAP_N) {
+                g_host_res[g_host_res_wptr] = v;
+                g_host_res_wptr++;
+            } else {
+                g_host_res_err = 1U;                       /* 越过 1023 ⇒ res_err */
+            }
+        } else if (idx == IDX_RV_RES_LEN) {
+            if (v != 0U) {                                 /* CPU 发布 */
+                g_host_res_len  = v & 0xFFFFU;
+                g_host_res_done = 1U;
+                g_host_res_err  = 0U;
+                g_host_pub_cnt++;
+            } else {                                       /* PS 应答（规格 §3.2 第一步） */
+                g_host_res_done  = 0U;
+                g_host_tap_ready = 0U;
+                g_host_tap_drop  = 0U;
+            }
+        } else if (idx == IDX_RV_RES_CRC) {
+            g_host_res_crc = v;
+        }
+        /* idx27（只读）/ idx32 / idx33（只读）：写忽略 */
         return;
     }
     g_mm[idx & 63U] = v;
@@ -1012,6 +1341,9 @@ static void host_fifo_fill(u32 n)
     g_host_rp = g_host_wp;                       /* 清空：level = 0（mem 不清，同 RTL） */
     g_host_src_n = 0U;                           /* 换了一路信号：重新记 */
     g_host_arm   = 0U;
+    /* W7：这批样本是"新的一帧"，tap 的帧内写指针跟着回到 0
+     * （真板上它由 adc_full 帧边界归零；host 的帧边界就是测试驱动的这次 fill）。 */
+    g_host_tap_n = 0U;
     host_st_refresh();
     for (i = 0U; i < n; i++) { host_adc_convert(); }
 }
@@ -1025,6 +1357,7 @@ static void host_fifo_preload_stale(u32 n, u32 code)
     g_host_src_quiet = 1U;
     g_host_rp = g_host_wp;                       /* 只留这一批旧样本 */
     g_host_arm = 0U;
+    g_host_tap_n = 0U;                           /* W7：同上，这一批是新的帧 */
     host_st_refresh();
     for (i = 0U; i < n; i++) { host_fifo_push(code); }
     g_host_src_quiet = quiet;
@@ -2485,6 +2818,142 @@ static void fifo_flush_stale(void)
     }
 }
 
+/* =============================================================================
+ * 10-W7. W7：ARM 侧访问层（契约 = docs/规格_W7软核压缩.md §3.2/§5）
+ * -----------------------------------------------------------------------------
+ * 三段，顺序就是规格 §3.2 的顺序，**只有** frame_grab() 调用它们：
+ *   rvz_feature() 读一次 idx33 判"这颗位流有没有 W7"（结果缓存，老位流一次也不多读）
+ *   rvz_ack()     写 idx30=0 = 应答上一帧 + 解锁 tap（必须在取帧**之前**，
+ *                 否则新帧冻结不了：tap_ready 还挂着，采样器只能丢帧）
+ *   rvz_fetch()   等 res_done → 读 len/crc → 逐字拉结果区 → 重算 CRC → 解压 → 逐点比对
+ * 结论落在 4 个全局量（STAT 的 rvz=/rvzn=/rvzc=/rvzf= 就是它们）：
+ *   g_rvz_state    none/ok/badcrc/badcmp/badlen/skip
+ *   g_rvz_words_n  软核发布的压缩流字数（len）
+ *   g_rvz_crc      软核发布的 CRC32（**硬件值**，出错时用它和重算值对照）
+ *   g_rvz_frac1000 1000*len*4/2048（千分数 = 压缩后字节数占 2048 B 的千分比）
+ * 另有 g_rvz_drc = 解压失败时的负码（1..5 = 魔数/版本/块数/长度/位宽），只做诊断。
+ * ========================================================================== */
+#if SCOPE_RVZIP_EN
+#define RVZ_SPIN 200000UL        /* 等 res_done 的上界（保守 ≈ 200 ms @ AXI 1 µs 读） */
+
+enum {
+    RVZ_ST_NONE = 0,
+    RVZ_ST_OK,
+    RVZ_ST_BADCRC,
+    RVZ_ST_BADCMP,
+    RVZ_ST_BADLEN,
+    RVZ_ST_SKIP
+};
+
+static const char *const rvz_names[] = {
+    "none", "ok", "badcrc", "badcmp", "badlen", "skip"
+};
+
+static u8  g_rvz_state = (u8)RVZ_ST_NONE;   /* 1 B  最近一帧的 W7 结论 */
+static u32 g_rvz_words_n;                   /* 4 B  最近一帧的 len（字数） */
+static u32 g_rvz_crc;                       /* 4 B  最近一帧的 CRC32（硬件发布值） */
+static u32 g_rvz_frac1000;                  /* 4 B  压缩率千分数 1000*len*4/2048 */
+static u32 g_rvz_drc;                       /* 4 B  解压失败负码（诊断；0 = 没失败） */
+static u32 g_rvz_words[RV_ZIP_MAX_WORDS];   /* 4,096 B 结果区快照（1024 x 32） */
+static u16 g_rvz_samp[RV_ZIP_NS_REQUIRED];  /* 2,048 B 解压出来的 1024 个样本 */
+static u8  g_rvz_feat = 0xFFU;              /* 1 B  0xFF=没读过 / 0=老位流 / 1=有 W7 */
+
+/* idx33 只读一次：0 / 非 MAGIC ⇒ 老位流 ⇒ W7 整段跳过（一个字节都不多读）。
+ * 缓存是契约的一部分：真板每次 MMIO 读都有代价，而且"跳不跳"不该逐帧抖动。 */
+static int rvz_feature(void)
+{
+    if (g_rvz_feat == 0xFFU) {
+        g_rvz_feat = (mmio_rd(IDX_RV_ZIP_VER) == RV_ZIP_VER_MAGIC) ? 1U : 0U;
+    }
+    return (g_rvz_feat != 0U) ? 1 : 0;
+}
+
+#ifdef SCOPE_HOST_TEST
+/* 测试用：把"有没有 W7"的缓存清回未知（模拟换了一颗位流/重新上电）。 */
+static void host_rvz_forget(void) { g_rvz_feat = 0xFFU; }
+#endif
+
+/* 应答上一帧 + 解锁 tap：写 idx30 = 0（规格 §3.2 的第一步）。
+ * ★ 必须在**取帧之前**：不 ack 则 res_done 还挂着 ⇒ 采样器按 §2.1 只置 tap_drop，
+ *   新帧永远冻不住。 */
+static void rvz_ack(void)
+{
+    mmio_wr(IDX_RV_RES_LEN, 0U);
+}
+
+/* 拉结果 + 校验 + 解压 + 逐点比对。返回 0 = rvz=ok，<0 = 已经写进 g_rvz_state 的失败。
+ * st_out（可 NULL）拿回 idx32 的最后一个读值（含 pub_cnt/tap_seq，诊断用）。 */
+static int rvz_fetch(u32 *st_out)
+{
+    u32 spin, st = 0U, len, crc, calc, i, v;
+    int rc;
+
+    g_rvz_words_n  = 0U;
+    g_rvz_crc      = 0U;
+    g_rvz_frac1000 = 0U;
+    g_rvz_drc      = 0U;
+
+    /* 1) 等软核发布（规格 §3.2：轮询 idx32[1]，超时 ~200 ms） */
+    for (spin = 0U; spin < RVZ_SPIN; spin++) {
+        st = mmio_rd(IDX_RV_RES_ST);
+        if ((st & RV_RES_ST_RES_DONE) != 0U) { break; }
+    }
+    if (st_out != NULL) { *st_out = st; }
+    if ((st & RV_RES_ST_RES_DONE) == 0U) {
+        g_rvz_state = (u8)RVZ_ST_SKIP;      /* 软核没发布（没载入 zip 镜像 / 还没跑） */
+        return -1;
+    }
+
+    /* 2) len / crc（先粗筛 len：0 或越界都不用去拉结果区） */
+    len = mmio_rd(IDX_RV_RES_LEN) & 0xFFFFU;
+    crc = mmio_rd(IDX_RV_RES_CRC);
+    g_rvz_crc = crc;
+    if ((len == 0U) || (len > RV_ZIP_MAX_WORDS)) {
+        g_rvz_state = (u8)RVZ_ST_BADLEN;
+        return -1;
+    }
+
+    /* 3) 逐字拉结果区：写 idx28 = 地址，读 idx29 = 该字（规格 §2 的 PS 读口） */
+    for (i = 0U; i < len; i++) {
+        mmio_wr(IDX_RV_RES_ADDR, i);
+        g_rvz_words[i] = mmio_rd(IDX_RV_RES_DATA);
+    }
+    g_rvz_words_n  = len;
+    /* 压缩率千分数：压缩后字节数（4*len）占原始 2048 B 的千分比
+     * （1000*1024*4 = 4.1e6，32 位装得下）。1000 = 未压缩，越小越好。 */
+    g_rvz_frac1000 = (1000U * len * 4U) / 2048U;
+
+    /* 4) 重算 CRC32（覆盖前 4*len 字节，含头部、含补零 —— 规格 §5） */
+    calc = crc32_le((const u8 *)g_rvz_words, len * 4U);
+    if (calc != crc) {
+        g_rvz_state = (u8)RVZ_ST_BADCRC;
+        return -1;
+    }
+
+    /* 5) 解压（负码说明是哪一条不成立，见 rvz_decode 的头注释） */
+    rc = rvz_decode((const u8 *)g_rvz_words, len * 4U, g_rvz_samp, RV_ZIP_NS_REQUIRED);
+    if (rc != 0) {
+        g_rvz_state = (u8)RVZ_ST_BADLEN;    /* 结构/长度/位宽不成立：流本身坏了 */
+        g_rvz_drc   = (u32)(-rc);
+        return -1;
+    }
+
+    /* 6) 与**当前帧**逐点比对：硬件 tap 存的是 FIFO 的 16 位字（v<<4），
+     *    而 frame_grab() 收进 g_samp 的**已经是** 12 位码（fifo_drain 里
+     *    `(idx35 >> 4) & 0xFFF`），所以这里直接比 g_samp[i] —— 语义就是规格
+     *    §3.2 的 "frame[i] >> 4"，只是那一步在前面的入口已经做完了。 */
+    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+        v = (u32)g_samp[i] & SCOPE_ADC_MASK;
+        if (v != (u32)g_rvz_samp[i]) {
+            g_rvz_state = (u8)RVZ_ST_BADCMP;
+            return -1;
+        }
+    }
+    g_rvz_state = (u8)RVZ_ST_OK;
+    return 0;
+}
+#endif /* SCOPE_RVZIP_EN */
+
 /* ---- 取一帧：CAP/PRE/PROD/MEAS/FFT **唯一**的取数入口 -------------------
  * 除了 adc_prepare + 排空陈旧样本 + fifo_drain，还顺手做完 v2.0 的三件观察
  * （顺序有意义）：
@@ -2498,6 +2967,9 @@ static void fifo_flush_stale(void)
 static u32 frame_grab(u32 want)
 {
     u32 n, st0, st1;
+#if SCOPE_RVZIP_EN
+    u32 rvz_try = 0U;
+#endif
 
     /* ★ v3.2：采集自愈 —— 每个取帧命令进这里都**无条件**先把 GCTL.RUN 写回去。
      * 缺陷（真板实测两条命令即复现）：`STOP` / `PROD 0` 写 GCTL_STOP 清掉
@@ -2517,6 +2989,25 @@ static u32 frame_grab(u32 want)
      *   CAP 就恒 0 点了（见 adc_prepare 的同一条注释）。
      * g_run 跟着写 1：这一帧之后引擎**真的**在跑，STAT 的 run=1 是诚实的；
      * g_prod 不动 —— "引擎在跑但不出连续帧"正是 STOP 之后做过一次性命令的状态。 */
+#if SCOPE_RVZIP_EN
+    /* ★ W7（规格 §3.2）：**取帧之前**先应答上一帧 + 解锁 tap —— 不 ack 则
+     * res_done 还挂着，采样器按 §2.1 只置 tap_drop，新帧永远冻不住。
+     * 老位流（idx33 读 0）连这一步都不做：rvz_feature() 缓存住判定，之后一个
+     * 字节都不多读；状态被压回 none（= STAT 的 rvz=none，判据 ⑤ 要读的就是它）。
+     * 点数不是 1024 时 tap 根本不会冻结（规格 §3.2 的前提）⇒ 只留 skip。 */
+    if (rvz_feature() != 0) {
+        rvz_ack();
+        if (want == RV_ZIP_NS_REQUIRED) { rvz_try = 1U; }
+        else                            { g_rvz_state = (u8)RVZ_ST_SKIP; }
+    } else if (g_rvz_state != (u8)RVZ_ST_NONE) {
+        /* 这颗位流没有 W7（含"位流被换掉"这种 host 才有的情形）：
+         * 尾字段必须回到 none/0/0/0，不能留着上一次的 skip/ok。 */
+        g_rvz_state    = (u8)RVZ_ST_NONE;
+        g_rvz_words_n  = 0U;
+        g_rvz_crc      = 0U;
+        g_rvz_frac1000 = 0U;
+    }
+#endif
     mmio_wr(IDX_GCTL, GCTL_RUN);
     g_run = 1U;
 
@@ -2532,6 +3023,19 @@ static u32 frame_grab(u32 want)
     if (((st0 & ADC_ST_OVF) != 0U) || ((st1 & ADC_ST_OVF) != 0U)) { g_pst++; }
     cnt64_observe(mmio_rd(IDX_ADC_CNT));
     alm_frame_scan(g_samp, n);
+#if SCOPE_RVZIP_EN
+    /* ★ 压缩校验是"取到一帧之后的一步"，取数语义/返回值一个字都不改：
+     *   短帧（n != want）= 这一帧没意义 ⇒ skip，不当成失败。 */
+    if (rvz_try != 0U) {
+        if (n == want) {
+            u32 st = 0U;
+
+            (void)rvz_fetch(&st);
+        } else {
+            g_rvz_state = (u8)RVZ_ST_SKIP;
+        }
+    }
+#endif
     return n;
 }
 
@@ -3191,8 +3695,10 @@ static int fn_stat(int argc, char **argv)
     /* ★ v3.1：从 224 加到 320 —— 尾部又多了 pux=/puxe=/puxr= 三个十进制字段
      * （最坏各 10/10/6 位 = 26 位 + 3 个键名 17 B + 空格），
      * 原来 224 的最坏占用已经 ~195 B，再加 47 会越界。这只是栈上缓冲，
-     * 不动任何字段顺序/含义。 */
-    char tail[320];
+     * 不动任何字段顺序/含义。
+     * ★ W7：再加 4 个尾字段（rvz=/rvzn=/rvzc=/rvzf=，最坏
+     *   " rvz=badcrc rvzn=1024 rvzc=ffffffff rvzf=16383" ≈ 51 B）⇒ 320 → 384。 */
+    char tail[384];
     char *p = tail;
 
     (void)argc;
@@ -3299,6 +3805,29 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, " pux=");  p = fmt_num(p, g_rx[URX_PORT_EMIO].bytes);
     p = fmt_str(p, " puxe="); p = fmt_num(p, g_rx[URX_PORT_EMIO].err);
     p = fmt_str(p, " puxr="); p = fmt_num(p, g_rx[URX_PORT_EMIO].rate);
+    /* ★ W7 尾字段（**只追加在整行最后**，前面所有字段名/顺序一个都不动）：
+     *   rvz=  最近一帧的 W7 结论：none/ok/badcrc/badcmp/badlen/skip
+     *         none  = 老位流（idx33 != 0x525A0001），W7 一个字节都不碰
+     *         ok    = 软核压 → ARM 解压 → 与**同一帧**逐点 1024/1024 相等
+     *         badcrc= 拉回来的流 CRC32 与 idx31 不符（链路/结果区坏了）
+     *         badcmp= CRC 自洽但解压结果 != ARM 原始帧（软核/编码器不一致）
+     *         badlen= len 为 0/超 1024，或流头/位宽不成立（解压负码见 g_rvz_drc）
+     *         skip  = 有 W7 但这一帧没走（NS != 1024 / 短帧 / 软核没发布）
+     *   rvzn= 压缩流字数 len（字节数 = 4*rvzn）
+     *   rvzc= idx31 的 CRC32（硬件发布值，8 位小写十六进制，与 FEATX 的 rv= 同格式）
+     *   rvzf= 压缩率千分数 = 1000*len*4/2048（压缩后字节占原始 2048 B 的千分比；
+     *         552 B 的正弦帧 ⇒ 1078，不是"占 4096 B 的百分比"）
+     * 无 W7 时固定 none/0/00000000/0 —— PC 侧按名字取，缺字段比错值更难查。 */
+#if SCOPE_RVZIP_EN
+    p = fmt_str(p, " rvz=");
+    p = fmt_str(p, rvz_names[(g_rvz_state < (u8)ARRAY_LEN(rvz_names))
+                             ? g_rvz_state : (u8)RVZ_ST_NONE]);
+    p = fmt_str(p, " rvzn="); p = fmt_num(p, g_rvz_words_n);
+    p = fmt_str(p, " rvzc="); p = fmt_hex8(p, g_rvz_crc);
+    p = fmt_str(p, " rvzf="); p = fmt_num(p, g_rvz_frac1000);
+#else
+    p = fmt_str(p, " rvz=none rvzn=0 rvzc=00000000 rvzf=0");
+#endif
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -4880,15 +5409,38 @@ static int fn_rvload(int argc, char **argv)
 {
     u32 n, i, v, first, last, hdr, st, cnt = 0U, featver = 0U, magic = 0U;
     u32 spin;
-    char b[160];
+    u32 zip;                      /* 1 = 词源是内置 RVZ 压缩镜像（RVLOAD zip） */
+    u32 hex;                      /* 1 = 词源是命令行上的十六进制字 */
+    const char *img;
+    char b[192];
     char *p;
 
     if (mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC) {
         err_reply(ERR_HW, "hw_fail (mmio magic)");
         return ERR_HW;
     }
-    /* 词源：空参 = 内置镜像；否则逐个 8 位十六进制字 */
-    if (argc >= 2) {
+    /* 词源（三选一，**后面的流程完全一样**，只换"第 i 个字从哪儿来"）：
+     *   空参        = 内置载入镜像 rv_prog.h（145 字，FEATVER 载入版）
+     *   `zip`       = 内置 RVZ 压缩镜像 rv_zip_prog.h（sim/gen_rv_zip.py 生成）
+     *   <hex...>    = 命令行上的 8 位十六进制字（自测/调试） */
+    zip = 0U;
+    hex = 0U;
+    if ((argc >= 2) && str_eq(argv[1], "zip")) {
+        if (argc > 2) {                       /* `zip` 后面不许再跟字：语义会含糊 */
+            err_reply(ERR_ARITY, "bad_arity (RVLOAD zip takes no words)");
+            return ERR_ARITY;
+        }
+        zip = 1U;
+        n = RV_ZIP_WORDS;
+        if (n > RV_CODE_MAX_WORDS) {
+            err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD zip image too long)");
+            return ERR_BAD_ARG;
+        }
+        first = rv_zip_words[0];
+        last  = rv_zip_words[n - 1U];
+        img   = "zip";
+    } else if (argc >= 2) {
+        hex = 1U;
         n = (u32)(argc - 1);
         if (n > RV_CODE_MAX_WORDS) {
             err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD <= 4096 words)");
@@ -4902,6 +5454,7 @@ static int fn_rvload(int argc, char **argv)
         }
         (void)parse_hex32(argv[1], &first);
         (void)parse_hex32(argv[argc - 1], &last);
+        img = "hex";
     } else {
         n = RV_PROG_WORDS;
         if (n > RV_CODE_MAX_WORDS) {
@@ -4910,6 +5463,7 @@ static int fn_rvload(int argc, char **argv)
         }
         first = rv_prog_words[0];
         last  = rv_prog_words[n - 1U];
+        img   = "builtin";
     }
 
     if (rv_hold_enter() != 0) {
@@ -4917,10 +5471,12 @@ static int fn_rvload(int argc, char **argv)
         return ERR_HW;
     }
 
-    /* 1) 程序字 */
+    /* 1) 程序字（词源只在下面这一处选择，其余流程/自洽检查/Hann/头字/放行全复用） */
     for (i = 0U; i < n; i++) {
-        if (argc >= 2) {
+        if (hex != 0U) {
             (void)parse_hex32(argv[i + 1U], &v);
+        } else if (zip != 0U) {
+            v = rv_zip_words[i];
         } else {
             v = rv_prog_words[i];
         }
@@ -4987,6 +5543,10 @@ static int fn_rvload(int argc, char **argv)
     p = fmt_hex8(p, magic);
     p = fmt_str(p, " hann=");
     p = fmt_num(p, (RV_HANN_N != 0U) ? 1U : 0U);
+    /* W7：追加 ` img=<builtin|zip|hex>`（说明这次灌的是哪一份词源；
+     * 老字段一个不动，判据 #22 仍按 words=/cnt=/featver=/magic= 取）。 */
+    p = fmt_str(p, " img=");
+    p = fmt_str(p, img);
     *p = '\0';
     uart_puts(b);
     uart_nl();
@@ -7165,6 +7725,217 @@ int main(void)
         g_rx[URX_PORT_EMIO].overlong = 0U;
 #endif
     }
+
+    /* =========================================================================
+     * W7：RVZ-v1 软核压缩（契约 = docs/规格_W7软核压缩.md）
+     * 假 rv_zip 见 §3a（host_zip_freeze()：C 参考编码器 + tap/结果区/握手）。
+     * 这一块锁死五件事：
+     *   (1) 端到端：CAP 取一帧 → 软核压 → ARM 拉结果区 + 重算 CRC + 解压 →
+     *       与**同一帧**逐点相等 ⇒ STAT 的 rvz=ok（判据 ② 的 host 复现）；
+     *   (2) 三种失败各落到自己的状态：badcrc（CRC 注入）/ badcmp（编码器看到的
+     *       第 0 点被改）/ badlen（len=0 与 len>RV_ZIP_MAX_WORDS）；
+     *   (3) 解压器的 5 个负码各归各位（魔数/版本/块数/长度/位宽）；
+     *   (4) 规格 §9 的 5 组向量：每行 `name len crc32hex`（与 Python 侧逐字节对拆）
+     *       + encode→decode 往返一致；
+     *   (5) 老位流（idx33=0）⇒ rvz=none，且固件对 idx26..33 **只多读一次**
+     *       （就是那次 idx33 探针；之后整段跳过）。
+     * 另有 NS != 1024 的 skip 判据与 `RVLOAD zip` 的 img= 标签。
+     * ====================================================================== */
+#if SCOPE_RVZIP_EN
+    {
+        u32 v2, w0, ops0;
+        static const char *const vec_name[5] = {
+            "ramp", "square", "tri100", "lcg", "dc"
+        };
+
+        g_host_zip_ver    = RV_ZIP_VER_MAGIC;
+        g_host_zip_badcrc = 0U;
+        g_host_zip_badcmp = 0U;
+        g_host_zip_badlen = 0U;
+        host_rvz_forget();               /* 模拟"新位流上电后第一次读 idx33" */
+        hsend("NS 1024");
+        hsend("ENV 0");
+        hsend("FMT 0");
+
+        /* ---- (1) 端到端 rvz=ok（判据 ②：1024/1024 逐点相等）---- */
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 CAP->STAT: rvz=ok (softcore compress == ARM frame)",
+                      strstr(g_out, " rvz=ok") != NULL);
+        /* rvzn/rvzf 的自洽：rvzf 必须**正好**是同一个式子的整数结果，
+         * rvzc 必须是这次硬件发布的那一个 CRC（不是随手打的十六进制）。 */
+        {
+            char needle[40];
+
+            (void)snprintf(needle, sizeof needle, " rvzc=%08x", g_host_res_crc);
+            bad += hcheck("W7 STAT rvzn/rvzc/rvzf are the published len/CRC/formula",
+                          (hfield(" rvzn=", &v2) == 0)
+                          && (v2 > 0U) && (v2 <= RV_ZIP_MAX_WORDS)
+                          && (hfield(" rvzf=", &w0) == 0)
+                          && (w0 == ((1000U * v2 * 4U) / 2048U))
+                          && (strstr(g_out, needle) != NULL));
+        }
+
+        /* ---- (2) 三种失败注入 ---- */
+        g_host_zip_badcrc = 1U;
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 injected CRC flip -> rvz=badcrc",
+                      strstr(g_out, " rvz=badcrc") != NULL);
+        g_host_zip_badcrc = 0U;
+
+        g_host_zip_badcmp = 1U;
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 injected sample mismatch (CRC still valid) -> rvz=badcmp",
+                      strstr(g_out, " rvz=badcmp") != NULL);
+        g_host_zip_badcmp = 0U;
+
+        g_host_zip_len0 = 1U;            /* len = 0：0 个字 = 边界 */
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 len=0 boundary -> rvz=badlen",
+                      strstr(g_out, " rvz=badlen") != NULL);
+        g_host_zip_len0   = 0U;
+        g_host_zip_badlen = RV_ZIP_MAX_WORDS + 1U;   /* 1025 > 结果区上限 */        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 len>RV_ZIP_MAX_WORDS boundary -> rvz=badlen",
+                      strstr(g_out, " rvz=badlen") != NULL);
+        g_host_zip_badlen = 0U;
+
+        /* ---- (3) 解压器的 5 个负码（直接喂合成的坏流，不经过硬件路径）---- */
+        {
+            u8  z[16];
+            u16 y[4];
+            int r1, r2, r3, r4, r5;
+
+            memset(z, 0, sizeof z);
+            z[0] = 0x52U; z[1] = 0x5AU; z[2] = 0x01U; z[3] = 0x20U;
+            z[4] = 0x00U; z[5] = 0x04U;              /* N = 1024 */
+            y[0] = 0U;
+            z[0] = 0x00U;                            /* 魔数坏 */
+            r1 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
+            z[0] = 0x52U; z[2] = 0x02U;              /* 版本坏 */
+            r2 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
+            z[2] = 0x01U; z[3] = 0x1FU;              /* 块数坏 */
+            r3 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
+            z[3] = 0x20U; z[4] = 0x00U; z[5] = 0x02U;   /* 头里的 N=512 != 1024 */
+            r4 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
+            z[4] = 0x00U; z[5] = 0x04U; z[8] = 0x0FU;   /* 块位宽 15 > 14 */
+            r5 = rvz_decode(z, 9U, y, RV_ZIP_NS_REQUIRED);
+            bad += hcheck("W7 rvz_decode reports -1..-5 (magic/ver/blocks/len/width)",
+                          (r1 == -1) && (r2 == -2) && (r3 == -3)
+                          && (r4 == -4) && (r5 == -5));
+        }
+
+        /* ---- (4) 规格 §9 的 5 组向量：打印 `name len crc32hex` ----
+         * 格式与 Python（sim/gen_rv_zip.py 落盘的 sim/zip_vectors.txt）**完全一致**：
+         * 空格分隔、len = 字节数、CRC 小写 8 位十六进制。lead 拿两份输出逐行对拆。
+         * 同时自己做一遍 encode→decode 往返：C 侧自洽，Python 侧只要字节一致就等价。 */
+        {
+            u8  vb[2048];
+            u16 vv[RV_ZIP_NS_REQUIRED];
+            u16 vd[RV_ZIP_NS_REQUIRED];
+            u32 k, i, nb, cc, s, ok5 = 1U;
+
+            for (k = 0U; k < 5U; k++) {
+                switch (k) {
+                case 0U:                             /* ramp   = (i*4) & 0xFFF */
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                        vv[i] = (u16)((i * 4U) & 0xFFFU);
+                    }
+                    break;
+                case 1U:                             /* square = 200 / 3800 */
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                        vv[i] = (u16)((i < 512U) ? 200U : 3800U);
+                    }
+                    break;
+                case 2U:                             /* tri100：100 点三角 */
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                        u32 t = i % 100U;
+                        u32 h = (t < 50U) ? t : (100U - t);
+
+                        vv[i] = (u16)(200U + ((3600U * h) / 50U));
+                    }
+                    break;
+                case 3U:                             /* lcg：种子 1664525 */
+                    s = 1664525U;
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                        s = (s * 1103515245U) + 12345U;
+                        vv[i] = (u16)((s >> 16) & 0xFFFU);
+                    }
+                    break;
+                default:                             /* dc = 2048 */
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) { vv[i] = 2048U; }
+                    break;
+                }
+                nb = rvz_encode(vv, RV_ZIP_NS_REQUIRED, vb, (u32)sizeof vb);
+                cc = crc32_le(vb, nb);
+                printf("%s %u %08x\n", vec_name[k], (unsigned)nb, (unsigned)cc);
+                if ((nb == 0U)
+                    || (rvz_decode(vb, nb, vd, RV_ZIP_NS_REQUIRED) != 0)) {
+                    ok5 = 0U;
+                } else {
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                        if (vd[i] != vv[i]) { ok5 = 0U; }
+                    }
+                }
+            }
+            bad += hcheck("W7 spec-9 vectors: 5 lines + encode/decode round-trip",
+                          ok5 != 0U);
+        }
+
+        /* ---- (5) NS != 1024：tap 根本不会冻结 ⇒ rvz=skip（规格 §3.2 的前提）---- */
+        host_fifo_fill(512U);
+        hsend("NS 512");
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 NS != 1024 -> rvz=skip", strstr(g_out, " rvz=skip") != NULL);
+        hsend("NS 1024");
+
+        /* ---- (6) 老位流：idx33 读 0 ⇒ rvz=none，且**只有那一次探针读** ---- */
+        g_host_zip_ver = 0U;
+        host_rvz_forget();
+        ops0 = g_host_zip_ops;
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        hsend("STAT");
+        bad += hcheck("W7 old bitstream (idx33=0) -> rvz=none rvzn=0 rvzc=0 rvzf=0",
+                      (strstr(g_out, " rvz=none") != NULL)
+                      && (strstr(g_out, " rvzn=0") != NULL)
+                      && (strstr(g_out, " rvzc=00000000") != NULL)
+                      && (strstr(g_out, " rvzf=0") != NULL));
+        bad += hcheck("W7 old bitstream: idx26..33 read exactly once (the idx33 probe)",
+                      (g_host_zip_ops - ops0) == 1U);
+        g_host_zip_ver = RV_ZIP_VER_MAGIC;
+        host_rvz_forget();
+
+        /* ---- (7) RVLOAD 的词源标签 img=<builtin|hex|zip>（只追加字段）---- */
+        hsend("RVLOAD");
+        bad += hcheck("RVLOAD img= tag: builtin", strstr(g_out, " img=builtin") != NULL);
+        hsend("RVLOAD 00000013 00100093");
+        bad += hcheck("RVLOAD img= tag: hex", strstr(g_out, " img=hex") != NULL);
+        hsend("RVLOAD zip");
+        {
+            /* 用 RV_ZIP_WORDS 拼期望值：现在头文件是**占位版 1 字**，lead 之后
+             * 重新生成成 1280 字的真镜像时这条判据不该失效。 */
+            char zneedle[48];
+
+            (void)snprintf(zneedle, sizeof zneedle, " words=%u cnt=%u",
+                           (unsigned)RV_ZIP_WORDS, (unsigned)RV_ZIP_WORDS);
+            bad += hcheck("RVLOAD zip loads the built-in RVZ image (img=zip)",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, " img=zip") != NULL)
+                          && (strstr(g_out, zneedle) != NULL));
+        }
+        hsend("RVLOAD");                 /* 还原内置载入镜像（留给 housekeeping） */
+    }
+#endif /* SCOPE_RVZIP_EN */
 
     housekeeping();
 
