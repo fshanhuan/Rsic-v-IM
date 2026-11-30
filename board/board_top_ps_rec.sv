@@ -332,10 +332,12 @@ module board_top_ps_rec #(
     logic [31:0] rv_zip_rd_data;
     logic [31:0] rv_zip_cpu_rd_data;
     logic [31:0] rv_all_rdata;
-    logic        adc_fifo_wr;
-    logic [ 9:0] adc_fifo_waddr;
-    logic [15:0] adc_fifo_wdata;
-
+    /* ★ W7 tap 抽在**弹出**上（不是 FIFO 写入）：`pop_en` 必须与采样器内部的
+     *   `do_rd = rd_en && (cnt != 0)` 逐拍同义，所以由顶层这三根现成信号合成；
+     *   数据就是被弹出的那个队头样本。抓 pop 才按构造对齐 ARM 的那一帧
+     *   （fifo_drain 是边到边弹，FIFO 永远不满，见 board/rv_zip.sv 端口注释）。 */
+    logic        adc_pop;
+    assign adc_pop = adc_rd_en && (adc_level != 11'd0);
     assign rv_all_rdata = rv_rd_data | rv_zip_rd_data;
 
     rv_zip u_zip (
@@ -352,11 +354,9 @@ module board_top_ps_rec #(
         .cpu_we     (ext_we),
         .cpu_idx    (ext_idx),
         .cpu_wdata  (ext_wdata),
-        /* 采样器抽头（u_adc 的 W7 新端口：FIFO 写侧旁路）+ 顶层已有信号 */
-        .fifo_wr    (adc_fifo_wr),
-        .fifo_waddr (adc_fifo_waddr),
-        .fifo_wdata (adc_fifo_wdata),
-        .adc_full   (adc_full),
+        /* tap 的写侧 = FIFO 的**弹出**（顶层合成，不改采样器端口） */
+        .pop_en     (adc_pop),
+        .pop_data   (adc_rd_data),
         .acq_reset  (adc_acq_reset),
         .sample_cnt (adc_cnt)
     );
@@ -570,12 +570,7 @@ module board_top_ps_rec #(
         .cfg_data  (adc_cfg_data),
         .cfg_req   (adc_cfg_go),
         .cfg_done  (adc_cfg_done),
-        .cfg_busy  (adc_cfg_busy),
-
-        /* W7：FIFO 写侧抽头 → rv_zip.tap（只旁路 do_wr/wp/rx，不改 FIFO 行为） */
-        .fifo_wr    (adc_fifo_wr),
-        .fifo_waddr (adc_fifo_waddr),
-        .fifo_wdata (adc_fifo_wdata)
+        .cfg_busy  (adc_cfg_busy)
     );
 
     /* ================= 3c. v2：DDS → DAC 的实线（RTL-A 的核心） =================

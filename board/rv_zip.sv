@@ -10,15 +10,18 @@
  *
  * 两张存储体（都按同步 BRAM 模板写，读数据全部寄存，rd_data 组合路径上没有 RAM）：
  *   tap  2048×16 = 两半各 1024，写缓冲 = wr_sel、冻结缓冲 = rd_sel。
- *        写口吃 xadc_sampler 的 do_wr/wp/rx；读口地址 = {rd_sel, tap_addr_r}，
- *        读数据打一拍。idx26 写 tap_addr_r，idx27 读 {16'h0, tap_rd}。
+ *        写口吃 xadc_sampler 的**弹出**（pop_en/pop_data，不是 do_wr）；
+ *        读口地址 = {rd_sel, tap_addr_r}，读数据打一拍。idx26 写 tap_addr_r，
+ *        idx27 读 {16'h0, tap_rd}。
  *   res  1024×32，写口 = 软核 push（idx29）；读口地址 = PS 写的 idx28，
  *        读数据打一拍直接就是 idx29 的读视图（PS 拉压缩流用）。
  *
- * 冻结规则（§2.1，逐字实现）：
- *   · adc_full **上升沿** 且 !tap_ready && !tap_busy
- *       ⇒ rd_sel <= wr_sel; wr_sel <= ~wr_sel; tap_ready <= 1; tap_seq <= sample_cnt[15:0]
- *   · adc_full 上升沿但 tap_ready || tap_busy ⇒ tap_drop <= 1（不覆盖冻结缓冲）
+ * 冻结规则（§2.1）：
+ *   · PS 写 idx32 = 武装（tap_arm=1, tap_cnt=0）—— 固件放在 flush 之后、drain 之前
+ *   · 武装期间每**弹出** 1 个样本录 1 个；第 1024 个落盘那一拍：
+ *       !tap_ready && !tap_busy ⇒ rd_sel <= wr_sel; wr_sel <= ~wr_sel;
+ *                                  tap_ready <= 1; tap_seq <= sample_cnt[15:0]
+ *       否则                     ⇒ tap_drop <= 1（不覆盖冻结缓冲）
  *   · 软核写 idx28 ⇒ tap_ready <= 0; tap_busy <= 1（"我取走这一帧了"）
  *   · 软核写 idx30 ⇒ tap_busy <= 0; res_done <= 1; pub_cnt++; res_err <= 0
  *   · PS 写 idx30（应答）⇒ res_done <= 0; tap_ready <= 0
@@ -83,11 +86,22 @@ module rv_zip #(
     input  wire  [5:0]         cpu_idx,
     input  wire  [31:0]        cpu_wdata,
 
-    /* ---- 采样器抽头（xadc_sampler 的 FIFO 写侧 + 顶层已有信号）---- */
-    input  wire                fifo_wr,     // = do_wr：本拍真的写进 FIFO
-    input  wire  [FIFO_AW-1:0] fifo_waddr,  // = wp：FIFO 写指针（也是 tap 写地址低半）
-    input  wire  [15:0]        fifo_wdata,  // = rx：本次转换结果（16 位，左对齐 12 位）
-    input  wire                adc_full,    // = FIFO full（上升沿 = 一整帧到齐）
+    /* ---- 采样器抽头（★ 抓的是 ARM 的**弹出**，不是 FIFO 写入）----
+     * pop_en   = adc_rd_en && (level != 0)   ← 这一次 AXI 写真的弹出一个样本
+     * pop_data = adc_rd_data                 ← 被弹出的那个样本（FIFO 队头）
+     *
+     * ★★ 为什么抓 pop 而不是抓 write（2026-12-01 上板实测逼出来的）：
+     *   `frame_grab()` 里的 `fifo_drain()` 是"边到边弹"（等一个、弹一个、再等），
+     *   所以 FIFO 的 level 永远到不了 1024 —— **`full` 的上升沿根本不会出现**。
+     *   抓 write + 等 full 的旧写法于是永远冻不住正在读的那一帧，软核压到的是
+     *   8.8 ms 之后才填满的**另一窗**数据：CRC 自洽、长度也在量级内，只有逐点
+     *   比对能发现（真板症状 `rvz=badcmp`，rvzn=163/266 而参考编码器给 262/255）。
+     *   抓 pop 则**按构造对齐**：ARM 读到的第 a 个样本就是 tap[a]，不需要任何
+     *   基址/旋转，也不依赖 full/blk 的任何细节。
+     *   武装（tap_arm）由 PS 写 idx32 触发，固件把它放在 `fifo_flush_stale()`
+     *   之后、`fifo_drain()` 之前 —— 这样被丢弃的陈旧样本不会被录进 tap。 */
+    input  wire                pop_en,
+    input  wire  [15:0]        pop_data,
     input  wire                acq_reset,   // = GCTL.RESET 单拍
     input  wire  [31:0]        sample_cnt   // = ADC_CNT（冻结时把 [15:0] 记进 tap_seq）
 );
@@ -96,6 +110,7 @@ module rv_zip #(
     localparam int RES_WORDS = 1 << RES_AW;
     localparam int TAP_AW    = FIFO_AW + 1;           // 2048×16 = 两半
     localparam int TAP_WORDS = 1 << TAP_AW;
+    localparam int FRAME_N   = 1 << FIFO_AW;          // 一帧 = 1024 个弹出样本
 
     /* ============================== 存储体 ==============================
      * 两张表都按 sync_mem_dp.sv 的模板写：读数据在 always_ff 里寄存，
@@ -114,6 +129,8 @@ module rv_zip #(
     logic [FIFO_AW-1:0] tap_addr_r;       // idx26 影子（冻结半区内的样本号）
     logic               wr_sel;           // 当前写缓冲（0/1）
     logic               rd_sel;           // 冻结缓冲（0/1），复位成 1 保证 != wr_sel
+    logic               tap_arm;          // PS 写 idx32 = 武装：下一帧从这里开始录
+    logic [FIFO_AW-1:0] tap_cnt;          // 已录多少个弹出样本（0..1023）
     logic               tap_ready;        // idx32.bit0
     logic               tap_busy;         // 软核已取走、还没发布（内部，不直接可读）
     logic               tap_drop;         // idx32.bit3（粘滞，idx30 写/acq_reset 清）
@@ -128,8 +145,6 @@ module rv_zip #(
     logic               res_done;         // idx32.bit1
     logic               res_err;          // idx32.bit2
 
-    logic               adc_full_q;       // 上一拍 adc_full（找上升沿）
-
     /* ------------------------------ 读数据寄存器 ------------------------------ */
     logic [15:0]        tap_rd_r;
     logic [31:0]        res_rd_r;
@@ -137,7 +152,9 @@ module rv_zip #(
     /* ------------------------------ 地址 ---------------------------------- */
     logic [TAP_AW-1:0] tap_waddr;
     logic [TAP_AW-1:0] tap_raddr;
-    assign tap_waddr = {wr_sel, fifo_waddr};
+    /* 写地址 = {当前写缓冲, 已录样本数}：从 0 开始顺序长，**不跟 FIFO 的 wp 走**。
+     * 这正是"ARM 读到的第 a 个样本 = tap[a]"的来源（见端口处那段注释）。 */
+    assign tap_waddr = {wr_sel, tap_cnt};
     assign tap_raddr = {rd_sel, tap_addr_r};
 
     logic [RES_AW-1:0] res_waddr;
@@ -149,15 +166,16 @@ module rv_zip #(
     wire res_ovf_push = cpu_we && (cpu_idx == 6'd29) && (res_wptr >= RES_WORDS);
 
     /* ============================== tap 存储体 ==============================
-     * 写：do_wr 有效时 tap[{wr_sel, wp}] <= rx。冻结半区与写半区最高位不同，
-     *     所以"冻结缓冲永远不被写"是地址层面就成立的（不靠使能去挡）。
+     * 写：**弹出**有效且已武装时 tap[{wr_sel, tap_cnt}] <= 被弹出的样本。
+     *     冻结半区与写半区最高位不同，所以"冻结缓冲永远不被写"是地址层面就
+     *     成立的（不靠使能去挡）。
      * 读：地址 {rd_sel, tap_addr_r}，同步 BRAM 1 拍延迟 ⇒ tap_rd_r。 */
     always_ff @(posedge clk) begin
         if (rst) begin
             tap_rd_r <= 16'd0;
         end else begin
             tap_rd_r <= tap_mem[tap_raddr];
-            if (fifo_wr) tap_mem[tap_waddr] <= fifo_wdata;
+            if (pop_en && tap_arm) tap_mem[tap_waddr] <= pop_data;
         end
     end
 
@@ -178,7 +196,7 @@ module rv_zip #(
      * 一个 always 块管全部寄存器。这里是**顺序赋值、后者覆盖前者**，所以优先级
      * 从高到低是：
      *   acq_reset > PS idx30（应答）> CPU idx30（发布）> CPU idx28/29/31
-     *             > PS idx28（读地址）> idx26（tap 地址）> adc_full 冻结
+     *             > PS idx28（读地址）> idx26（tap 地址）> 录帧（第 1024 个弹出样本）
      * acq_reset 放最高是刻意的：它同时清采样器 FIFO，冻结到的那一帧本来就作废。
      * CPU 与 PS 的写口可以同拍（软核在跑、ARM 随时来事务），上面的顺序保证
      * 每一对竞争都有确定结果，不产生"同一拍两个写各写一半"的中间态。 */
@@ -186,7 +204,8 @@ module rv_zip #(
         if (rst) begin
             wr_sel          <= 1'b0;
             rd_sel          <= 1'b1;      // ★ 与 wr_sel 相反：冻结半区从复位起就是"另一半"
-            adc_full_q      <= 1'b0;
+            tap_arm         <= 1'b0;
+            tap_cnt         <= {FIFO_AW{1'b0}};
             tap_addr_r      <= {FIFO_AW{1'b0}};
             tap_ready       <= 1'b0;
             tap_busy        <= 1'b0;
@@ -201,19 +220,29 @@ module rv_zip #(
             res_done        <= 1'b0;
             res_err         <= 1'b0;
         end else begin
-            adc_full_q <= adc_full;
+            /* ---- 0) PS 写 idx32 = 武装：从下一个弹出样本开始录一整帧 ---- */
+            if (ps_we && (ps_idx == 6'd32)) begin
+                tap_arm <= 1'b1;
+                tap_cnt <= {FIFO_AW{1'b0}};
+            end
 
-            /* ---- 1) 冻结：adc_full 上升沿 ---- */
-            if (adc_full && !adc_full_q) begin
-                if (!tap_ready && !tap_busy) begin
-                    rd_sel    <= wr_sel;
-                    wr_sel    <= ~wr_sel;
-                    tap_ready <= 1'b1;
-                    tap_seq   <= sample_cnt[15:0];
+            /* ---- 1) 录帧：每弹出 1 个样本录 1 个，第 1024 个落盘即冻结 ----
+             * 冻结条件仍守 §2.1：软核忙 / 上一帧还没被应答 ⇒ 这一帧丢掉（tap_drop），
+             * 不覆盖冻结缓冲（写的是另一半，地址层面就碰不到冻结区）。 */
+            if (pop_en && tap_arm) begin
+                if (tap_cnt == (FRAME_N - 1)) begin
+                    tap_arm <= 1'b0;
+                    tap_cnt <= {FIFO_AW{1'b0}};
+                    if (!tap_ready && !tap_busy) begin
+                        rd_sel    <= wr_sel;
+                        wr_sel    <= ~wr_sel;
+                        tap_ready <= 1'b1;
+                        tap_seq   <= sample_cnt[15:0];
+                    end else begin
+                        tap_drop  <= 1'b1;
+                    end
                 end else begin
-                    /* 软核忙 / 上一帧还没被应答：这一帧丢掉，**不覆盖**冻结缓冲。
-                     * 粘滞到软核下一次发布（idx30）或 GCTL.RESET。 */
-                    tap_drop  <= 1'b1;
+                    tap_cnt <= tap_cnt + 1'b1;
                 end
             end
 
