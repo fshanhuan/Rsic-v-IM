@@ -107,7 +107,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
 | `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份） | MIT |
-| `docs/` | 寄存器表、协议、决策记录；`docs/_legacy_11-22/` 是上一版文档（**只读**）。**新队友先看 [`docs/情况报告_队友开工_v1.md`](docs/情况报告_队友开工_v1.md)**（串口/启动/HDMI 三条战线的开工说明）；提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v1.md`](docs/计划_提频与降延迟_v1.md) | CC BY 4.0 |
+| `docs/` | 寄存器表、协议、决策记录；`docs/_legacy_11-22/` 是上一版文档（**只读**）。**新队友先看 [`docs/情况报告_队友开工_v1.md`](docs/情况报告_队友开工_v1.md)**（串口/启动/HDMI 三条战线的开工说明）；提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
 | `.github/workflows/ci.yml` | Windows CI：自检 + `iverilog` 语法检查 | MIT |
