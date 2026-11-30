@@ -211,7 +211,9 @@ def scap_line(nbytes, secs, tbin, port, cmds):
     `src=mailbox` 是给 accept.py 的**口径标记**，不是装饰：邮箱通道下主机每
     300 ms 静默判定才发下一条命令，墙钟里大部分是主机间隔而不是 UART 带宽，
     所以判据 #7（控制台吞吐）在这份抓包上**没有意义**，必须 SKIP 而不是算一个
-    虚低的数再判 FAIL。boot-script 连续出帧的抓包（`src` 缺省）才量吞吐。
+    虚低的数再判 FAIL；同理 #9 的 `duty=` 是固件内部 1 s 窗口的统计，承载饱和
+    窗口的 STAT 回到主机时窗口已经滚过去了，也要 SKIP。boot-script 连续出帧的
+    抓包（`src` 缺省）才量吞吐和占空比。
     """
     return "# SCAP bytes=%d secs=%.3f tbin=%.3f com=%s src=mailbox cmds=%s\n" % (
         nbytes, secs, tbin, port, "|".join(cmds))

@@ -8,7 +8,7 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 | `board_flash.py` | 上板：ps7_init + xsdb 烧 bit + dow elf + con，等 UART banner | xsdb（仅真烧）、pyserial（仅 banner） | `--selftest` |
 | `jtag_cmd.py` | 经 JTAG 邮箱下发**一条**命令（地址从 banner 抓） | xsdb、pyserial（仅 `--from-banner`） | `--dry` |
 | `jtag_shell.py` | 经 JTAG 邮箱**连续**下发（一个常驻 xsdb，串口常开；`--stdin` 即交互式）。实板验证：A9 不停、不重烧、不改固件 | xsdb、pyserial | `--dry-run` |
-| `live_capture.py` | 经 JTAG 邮箱跑一批命令，产出 `accept.py --transport raw` 能吃的 `.bin/.txt`（`src=mailbox` 标记让 #7 吞吐自动 SKIP） | xsdb、pyserial | `--dry-run` |
+| `live_capture.py` | 经 JTAG 邮箱跑一批命令，产出 `accept.py --transport raw` 能吃的 `.bin/.txt`（`src=mailbox` 标记让 #7 吞吐、#9 duty 自动 SKIP） | xsdb、pyserial | `--dry-run` |
 | `protocol.py` | 三档协议编解码（纯标准库，被上面两个 import） | 无 | 无参数运行即自测 |
 | `README.md` | 本文件 | — | — |
 
@@ -95,13 +95,14 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 | transport | 行为 | 什么时候用 |
 |---|---|---|
 | `dry`（默认） | 只 `[dry-run] CMD` 打印 | 接板前验证命令拼装 |
-| `serial` | 写 `CMD\n` 到同一个串口 TX | 调试 PL UART 路径 |
+| `serial` | 写 `CMD\n` 到同一个串口 TX；**这块板上是空写**（PS UART1 RX 无信号），只有把 PL UART 接过来才有意义 | 调试 PL UART 路径 |
 | `mailbox` | 后台线程经 xsdb 写 `g_jtag_line/len/req`，GUI 不卡；回包仍从 UART 流看 | 真机正式路径 |
 
-**注意 H2**：PS UART1 收方向坏死（发 474 B 后 `STAT` 仍报 `urx=0`），所以板上收不到
-串口命令。正式命令走 **JTAG 邮箱** `g_jtag_line[64]/len/req`（xsdb 的 `mwr -force`
-在 A9 运行中就能写，req 必须最后写；实现复用 `tools\jtag_shell.py` 的
-`build_tcl()`/`mb_from_capture()`）。
+**注意**：PS UART1 的 RX 引脚没有信号（发 474 B 后 `STAT` 仍报 `urx=0`），所以板上
+收不到串口命令 —— `--transport serial` 在这块板上是**往空处写**，状态栏/一次性警告
+都会这么说。能改板子设置的只有 **JTAG 邮箱** `--transport mailbox`
+（`g_jtag_line[64]/len/req`：xsdb 的 `mwr -force` 在 A9 运行中就能写，req 必须最后写；
+实现复用 `tools\jtag_shell.py` 的 `build_tcl()`/`mb_from_capture()`）。
 
 `mailbox` 的线程边界：**GUI 线程只入队**（有界 64 条，满了返回 False 并记日志），
 一个 worker 线程独占 JtagLink 的 `start()/send()/close()`；`close()` 幂等，重复调用
@@ -212,9 +213,10 @@ puts "board_flash: done (bit+elf downloaded, waiting for UART banner)"
 
 ### 2.4 jtag_cmd.py —— 经 JTAG 邮箱下发一条命令
 
-**为什么需要它**：H2 —— PS UART1 的**收方向坏死**，命令只能从 JTAG 邮箱进
-（固件轮询 `g_jtag_line[64] / g_jtag_len / g_jtag_req`，写 `req=1` 才算提交）。
-`board_flash.py` 只负责"把程序放上去"，`jtag_cmd.py` 负责"放上去之后发命令"。
+**为什么需要它**：PS UART1 的 RX 引脚没有信号（命令通道在这块板上是空写），
+命令只能从 JTAG 邮箱进（固件轮询 `g_jtag_line[64] / g_jtag_len / g_jtag_req`，
+写 `req=1` 才算提交）。`board_flash.py` 只负责"把程序放上去"，`jtag_cmd.py`
+负责"放上去之后发命令"。
 
 **邮箱地址每次编译都会变**（`.data.mailbox` 里的三个符号），所以**不许写死**：
 从固件 banner 的 `# MB line=0x.. len=0x.. req=0x..` 那一行抓。抓法有两种：
@@ -326,7 +328,9 @@ CAP <seq> <n> v0,v1,...,v{n-1}\n
 收到 `# STAT fs=...` 回复后，界面会用回复里的值覆盖。
 
 **为什么 `--transport serial` 板上没反应？**
-H2：PS UART1 收方向坏死。串口命令只在 PL UART 路径下有意义，正式命令走 JTAG 邮箱。
+这块板上 PS UART1 的 RX 引脚没有信号，串口命令是**往空处写**（固件一个字节都收不到）；
+要改板子设置请用 `--transport mailbox`（JTAG 邮箱）。串口这条路径只在有人把 PL UART
+接过来之后才有意义。
 
 **坏帧计数一直涨？**
 先看 `bad(CRC)` 还是坏长度：CRC 错多半是波特率/地线/流控；坏长度多半是固件 `ns`

@@ -346,6 +346,22 @@ Invoke-Check -Name 'accept raw replay (fresh)' -Exe $python.Path -SkipReason $py
     -Expect '11 PASS / \d+ SKIP' `
     -ExpectWhat '11 PASS / N SKIP (no MEAS workaround: proves the stale flush)'
 
+# The only fixture taken over the MAILBOX (interactive JTAG channel) instead of a
+# boot script, and the first one where nothing is faked: the session drove CH,
+# the three AWG settings, BODE 12, both PROD modes and the STOP-then-CAP path in
+# one go, on core_e5 with the v0.3.2 firmware.  It pins three fixes at once --
+# frame commands healing themselves after STOP (#L1), BODE's AWG probe accepting a
+# real bitstream, and the section attribution that used to let the trailing
+# `PROD 1` stream leak into the last `PRE 4` group (which made #13 report
+# 1017/13514 Hz instead of 1017/2035).  #7 and #9 SKIP by design here: the host
+# inserts ~300 ms of silence between commands, so wall-clock throughput and the
+# firmware's 1 s duty window are not measurable over this transport.
+Invoke-Check -Name 'accept raw replay (live mailbox)' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('diag\accept.py', '--transport', 'raw', '--replay-file',
+                 'diag\fixtures\live_20261130_104518.txt') `
+    -Expect '18 PASS / \d+ SKIP' `
+    -ExpectWhat '18 PASS / N SKIP (interactive session, zero FAIL)'
+
 # GUI smoke: builds the real Qt window offscreen and drives it with fixture data.
 # It was always run by hand before; the v0.2.0 GUI rework (stat fields parsed by
 # name, real waveforms, adaptive Y range) is exactly the kind of change that

@@ -372,9 +372,12 @@ class DryRunTransport(Transport):
 
 
 class SerialTransport(Transport):
-    """把命令写到 UART1 TX。注意 H2：PS UART1 **收方向坏死**，
+    """把命令写到 UART1 TX（`--transport serial`）。
 
-    所以真机上这条路径只适合"PL UART 路径"或调试；正式命令走 JTAG 邮箱。
+    在这块板上这是一条**写进空处**的路径：PS UART1 的 RX 引脚没有信号，固件一个
+    字节都收不到（发 474 B 后 `STAT` 仍报 `urx=0`）。它保留给"有人把 PL UART 接到
+    这条串口"的情形 —— 那时它仍然是正确的传输；当前这块板要改板子设置请用
+    `--transport mailbox`（JTAG 邮箱，实测能真的改状态）。
     """
 
     name = "serial"
@@ -390,8 +393,10 @@ class SerialTransport(Transport):
     def send(self, cmd, *args):
         line = protocol.build_command(cmd, *args)
         if self._warn_once and not self._warned:
-            print("[transport] 注意 H2：PS UART1 收方向坏死，串口发命令不可靠；"
-                  "真机请走 JTAG 邮箱。")
+            print("[transport] 注意：这块板上 PS UART1 的 RX 引脚没有信号，"
+                  "`--transport serial` 是**往空处写**（固件一个字节都收不到）；"
+                  "要真的改板子设置请用 `--transport mailbox`（JTAG 邮箱，实测可用）。"
+                  "串口这条路径只在有人把 PL UART 接过来之后才有意义。")
             self._warned = True
         ok = self.source.write(line + "\n")
         if self.echo:
@@ -399,7 +404,10 @@ class SerialTransport(Transport):
         return ok
 
     def describe(self):
-        return "serial(%s)" % self.source.port
+        # describe() 出现在状态栏/日志首行，必须和上面的一次性警告说同一件事：
+        # 这条串口传输在这块板上是空写，能改板子的是 mailbox。
+        return ("serial(%s; 这块板上是空写——PS UART1 RX 无信号，改设置请用 "
+                "mailbox(JTAG)，除非 PL UART 已接)" % self.source.port)
 
 
 # GUI 里命令之间留的口子：GuiJtagLink 不等串口回包（回包由 SerialSource 读），

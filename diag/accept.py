@@ -207,6 +207,19 @@ def _try_send(t, cmd):
 class Transport:
     name = "abstract"
     supports_frames = True
+    # 抓包首行声明的命令通道（`# SCAP ... src=..`）。活链路（fake/serial/jtag）
+    # 没有这个概念，留空串；RawCaptureTransport 从抓包元数据里取。判据只在它
+    # 明确是 "mailbox" 时才 SKIP 掉依赖主机节奏的量（#7 吞吐、#9 的 1 s duty 窗口）。
+    capture_src = ""
+    # 帧会不会落在**最后一个命令标记之后**？
+    #   True （默认，boot-script 抓包）：固件跑完脚本先打 `[SCRIPT END n]`、再在
+    #        主循环里出帧，最后一条流式命令的帧可能一直延伸到文件尾 —— 这是
+    #        `_frames_from_cmd()` 里"把最后一节延伸到 EOF"规则的来源。
+    #   False（标记由主机逐条命令合成，如 tools/live_capture.py 的 src=mailbox）：
+    #        每条命令的回包（文本 + 帧）都紧跟自己的标记，取帧**不许**越过自己
+    #        小节的右边界，否则后面另一条命令的帧流会被算成这条命令的输出。
+    # 新传输按自己的抓包形态覆盖这个属性，而不是让判据去猜。
+    frames_after_last_marker = True
 
     def send(self, cmd):
         raise NotImplementedError
@@ -725,6 +738,15 @@ class RawCaptureTransport(Transport):
         # 为什么单独一个字段：#7 的 SKIP 理由必须能区分"没记元数据"和"记了但这条
         # 通道不该量速率"，否则读日志的人会以为抓包脚本又漏写了。
         self.stats_skip_reason = None
+        # 通道口径也在这里定死，供判据查询（见 Transport 基类同名属性）：
+        #   * capture_src：`src=mailbox` 是 tools/live_capture.py 写的**主机合成标记**
+        #     抓包，主机在命令之间插 300 ms 静默，固件内部的 1 s duty 窗口和墙钟
+        #     吞吐都不可用 ⇒ #7/#9 要 SKIP；
+        #   * frames_after_last_marker：反过来，这类抓包的小节是精确的（每条命令的
+        #     回包紧跟自己的标记），取帧不许把最后一节延伸到 EOF；boot-script 抓包
+        #     （没有 src=）才是"帧在 [SCRIPT END] 之后、一直到文件尾"的形状。
+        self.capture_src = (self.meta.get("src") or "").strip().lower()
+        self.frames_after_last_marker = self.capture_src != "mailbox"
 
     def _text(self, lo, hi):
         blob = self.raw[lo:hi]
@@ -1138,7 +1160,22 @@ def c05_stat_duty_gap(t, ctx):
 
 
 def c09_prod_duty(t, ctx):
-    """#9 `PROD 1`（连续出帧）时占空比 ≥50%。"""
+    """#9 `PROD 1`（连续出帧）时占空比 ≥50%。
+
+    ★ 邮箱抓包（`src=mailbox`）上这条量没有意义，照 #7 的先例 SKIP：
+    `duty=` 是**固件内部 1 s 窗口**的统计，而主机在每条命令之间要等 300 ms 静默
+    判定才发下一条 —— 承载"连续出帧饱和窗口"的那行 STAT 回到主机时，窗口已经
+    滚过去了（2026-11-30 的 live 抓包 duty=[0,0,0]）。同样的抓包形状在真板
+    boot-script 路径上 duty=90，所以这是**测量口径**的问题，不是板子没跑满。
+    占空比只能在 boot-script 连续出帧的抓包里量（tools/capture.py 那种）。
+    """
+    if (getattr(t, "capture_src", "") or "").strip().lower() == "mailbox":
+        raise SkipCheck(
+            "这份抓包是邮箱通道（src=mailbox）抓的：`duty=` 是固件内部 1 s 窗口的占空比，"
+            "而主机在每条命令之间要等 300 ms 静默才发下一条；承载连续出帧饱和窗口的 STAT "
+            "要到窗口滚过去之后才回到主机（本抓包 duty=0；同一形状的 boot-script 真板抓包"
+            "上 STAT 落在窗口内时 duty=90）。占空比要在 boot-script 连续出帧的抓包里量"
+            "（`tools/capture.py` 那种），邮箱抓包只判内容不判占空比")
     series = _stat_v2(t)
     duties = [_as_int(kv, "duty", 0) for kv in series]
     best = max(duties) if duties else 0
@@ -1384,6 +1421,31 @@ def _frames_between(t, lo, hi):
     return out
 
 
+def _frames_after_setting(t, secs, idx, stop):
+    """取 `secs[idx]`（一条 AWG 设置）之后、`secs[stop]` 之前**属于它**的帧。
+
+    返回 `(frames, 小节序号)`；没有帧返回 `([], None)`。
+
+    为什么只取**第一个真的出帧的小节**，而不是"到下一个 AWG 设置为止的所有帧"：
+    一条命令的回包（文本 + 帧）整体落在它自己的 `[CMD]` 小节里，所以"设置之后
+    第一个出帧的小节"才是硬件对这次设置的响应。抓包尾部可能还跟着另一条流式
+    命令（`PROD 1`）的帧流，那是另一段波形 —— 2026-11-30 的 live 抓包就是这样
+    把 F2000 量成 13514 Hz 的：5 秒静默后，AWG 2000 名下 4 帧 2035 Hz 的 `PRE 4`
+    被尾部 108 帧 `PROD 1`（浮空噪声）的平均值淹掉了。
+
+    返回值带上小节序号，调用方可以**显式断言**这个出帧小节严格落在"这条 AWG
+    设置之后、下一条 AWG 设置之前"，而不是拿一段来历不明的帧充数。
+    """
+    for i in range(idx + 1, stop):
+        _name, _lines, lo, hi = secs[i]
+        if lo < 0:
+            continue
+        frames = _frames_between(t, lo, hi)
+        if frames:
+            return frames, i
+    return [], None
+
+
 def _frames_from_cmd(t, cmd, want):
     """取 cmd 这条命令之后的那段帧（最多 want 帧）。
 
@@ -1401,12 +1463,18 @@ def _frames_from_cmd(t, cmd, want):
         #   固件会先打 `[SCRIPT END n]`，**然后**才进主循环开始出帧 —— 也就是帧落在
         #   下一个"小节"里（`SCRIPT END 12`），不在 `[PROD 2]` 的字节范围里。
         #   所以：如果命中的是**最后一个**小节，右边界要一直取到抓包末尾。
+        #   ★ 2026-11-30 的对照：这条规则只对「帧会跑出最后一个标记」的抓包成立。
+        #   tools/live_capture.py 的 src=mailbox 抓包是主机逐条命令合成标记的，每条
+        #   命令的回包（含帧）都紧跟自己的标记；那里若也延伸到 EOF，就会把**后面**
+        #   另一条命令的帧流算进本节（#13 曾因此把 F2000 量成 13514 Hz）。传输用
+        #   frames_after_last_marker 声明自己属于哪种形状，取帧方不再猜。
         n_sec = len(secs)
+        trailing = getattr(t, "frames_after_last_marker", True)
         ranges = []
         for i, (name, _l, lo, hi) in enumerate(secs):
             if name != key or lo < 0:
                 continue
-            ranges.append((lo, len(t.raw) if i == n_sec - 1 else hi))
+            ranges.append((lo, (len(t.raw) if trailing else hi) if i == n_sec - 1 else hi))
         if ranges:
             out = []
             for lo, hi in ranges:
@@ -1628,6 +1696,12 @@ def c13_awg_linearity(t, ctx):
     取最低的两个不同频率 f1 < f2，实测比 f2/f1 落在 [1.6, 2.2] 判 PASS。
     前置不足 SKIP：不同频率少于 2 个；或这些频点后面没有跟可测的波形帧（峰峰
     < 200 码 / 数不出周期）；replay 抓包没有字节范围 ⇒ 判不了帧属于哪一档。
+
+    ★ 帧的归属（2026-11-30 修）：每一档只取**紧跟这条 AWG 设置之后第一个出帧
+    小节**里的帧，不取"到下一个 AWG 为止/到文件尾"的所有帧。旧代码把最后一档的
+    右边界设成 EOF，抓包尾部的 `PROD 1` 帧流于是被算进 F2000 那一档 —— 4 帧
+    2035 Hz 的 `PRE 4` 加上 108 帧浮空噪声，量出 13514 Hz / 13.29。帧本身是好的，
+    错的是归属。见 `_frames_after_setting()`。
     """
     secs = _iter_sections(t)
     if secs is None:
@@ -1654,11 +1728,18 @@ def c13_awg_linearity(t, ctx):
     fclk = ctx.get("fclk") or FCLK_JTAG_HZ
     measured = {}                      # 理论频率 -> [每次的实测频率]
     for k, (idx, hz, _f) in enumerate(settings):
-        lo = secs[idx][3]
-        hi = secs[settings[k + 1][0]][2] if k + 1 < len(settings) else len(t.raw)
-        frames = _frames_between(t, lo, hi)
+        # 这条设置的帧窗口止于**下一条 AWG 设置**（最后一档止于抓包末尾），
+        # 但只取窗口里第一个出帧的小节 —— 那是这条设置自己的响应。
+        stop = settings[k + 1][0] if k + 1 < len(settings) else len(secs)
+        frames, used = _frames_after_setting(t, secs, idx, stop)
         if not frames:
             continue
+        # 显式断言：拿到的帧必须来自「这条 AWG 设置之后、下一条 AWG 设置之前」
+        # 的那一小节。归属不可证就 SKIP，绝不把尾部另一条命令的流算进来。
+        if used is None or not (idx < used < stop):
+            raise SkipCheck("AWG 设置 #%d 之后帧的小节归属不可证（小节序号 %s，"
+                            "允许范围 %d..%d）：不拿不确定的帧判线性度"
+                            % (idx, used, idx + 1, stop - 1))
         if max(_vpp(f.values) for f in frames) < WAVE_VPP_MIN:
             continue                   # 这一段没有波形，不能拿它算频率
         hz_meas = [h for h in measure_hz(frames, fclk) if h > 0]
@@ -2563,6 +2644,17 @@ def selftest():
                   "lvl=2048 cnt=1 ovf=0 run=1 env=0 fmt=0 dbg=0x0/1024 duty=0 gap=0 alm=0 "
                   "almn=0 pst=0 cnt64h=0 cnt64l=1\r\n").encode("ascii")
 
+    # --- #9：duty 的 1 s 固件窗口只在连续出帧的抓包上成立 --------------------
+    # 普通抓包 duty=0 仍必须 FAIL（SKIP 只给 src=mailbox，不许扩大成"没数据也放过"）；
+    # src=mailbox 的抓包则必须 SKIP，并点名"1 s 窗口 / 300 ms 静默"这个测量问题。
+    passed, det = c09_prod_duty(_stub_transport(stat_noblk.decode("ascii")), {})
+    check("#9 非邮箱抓包 duty=0 仍判 FAIL（SKIP 不扩大）", not passed, det)
+    mb_duty = _stub_transport(stat_noblk.decode("ascii"))
+    mb_duty.capture_src = "mailbox"
+    passed, why = _skip_of(c09_prod_duty, mb_duty, "300 ms")
+    check("#9 src=mailbox：1 s duty 窗口被主机 300 ms 静默错开 ⇒ SKIP 且点名原因",
+          passed, why)
+
     def _stat_blk(v):
         return stat_noblk.rstrip(b"\r\n") + (" blk=%d\r\n" % v).encode("ascii")
 
@@ -2602,6 +2694,32 @@ def selftest():
     check("#13 两档实测频率一样（比值 1.0）判 FAIL", not passed, det)
     passed, why = _skip_of(c13_awg_linearity, _Cap([("AWG 1000", awg1)]), "少于 2 个")
     check("#13 AWG 回显少于 2 个不同频率时判 SKIP", passed, why)
+    # 2026-11-30 live 抓包的真实形状：最后一档 AWG 之后先有 4 帧 PRE 4（对的波形），
+    # 抓包尾部还有另一条 PROD 1 帧流（浮空噪声）。旧代码把最后一档的右边界设成
+    # EOF，两段一起平均 -> 比值 1.25 判 FAIL；现在只取紧跟设置的那一小节 -> 2.00。
+    slow_bytes = _frames([(k, _wave("slow")) for k in range(4)])
+    passed, det = c13_awg_linearity(_Cap([
+        ("AWG 1000", awg1),
+        ("PRE 4", b"# OK PRE 4\r\n" + tri_bytes),
+        ("AWG 2000", awg2),
+        ("PRE 4", b"# OK PRE 4\r\n" + fast_bytes),
+        ("PROD 1", b"# OK PROD 1\r\n" + slow_bytes),   # 尾部另一条命令的流
+    ]), {"fclk": FCLK_JTAG_HZ})
+    check("#13 只取紧跟 AWG 设置的那一小节帧，尾部 PROD 1 帧流不参与（旧代码会 1.25 FAIL）",
+          passed and "2.00" in det, det)
+
+    # `_frames_from_cmd()` 的"最后一节延伸到 EOF"规则也必须听传输的声明：
+    # boot-script 抓包允许帧落在 [SCRIPT END] 之后；主机合成标记的精确小节不许。
+    cap_trailing = _Cap([("PRE 4", b"# OK PRE 4\r\n"), ("SCRIPT END 7", flat_bytes)])
+    cap_trailing.frames_after_last_marker = True
+    got = _frames_from_cmd(cap_trailing, "PRE 4", 4)
+    check("boot-script 抓包：最后一条命令的帧可以落在 [SCRIPT END] 之后（延伸到 EOF）",
+          len(got) == 4, "拿到 %d 帧" % len(got))
+    cap_exact = _Cap([("PRE 4", b"# OK PRE 4\r\n"), ("SCRIPT END 7", flat_bytes)])
+    cap_exact.frames_after_last_marker = False
+    got = _frames_from_cmd(cap_exact, "PRE 4", 4)
+    check("精确小节（src=mailbox 式）：[SCRIPT END] 之后的帧不算给 PRE 4",
+          got == [], "拿到 %d 帧" % len(got))
 
     def _bode(n, mags):
         freqs = [100 * (i + 1) for i in range(n)]

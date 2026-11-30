@@ -505,6 +505,25 @@ static u32 g_wave_phase;          /*   4 B 假波形相位 */
  * 0 = 按 v1 位流建模（idx22/idx51 没译码，idx58 高字节硬接 8'hFF）。BODE 的
  * "位流里没有 AWG ⇒ 501" 那条判据就靠把它拨到 0 来测。 */
 static u32 g_host_awg_present = 1U;
+/* v2.5：假模型把 idx58 的高字节改成**只在一次转换那一拍锁存** —— 与真板
+ * `dac0832.dac_d` 的写脉冲逐位一致：
+ *     dac_d <= code  当  wr = awg_valid = (awg_en | tuning != 0) && adc_sample_stb
+ * 旧模型在写 idx22 那一拍就改 idx58，于是"写 idx22 → 立刻读 idx58"在假硬件上
+ * 永远成立，而真板上读到的是**写之前**那一版（dac_d 一次转换才更新一次，
+ * 8.6 us）。BODE 探针那个"看状态才 501"的缺陷就是被这个差异掩盖掉的
+ * （见 §AWG 探针）。这几个影子只服务 idx58/读回，不影响 g_mm[IDX_AWG_CFG]。 */
+static u32 g_host_awg_en;       /* idx22.bit2 影子（= rec_mmio 的 awg_en_r） */
+static u32 g_host_awg_amp;      /* idx22[15:8] */
+static u32 g_host_awg_off;      /* idx22[23:16] */
+static u32 g_host_dds_tuning;   /* idx51 影子（= dds_tuning_r） */
+static u32 g_host_awg_run;      /* awg_en | (tuning != 0)：DDS 是否拥有 DAC */
+/* v2.5：1 = 位流有 idx22 读回（core_e1 起）；0 = 只有写、读回恒 0（更早的位流）。
+ * 探针的首选观测口就是它，所以这条开关也是"老位流靠引脚字节兜底"那条判据的开关。 */
+static u32 g_host_awg_rb = 1U;
+/* v2.5：1 = 假采样器"不转换"（idx40 不涨、dac_d 不锁存）。
+ * 用来证明探针**不会**拿一个冻住的引脚字节瞎过 —— 真板那次 "idx58 unchanged"
+ * 里有一半就是这种状态（读到的还是写之前的值）。 */
+static u32 g_host_conv_stall;
 /* v2.1：1 = GCTL.RESET 之后自动补一帧假样本（模拟"真板上采样器一直在转"）。
  * 假模型只在测试显式调 host_fifo_fill()/host_adc_convert() 时才产生样本，
  * 而 PROD 2 的块模式天然是"RESET 重新武装 → 采样器填满一块"；默认 0（不改变
@@ -678,6 +697,37 @@ static void host_st_refresh(void)
                       | ((lvl >= HOST_FIFO_DEPTH) ? ADC_ST_FULL : 0U);
 }
 
+/* --- v2.5：dac_d 的假模型（见 §3a 里 g_host_awg_run 那一段注释）---------
+ * 真板上 idx58 的高字节是 **DAC 引脚寄存器的值**，不是 AWG_CFG 的回读：
+ * 它只在 `awg_valid`（= 一次 XADC 转换）那一拍从 awg_dds 的 code 锁存，
+ * amp=0 时 code = offset。`awg_off()` 只把 DDS 从 mux 上摘下来，**不重装
+ * 这个字节** ⇒ 它留着上一次的值（上板实测 0x4D 会一直挂着）。
+ * 所以假模型也必须"一次转换才更新一次"，否则 host 自测永远测不出
+ * "写进去还没锁存就去读"这类缺陷。 */
+static u32 host_awg_code(void)
+{
+    /* 不建模波形：只覆盖探针用的 amp=0（code = clamp(offset)）；amp≠0 给中点占位 */
+    return (g_host_awg_amp == 0U) ? (g_host_awg_off & 0xFFU) : 0x80U;
+}
+
+static void host_dac_latch(void)
+{
+    if (g_host_awg_present == 0U) { return; }   /* v1：idx58 高字节硬接 0xFF，不锁存 */
+    if (g_host_awg_run == 0U)    { return; }    /* en=0 且 tuning=0 ⇒ DAC 交还软件 */
+    g_mm[IDX_ADC_PAIR] = (g_mm[IDX_ADC_PAIR] & 0xFFU) | (host_awg_code() << 8);
+}
+
+/* 假采样器又转了 n 次：idx40 前进、dac_d 锁存。
+ * ★ 不写 FIFO：真板"FIFO 满"时转换照跑、只是不写（xadc_sampler 的 do_wr 带
+ *   !full，cap_now 不带）—— 这正是探针要等的那种"转换"。
+ * ★ g_host_conv_stall=1 时什么都不做：模拟"采样器真的停了"。 */
+static void host_conv_burst(u32 n)
+{
+    if (g_host_conv_stall != 0U) { return; }
+    g_mm[IDX_ADC_CNT] = g_mm[IDX_ADC_CNT] + n;
+    host_dac_latch();
+}
+
 /* 一次 XADC 转换（= xadc_sampler 的 S_CAP 那一拍）：
  *   idx40 无条件 +1；只有 !full 才写 FIFO；想写但满 ⇒ 置 overflow。
  * 这就是"FIFO 满了 idx40 也不再停"的那条新语义。
@@ -694,6 +744,7 @@ static void host_fifo_push(u32 code)
     }
     g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
     g_mm[IDX_ADC_LAST] = raw;
+    host_dac_latch();               /* v2.5：一次转换 = dac_d 锁存一拍（FIFO 满也锁） */
     if (host_level() < HOST_FIFO_DEPTH) {
         g_host_fifo[g_host_wp % HOST_FIFO_DEPTH] = raw;
         g_host_wp++;
@@ -817,6 +868,14 @@ static inline u32 mmio_rd(u32 idx)
         }
         return g_mm[idx & 63U];
     }
+    /* v2.5：idx22 的读回（rec_mmio.sv 的 `6'd22`，core_e1 起）。
+     * 语义逐位照 RTL：{duty, offset, amp, div, 1'b0, en, shape} —— bit3 是空洞，
+     * 其余位与写侧一一对齐；写没被译码（v1 位流）时读回 0。
+     * g_host_awg_rb=0 单独模拟"写译码了但没做读回"的更早位流（探针要靠引脚兜底）。 */
+    if (idx == IDX_AWG_CFG) {
+        if ((g_host_awg_present == 0U) || (g_host_awg_rb == 0U)) { return 0U; }
+        return g_mm[IDX_AWG_CFG] & ~(u32)0x8U;
+    }
     return g_mm[idx & 63U];
 }
 
@@ -921,21 +980,23 @@ static inline void mmio_wr(u32 idx, u32 v)
             if (g_host_refill != 0U) { host_fifo_fill(1024U); }
         }
     } else if (idx == IDX_AWG_CFG) {
-        /* v2.1 假模型：idx22 **只写**，但它通过板级 mux 驱动 DAC；idx58 的高字节
-         * 就是真正送进 DAC 的那个字节（board_top_ps_rec §3c 的 dac_mux_data）。
-         * raw = f(shape, phase)：这里不建模波形，只建模固件**探测**用的 amp=0 常量
-         * 情形（code = clamp(offset)）；amp≠0 时给个中点 0x80 占位（探测不看它）。
-         * en=0 ⇒ mux 选 idx34 的软件 DAC 影子（与 RTL 的 dac_src_awg 一致）。
-         * g_host_awg_present=0 时模拟 v1 位流：idx22 写丢弃，idx58 高字节恒 0xFF（H6）。 */
+        /* v2.5 假模型：idx22 **只写**（读回见 mmio_rd 的同名分支）。写它只更新
+         * awg_en/shape/div/amp/offset 这组影子；**不**碰 idx58 —— 真板上
+         * `dac_d` 的写脉冲是 awg_valid（一次转换一拍），见 host_dac_latch()。
+         * g_host_awg_present=0 时模拟 v1 位流：idx22 写被丢弃，idx58 高字节
+         * 恒 0xFF（H6）。 */
         if (g_host_awg_present != 0U) {
-            u32 hi;
-
-            if ((v & AWG_CFG_EN) != 0U) {
-                hi = ((((v >> 8) & 0xFFU) == 0U) ? ((v >> 16) & 0xFFU) : 0x80U);
-            } else {
-                hi = g_mm[IDX_DAC] & 0xFFU;
-            }
-            g_mm[IDX_ADC_PAIR] = (g_mm[IDX_ADC_PAIR] & 0xFFU) | (hi << 8);
+            g_host_awg_en  = ((v & AWG_CFG_EN) != 0U) ? 1U : 0U;
+            g_host_awg_amp = (v >> 8) & 0xFFU;
+            g_host_awg_off = (v >> 16) & 0xFFU;
+            g_host_awg_run = g_host_awg_en
+                           | ((g_host_dds_tuning != 0U) ? 1U : 0U);
+        }
+    } else if (idx == IDX_REC_DDS) {
+        /* v2：idx51 非 0 也让 DDS 拥有 DAC（awg_dds 的 run = en | tuning != 0） */
+        if (g_host_awg_present != 0U) {
+            g_host_dds_tuning = v;
+            g_host_awg_run    = g_host_awg_en | ((v != 0U) ? 1U : 0U);
         }
     }
 }
@@ -2690,32 +2751,187 @@ static void awg_off(void)
  * 见 fn_awg 头注释：它只写两个只写寄存器，老位流上写了也是丢弃，回 OK 不撒谎 ——
  * 回包里明确写了 inc/div，硬件在不在由 PLCHK/BODE 判）。
  *
- * 探测手段只有一个可用观测口：**idx58 的高字节 = 真正送进 DAC 的那个字节**
- * （board_top_ps_rec §3c：v2 起 dac_byte_eff = dac_mux_data；v1 里它硬接 8'hFF，H6）。
- * 做法：amp=0 ⇒ code = clamp(offset) 与相位/波形无关，于是"只改 offset"必须让
- * idx58 高字节跟着变（0x00 → 0x4D）。
- *   · v2.1 位流：idx22 被译码、DDS 拥有 DAC ⇒ 读到 0x00 / 0x4D ⇒ 有 AWG；
- *   · v1 位流（含 core_c4）：idx22 写丢弃、idx58 高字节恒 0xFF ⇒ 读到 0xFF/0xFF ⇒ 没有。
- * 探测结束**一定**把 idx22.en 清掉 + idx51 写 0，把 DAC 交还软件（不留下副作用）。
- * 注意：这条探测不依赖 §7.1 的那根 DAC→XADC 跳线 —— idx58 取的是寄存器输出，
- * 不是模拟回采；跳线只影响 BODE 的**数值**是否有意义。
+ * ★★ 2026-11-30（v2.5）重写：旧探针误判的**根因**不是"随机失败"，而是它挑了一个
+ *    会滞后、还会留残值的观测口，并且配了一个不可靠的等待。
+ *
+ * 两个观测口的性质（与 RTL 逐条对齐，别再把它们混为一谈）：
+ *  ① `idx22` **有读回**（rec_mmio.sv 的 `6'd22`，core_e1 起）：读回拼的就是喂给
+ *     awg_dds / 板级 mux 的那 6 个 flop（duty/offset/amp/div/en/shape），bit3 是
+ *     空洞。它是**写侧寄存器本身**，没有第二份拷贝 ⇒ 写完再读必然是新值，与
+ *     转换/相位/GCTL.run/FIFO 满不满都无关，不可能"过期"。v1 位流没译码 idx22
+ *     ⇒ 写被丢弃、读回恒 0。
+ *  ② `idx58` 的高字节 = `dac_d` = **DAC 引脚上的锁存字节**（board_top_ps_rec §3c，
+ *     v1 里硬接 8'hFF）。它的写脉冲是
+ *         wr = awg_valid = (awg_en | tuning != 0) && adc_sample_stb
+ *     即**一次 XADC 转换才更新一次**（8.6 us），不是"写 idx22 那一拍"；而且
+ *     `awg_off()` 只把 DDS 从 mux 上摘下来，**不重装 dac_d** ⇒ 它留着上一次的值。
+ *     上板实证（ts_20261129_193734）：`AWG 1000 0 77` → `pair=0x00004d00`，
+ *     紧接着 `AWG 0` → `pair=0x00004d00`（还是 0x4D）；跑完一次 BODE 之后
+ *     `pair=0x0000bf94`（扫描最后一个正弦码 0xBF）。
+ *
+ * 旧探针（v0.3.1）就是"写两次 idx22 → 各等 wait_ms(1) → 读 idx58，判
+ * v0==0x00 && v1==0x4D"。两个洞：
+ *  · `wait_ms()` 等的是**软件毫秒** `g_ms`，而 `g_ms` 只在 tick_poll() 里走；
+ *    命令开头第一次 tick_poll() 会把上一条命令攒下的整段账一次补进 g_ms
+ *    （同一类坑 §7.7 已付过账："PLCLK TICK 1000 只等了 553 ms"）。于是**第一次**
+ *    wait_ms(1) 可能只等了几个 us —— 短于一个转换周期 ⇒ 读到的是**写之前**那版
+ *    dac_d。
+ *  · 读到的是"残留"还是"新值"取决于上一条命令：刚复位 / `DAC 0` 之后 dac_d=0x00，
+ *    残留刚好等于期望值 ⇒ **假过**；跑过 DDS 之后残留是 0x4D（探针自己最后一次
+ *    写的）或 0xBF（扫描最后一个码）⇒ 第一次读既不是 0x00，第二次读又是 0x4D，
+ *    "idx58 unchanged" 就是这么来的。
+ *  这就是"STOP 之后 BODE 过、MEAS 之后 BODE 501"的真正形状：起作用的是
+ *  **本次会话里 DDS 有没有跑过 + 命令开头那次等待等没等到转换**，MEAS 只是
+ *  恰好夹在两次 BODE 之间（第二次 BODE 才是第一次碰到残留值的那次）。
+ *
+ * 现在的判据（两条腿，都不靠猜）：
+ *  ① **首选写侧读回**：把 idx22 写成两个不同的字再读回来，两个都对得上 ⇒ 位流
+ *     真的译码了 idx22（且读回与写侧同源，见上）。
+ *  ② **次选引脚字节**（给"写被译码、但没有读回"的老位流兜底）：写完之后先
+ *     **等 idx40(ADC_CNT) 真的前进 ≥2 次**（硬件事件，不是软件毫秒），再读 idx58。
+ *     等到了真实转换，读到的就一定是"写之后锁存"的那一版，旧值/写之前的快照
+ *     在这个前提下不可能出现。v1 位流这一步读到 0xFF/0xFF ⇒ 老实 501。
+ *  ③ 两条都不成立 ⇒ 501 not_impl（位流里真的没有 AWG）。
+ *
+ * 探针**不写 GCTL.RUN**：上板实测 STOP(run=0) 之后 BODE 照样过 ⇒ 转换不受 RUN
+ * 闸门控制（RTL 里 tick 只看 ADC_CTL.en，run 只门 do_wr），所以"采样器不转"
+ * 不是本缺陷的原因，也就不用在这里制造 run= 的副作用。
+ * 结束**一定** awg_off()：idx22.en=0 + idx51=0，把 DAC 交还软件。
+ * 本探测不依赖 §7.1 的那根 DAC→XADC 跳线（idx58 取的是寄存器输出，不是模拟回采）。
+ *
+ * 诊断构型：`-DSCOPE_BODE_DBG=1` 会在探针动手前打一行 pre、每次读后各打一行
+ * （r0/r1）、末尾一行 verdict，字段见 awg_dbg_read()：w=（写下去的字）
+ * rb=（idx22 读回） pair=（idx58 原字） dac=（pair 高字节） cnt0/cnt1/dcnt=
+ * （idx40 前后与增量） conv=（等转换成功否） run=（GCTL.run 回读）
+ * sh_run=（固件影子 g_run）。交付固件里这个宏是 0，一行都不打。
  * -------------------------------------------------------------------------- */
+#ifndef SCOPE_BODE_DBG
+#define SCOPE_BODE_DBG 0   /* 0 = 交付固件；1 = 只给 -DSCOPE_BODE_DBG=1 的诊断 ELF */
+#endif
+
+/* 等 idx40 前进 ≥n 次 = 等 ≥n 个采样节拍（实测 8.6 us/次，2 次 ~17 us）。
+ * ★ 上限用**自旋计数**而不是 ms：ms 的账本身可能就是坏的（见上面 wait_ms 那条），
+ *   拿它当超时会把"采样器真停了"误判成"等到了"。这里的上限约 20..40 ms，
+ *   只有硬件真的不转换才会走到（那时下面的读回判据仍然照样工作）。 */
+#define AWG_CONV_SPIN  20000U
+
+static int awg_wait_conv(u32 n, u32 *c_before, u32 *c_after)
+{
+    u32 c0 = mmio_rd(IDX_ADC_CNT);
+    u32 spin;
+
+    *c_before = c0;
+#ifdef SCOPE_HOST_TEST
+    /* 假硬件没有时间基：等转换 = 让假采样器真的转 n 次（g_host_conv_stall=1 注入"不转"） */
+    host_conv_burst(n);
+#endif
+    for (spin = 0U; spin < AWG_CONV_SPIN; spin++) {
+        u32 c = mmio_rd(IDX_ADC_CNT);
+
+        if ((u32)(c - c0) >= n) { *c_after = c; return 1; }
+    }
+    *c_after = mmio_rd(IDX_ADC_CNT);
+    return 0;
+}
+
+#if SCOPE_BODE_DBG
+/* 一行一次读：w/rb/pair/dac/cnt0/cnt1/dcnt/conv/run/sh_run，全部按名字取值，
+ * 与其他回包的前缀（`# `）一致，不会搅乱 PC 侧对 `# BODE ` 的解析。 */
+static void awg_dbg_read(const char *tag, u32 wrote, u32 rb, u32 pair,
+                         u32 cnt0, u32 cnt1, int conv)
+{
+    uart_puts("# BODE DBG ");
+    uart_puts(tag);
+    uart_puts(" w=");
+    uart_put_hex(wrote);
+    uart_puts(" rb=");
+    uart_put_hex(rb);
+    uart_puts(" pair=");
+    uart_put_hex(pair);
+    uart_puts(" dac=");
+    uart_put_u32((pair >> 8) & 0xFFU);
+    uart_puts(" cnt0=");
+    uart_put_u32(cnt0);
+    uart_puts(" cnt1=");
+    uart_put_u32(cnt1);
+    uart_puts(" dcnt=");
+    uart_put_u32(cnt1 - cnt0);
+    uart_puts(" conv=");
+    uart_put_u32((conv != 0) ? 1U : 0U);
+    uart_puts(" run=");
+    uart_put_u32(mmio_rd(IDX_GCTL) & GCTL_RUN);
+    uart_puts(" sh_run=");
+    uart_put_u32(g_run);
+    uart_nl();
+}
+#endif
+
 static int awg_probe(void)
 {
     u32 base = AWG_CFG_EN | AWG_CFG_SHAPE(AWG_SHAPE_SINE) | AWG_CFG_DIV(1U)
              | AWG_CFG_AMP(0U);
-    u32 v0, v1;
+    u32 w0 = base | AWG_CFG_OFF(0x00U);       /* amp=0 ⇒ dac_d 应等于 offset=0x00 */
+    u32 w1 = base | AWG_CFG_OFF(0x4DU);       /* amp=0 ⇒ dac_d 应等于 offset=0x4D */
+    u32 rb0, rb1, p0, p1;
+    u32 c0a, c0b, c1a, c1b;
+    int conv0, conv1, ok;
+#if SCOPE_BODE_DBG
+    u32 ppre, cn0;
+#endif
 
-    mmio_wr(IDX_REC_DDS, 0U);                 /* 先确保不是 DDS 细调在跑 */
-    mmio_wr(IDX_AWG_CFG, base | AWG_CFG_OFF(0x00U));   /* code = 0x00 */
-    wait_ms(1U);                              /* ≥1 ms = ≥116 个 sample_tick */
-    v0 = (mmio_rd(IDX_ADC_PAIR) >> 8) & 0xFFU;
-    mmio_wr(IDX_AWG_CFG, base | AWG_CFG_OFF(0x4DU));   /* code = 0x4D */
-    wait_ms(1U);
-    v1 = (mmio_rd(IDX_ADC_PAIR) >> 8) & 0xFFU;
+#if SCOPE_BODE_DBG
+    /* 探针动手**之前**的现场：残留的 dac_d 是多少、run 是什么 ——
+     * 旧探针的假过/误判全从这个"残留值"来。 */
+    ppre = mmio_rd(IDX_ADC_PAIR);
+    cn0  = mmio_rd(IDX_ADC_CNT);
+    uart_puts("# BODE DBG pre pair=");
+    uart_put_hex(ppre);
+    uart_puts(" dac=");
+    uart_put_u32((ppre >> 8) & 0xFFU);
+    uart_puts(" cnt=");
+    uart_put_u32(cn0);
+    uart_puts(" run=");
+    uart_put_u32(mmio_rd(IDX_GCTL) & GCTL_RUN);
+    uart_puts(" sh_run=");
+    uart_put_u32(g_run);
+    uart_nl();
+#endif
+
+    mmio_wr(IDX_REC_DDS, 0U);                 /* 先确保 DDS 细调不顶着 mux */
+    mmio_wr(IDX_AWG_CFG, w0);
+    rb0   = mmio_rd(IDX_AWG_CFG);             /* ① 写侧读回 */
+    conv0 = awg_wait_conv(2U, &c0a, &c0b);    /* ② 等到 ≥2 次真实转换 */
+    p0    = mmio_rd(IDX_ADC_PAIR);
+    mmio_wr(IDX_AWG_CFG, w1);
+    rb1   = mmio_rd(IDX_AWG_CFG);
+    conv1 = awg_wait_conv(2U, &c1a, &c1b);
+    p1    = mmio_rd(IDX_ADC_PAIR);
+
+#if SCOPE_BODE_DBG
+    awg_dbg_read("r0", w0, rb0, p0, c0a, c0b, conv0);
+    awg_dbg_read("r1", w1, rb1, p1, c1a, c1b, conv1);
+#endif
+
+    /* ① 写侧读回：bit3 是空洞，其余位逐位对齐（见 rec_mmio 的 6'd22） */
+    ok = ((rb0 == w0) && (rb1 == w1)) ? 1 : 0;
+    /* ② 兜底：只有"确实等到了转换"时，引脚字节才算证据（否则它就是旧值） */
+    if ((ok == 0) && (conv0 != 0) && (conv1 != 0)
+        && (((p0 >> 8) & 0xFFU) == 0x00U) && (((p1 >> 8) & 0xFFU) == 0x4DU)) {
+        ok = 1;
+    }
+#if SCOPE_BODE_DBG
+    uart_puts("# BODE DBG verdict rb_ok=");
+    uart_put_u32((((rb0 == w0) && (rb1 == w1)) ? 1U : 0U));
+    uart_puts(" pin_ok=");
+    uart_put_u32(((((p0 >> 8) & 0xFFU) == 0x00U)
+                  && (((p1 >> 8) & 0xFFU) == 0x4DU)) ? 1U : 0U);
+    uart_puts(" ok=");
+    uart_put_u32((u32)ok);
+    uart_nl();
+#endif
 
     awg_off();                                /* 复原：DAC 交还软件 */
-    return ((v0 == 0x00U) && (v1 == 0x4DU)) ? 1 : 0;
+    return ok;
 }
 
 /* =============================================================================
@@ -6601,6 +6817,60 @@ int main(void)
                           (g_mm[IDX_REC_DDS] == 0U)
                           && ((g_mm[IDX_AWG_CFG] & AWG_CFG_EN) == 0U));
             g_host_awg_present = 1U;
+            g_mm[IDX_ADC_PAIR] = 0U;
+
+            /* ---- v2.5：AWG 探针的判据（真板那次"看状态才 501"的回归钉）----
+             * 假模型现在按真板语义建模：idx58 的高字节 = dac_d，**只在一次转换
+             * 那一拍**才从 AWG_CFG 锁存，`awg_off` 之后还留着上一次的值。旧探针
+             * 的两条腿（写 idx22 立刻读 / 拿残留值当期望值）在这个模型下必然翻车。
+             * 五条分别钉：语义、残留值也能过、无读回时靠"等转换"兜底、两条都
+             * 不成立时老实 501、探针不碰 GCTL。 */
+            hsend("NS 128");
+            host_fifo_fill(0U);
+            g_mm[IDX_ADC_PAIR] = 0x00001234UL;   /* 引脚字节先摆一个无关值 0x12 */
+            hsend("AWG 1000 0 77");              /* amp=0 off=77 ⇒ DDS 码恒 0x4D */
+            bad += hcheck("AWG_CFG write does not move idx58 (dac_d latches on a conversion)",
+                          ((g_mm[IDX_ADC_PAIR] >> 8) & 0xFFU) == 0x12U);
+            bad += hcheck("idx22 readback returns the written word",
+                          mmio_rd(IDX_AWG_CFG) == g_mm[IDX_AWG_CFG]);
+            host_fifo_push(0U);                  /* 一次"转换"= dac_d 锁存一拍 */
+            bad += hcheck("idx58 follows AWG_CFG on the next conversion",
+                          ((g_mm[IDX_ADC_PAIR] >> 8) & 0xFFU) == 0x4DU);
+
+            /* 最像真板那次 501 的状态：引脚字节残留 = 上一条探针留下的 0x4D，
+             * 而且采样器"不转"（一次转换都没等到）⇒ 引脚字节冻住。
+             * 只有"读 idx22 自己写进去的字"这一条腿能过。 */
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) { host_fifo_push(2048U); }
+            g_mm[IDX_ADC_PAIR] = 0x004D0000UL;   /* 残留 0x4D：旧探针 v0/v1 都是它 */
+            g_host_conv_stall  = 1U;             /* 采样器不转：引脚字节冻住 */
+            hsend("BODE 4");
+            bad += hcheck("BODE probe passes via idx22 readback with a frozen 0x4D pin byte",
+                          g_last_rc == 0U);
+
+            /* 老位流：idx22 写被译码、但没有读回 ⇒ 只能靠引脚字节，而且必须
+             * **先等到一次真实转换**；残留值是 0xBF（BODE 扫完留下的那种）。 */
+            g_host_conv_stall = 0U;
+            g_host_awg_rb     = 0U;
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) { host_fifo_push(2048U); }
+            g_mm[IDX_ADC_PAIR] = 0x00BF0000UL;
+            hsend("BODE 4");
+            bad += hcheck("BODE probe falls back to the pin byte after a real conversion wait",
+                          g_last_rc == 0U);
+
+            /* 两条腿都不成立：没有读回 + 采样器不转 + 引脚字节是 v1 的 0xFF
+             * ⇒ 必须老实 501，而且不许顺手改 GCTL。 */
+            g_host_conv_stall  = 1U;
+            g_mm[IDX_ADC_PAIR] = 0x00FF0000UL;
+            g_mm[IDX_GCTL]     = 0U;
+            hsend("BODE 4");
+            bad += hcheck("BODE 501 when only the pin byte exists and it is frozen",
+                          (g_last_rc == (u32)ERR_NOT_IMPL)
+                          && (strstr(g_out, "# ERR 501 not_impl") != NULL));
+            bad += hcheck("AWG probe leaves GCTL alone", g_mm[IDX_GCTL] == 0U);
+            g_host_awg_rb      = 1U;
+            g_host_conv_stall  = 0U;
             g_mm[IDX_ADC_PAIR] = 0U;
 
             /* 寄存器读不到 ⇒ 500（与 MEAS/FFT 同序） */
