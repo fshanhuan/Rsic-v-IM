@@ -4,7 +4,7 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 | 文件 | 作用 | 需要 | 自检 |
 |---|---|---|---|
-| `scope_serial.py` | 示波器上位机：波形/游标/包络/FFT/CSV 导出 | pyqtgraph + PyQt5（可选）、pyserial（仅 `--port`） | `--selftest` |
+| `scope_serial.py` | 示波器上位机：波形/游标/包络/FFT/CSV 导出；命令可走 JTAG 邮箱 | pyqtgraph + PyQt5（可选）、pyserial（仅 `--port`）、xsdb（仅 `--transport mailbox`） | `--selftest` |
 | `board_flash.py` | 上板：ps7_init + xsdb 烧 bit + dow elf + con，等 UART banner | xsdb（仅真烧）、pyserial（仅 banner） | `--selftest` |
 | `jtag_cmd.py` | 经 JTAG 邮箱下发**一条**命令（地址从 banner 抓） | xsdb、pyserial（仅 `--from-banner`） | `--dry` |
 | `jtag_shell.py` | 经 JTAG 邮箱**连续**下发（一个常驻 xsdb，串口常开；`--stdin` 即交互式）。实板验证：A9 不停、不重烧、不改固件 | xsdb、pyserial | `--dry-run` |
@@ -37,7 +37,11 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 # 真串口
 & $py tools\scope_serial.py --port COM13 --transport serial
 
-# 自检（不需要 Qt / 板子 / 串口）
+# 真机改设置：波形仍从 COM13 进，命令走 JTAG 邮箱（地址取自抓包或 banner）
+& $py tools\scope_serial.py --port COM13 --transport mailbox `
+      --mb-from-capture artifacts\logs\cap_20261130_011842.txt
+
+# 自检（不需要 Qt / 板子 / 串口 / xsdb）
 & $py tools\scope_serial.py --selftest
 
 # 无界面抓 200 帧导 CSV（CI / 无显示器时用）
@@ -58,7 +62,10 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 | `--ns` | 256 | 仿真帧长（16..1024） |
 | `--env` | off | 从包络模式（ENV 1）开始 |
 | `--trig-pos` | 0.5 | 触发标记在帧内的位置比例，见 §3.3 |
-| `--transport dry\|serial\|mailbox` | dry | 命令通道 |
+| `--transport dry\|serial\|mailbox` | dry | 命令通道（mailbox = JTAG 邮箱，真机能改设置） |
+| `--mb-line/--mb-len/--mb-req 0xADDR` | — | 邮箱三个地址（三个一起给才生效；换编译就变，别跨镜像复用） |
+| `--mb-from-capture TXT` | — | 从抓包 `.txt` 的 `# MB line=.. len=.. req=..` 取地址 |
+| `--xsdb PATH` | Vivado 2025.2 | mailbox 用的 xsdb（后台线程只起一个常驻进程） |
 | `--fs` | 115740 | 采样率，默认 `fclk/312` |
 | `--out-dir` | artifacts | CSV / 截图落盘目录 |
 | `--headless --frames N --out P` | — | 无界面抓取 |
@@ -76,8 +83,10 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
   `TRG`（0/1 切换）、`EDGE`（R/F 切换）、`ENV`（0/1 切换）、`CAP`、`PROD 1`、`STOP`。
   另外有手敲命令行（回车发送，走 SPEC §3 的命令表）。
 - **导出 CSV / FFT / 截图 / 清屏**：右上一排。FFT 会在下方展开第二个图（Hann 窗，numpy）。
-- **日志框**：每条命令与回复（`# ...`）都打印，dry-run 也在这里显示。
-- **状态栏**：`fps / bad(CRC) / fs / ns / seq / RAW|ENV / transport`。
+- **日志框**：每条命令与回复（`# ...`）都打印，dry-run 也在这里显示；mailbox
+  模式下 `[tx] ... (queued)` 表示已入队、`[mb]` 行是后台线程的回包/失败/地址发现。
+- **状态栏**：`fps / bad(CRC) / fs / ns / seq / RAW|ENV / transport`，transport
+  会写成 `mailbox(COM13 line=0x6dfc)`；还没地址时是 `mailbox(no addresses yet)`。
 
 ### 1.4 接自己的串口 / 命令通道
 
@@ -87,22 +96,24 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 |---|---|---|
 | `dry`（默认） | 只 `[dry-run] CMD` 打印 | 接板前验证命令拼装 |
 | `serial` | 写 `CMD\n` 到同一个串口 TX | 调试 PL UART 路径 |
-| `mailbox` | 占位：打印"未实现"，返回 False（**单条命令请用 `tools\jtag_cmd.py`，见 §2.4**） | 真机正式路径 |
+| `mailbox` | 后台线程经 xsdb 写 `g_jtag_line/len/req`，GUI 不卡；回包仍从 UART 流看 | 真机正式路径 |
 
-**注意 H2**：PS UART1 收方向坏死（空跑 71,000 假字节/秒），所以板上收不到串口命令。
-正式命令走 **JTAG 邮箱** `g_jtag_line[64]/len/req`（xsdb 写内存）。邮箱 transport 需要
-S3 固件的这三个符号地址，地址定下来后只要实现一个 `send()`：
+**注意 H2**：PS UART1 收方向坏死（发 474 B 后 `STAT` 仍报 `urx=0`），所以板上收不到
+串口命令。正式命令走 **JTAG 邮箱** `g_jtag_line[64]/len/req`（xsdb 的 `mwr -force`
+在 A9 运行中就能写，req 必须最后写；实现复用 `tools\jtag_shell.py` 的
+`build_tcl()`/`mb_from_capture()`）。
 
-```python
-class MyMailbox(Transport):
-    name = "mailbox"
-    def send(self, cmd, *args):
-        line = protocol.build_command(cmd, *args)     # 已做 <=64 B / ASCII 校验
-        # 把 line.encode('ascii') 写进 g_jtag_line，置 len，再置 req
-        return True
-```
+`mailbox` 的线程边界：**GUI 线程只入队**（有界 64 条，满了返回 False 并记日志），
+一个 worker 线程独占 JtagLink 的 `start()/send()/close()`；`close()` 幂等，重复调用
+不会把 link 关两次。地址按优先级取：`--mb-line/--mb-len/--mb-req` ->
+`--mb-from-capture` -> 从 GUI 正在读的串口流里自动抓 `# MB ...`（适合"先开界面、
+后复位板子"）。一个地址都没有时 `send()` 返回 False 并在日志里说清楚怎么补，
+不会崩、也不会偷偷连 xsdb。
 
-数据方向不用改：回复照旧从 UART1 TX 出（COM13），同一个 `StreamDecoder` 解析。
+> 为什么 GUI 用一个 `GuiJtagLink` 子类而不是直接 `JtagLink`：Windows 的 COM 句柄
+> 是独占的，`SerialSource` 已经打开 COM13 收波形；`JtagLink.start()` 再 open 一次
+> 会 `Access is denied`。所以 GUI 只保留它的 xsdb 半边，回包由串口流
+> (`SerialSource -> StreamDecoder`) 显示 —— 数据方向不用改。
 
 ### 1.5 CSV 导出格式
 
@@ -326,7 +337,7 @@ H2：PS UART1 收方向坏死。串口命令只在 PL UART 路径下有意义，
 ## 5. 自检输出与期望
 
 ```powershell
-& $py tools\scope_serial.py --selftest     # 19 项，退出码 0
+& $py tools\scope_serial.py --selftest     # 39 项，退出码 0
 & $py tools\board_flash.py --selftest      # 24 项，退出码 0
 & $py tools\board_flash.py --dry --bit artifacts\fake.bit --elf artifacts\fake.elf
 & $py tools\protocol.py                    # 20 项，退出码 0
@@ -340,18 +351,28 @@ H2：PS UART1 收方向坏死。串口命令只在 PL UART 路径下有意义，
 包络 128 对且 min ≤ max、CSV 行数/表头/元数据、FFT 峰值落在 `fs/64`
 （numpy 缺失时该项 `[SKIP]`，不算失败）。
 
+mailbox 那组断言全部用假 link（**不需要 xsdb、不需要串口**）：没地址时 `send()`
+返回 False 且日志说清怎么补；3 条命令按 FIFO 到达 `link.send()`；回包/失败都
+变成事件（失败不会静默丢）；`close()` 停 worker 且 link 只关一次、可重复调用；
+地址优先级（显式 > 抓包 > banner 自动抓，跨块也能拼出来）。
+
+`gui_smoke.py` 现在跑两遍 `run_gui()`（106 项断言）：第一遍 dry-run 跑完整场景，
+第二遍 `--transport mailbox` + 假 link，验证 offscreen 窗口能建、状态栏带上
+`mailbox(COM13 line=0x...)`、旋钮命令真的经后台 worker 到 link、关窗停线程。
+
 ---
 
 ## 6. 已知未完成项
 
-1. **JTAG 邮箱 transport 只在 `jtag_cmd.py` 里落地了**：`scope_serial.py` 的
-   `MailboxTransport` 仍是占位（它要在 GUI 进程里每发一条命令都开一次 xsdb，
-   不如先把单条命令的路径跑通）。地址从 banner 抓，见 §2.4。
-2. **真板全链路未验证**：本机没有板子，`--dry` 只证明命令序列/Tcl 正确；
-   banner 等待只对假 reader 做过单测（匹配/超时/分片/大小写）。
+1. **GUI 的 mailbox 通道只在离线验证过**：`scope_serial.py` 的 `MailboxTransport`
+   会在后台线程里起一个常驻 xsdb 并写邮箱，但"GUI 点一下 -> 板子真的变"这一步
+   要上板做（见 §2.4 的邮箱命令）；离线只有假 link 的单测/冒烟覆盖。
+2. **真板全链路未验证**（本机没有板子）：xsdb `connect` 的等待、Tcl 序列、邮箱
+   时序已有 `jtag_shell.py` 的实板记录，但 GUI 进程里的 `GuiJtagLink` 是新的
+   组合（COM13 归 SerialSource、xsdb 只写内存），第一次上板请盯着日志。
 3. **触发偏移**是占位（`--trig-pos`），等固件给真值。
 4. **界面只在 offscreen 下截图验证**过（波形/游标/包络/网格/状态栏都渲染正确），
-   没在真人桌面上点过按钮；按钮回调逻辑靠 dry-run transport 单测覆盖。
+   没在真人桌面上点过按钮；按钮回调逻辑靠 dry-run 与 mailbox 假 link 两条路径覆盖。
 5. ~~`ENV` 的 256 对 vs 512 字节二义性~~ **已定稿**（§3.2）：`ns=256` / 128 对 / 512 B payload。
 
 ---

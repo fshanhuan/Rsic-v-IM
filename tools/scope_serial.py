@@ -24,18 +24,24 @@
   python tools/scope_serial.py --selftest
   python tools/scope_serial.py --sim --ns 256 --shape triangle
   python tools/scope_serial.py --port COM13 --transport serial
+  python tools/scope_serial.py --port COM13 --transport mailbox \
+         --mb-from-capture artifacts/logs/cap_20261130_011842.txt
   python tools/scope_serial.py --sim --headless --frames 200 --out artifacts/cap.csv
   python tools/scope_serial.py --headless --in artifacts/logs/cap_X.bin \
          --csv artifacts/demo/scope_gui.csv --png artifacts/demo/scope_gui.png
 """
 
 import argparse
+import collections
 import datetime
 import math
 import os
+import queue
 import random
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,6 +49,10 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import protocol  # noqa: E402  （同目录模块，纯标准库）
+# jtag_shell 顶层只 import 标准库（pyserial 在 JtagLink.start() 里才 import），
+# 所以把它放在模块顶层不会让 --selftest 依赖串口/xsdb，也复用了它的
+# mb_from_capture() 与 build_tcl()（邮箱时序只准有一份实现）。
+import jtag_shell  # noqa: E402  （同目录模块）
 
 TOOL_NAME = "scope_serial.py"
 TOOL_VER = "0.2.0"
@@ -392,34 +402,385 @@ class SerialTransport(Transport):
         return "serial(%s)" % self.source.port
 
 
-class MailboxTransport(Transport):
-    """JTAG 邮箱通道：GUI 不驱动 xsdb，只把命令**老实列出**并返回 False。
+# GUI 里命令之间留的口子：GuiJtagLink 不等串口回包（回包由 SerialSource 读），
+# 所以固件"取命令"的那几微秒没有回包帮我们隔开相邻两条命令。GUI 是人手节奏，
+# 30 ms 足够让主循环把 req 清掉再投下一条；批量脚本别走这条路（用 jtag_shell）。
+MAILBOX_PACE_S = 0.03
 
-    真机命令走 `tools/jtag_cmd.py`（它用 xsdb 写 `g_jtag_line[64]/len/req`；
-    板子启动会自己打印 `# MB line=0x... len=0x... req=0x...`，地址不必再写死）。
-    GUI 里没有 xsdb 会话，所以这里不假装发送：send() 如实返回 False。
+
+class GuiJtagLink(jtag_shell.JtagLink):
+    """JtagLink 的 xsdb 半边：**不打开 COM 口**，因为 GUI 已经占着它。
+
+    为什么不能直接用 JtagLink：Windows 的 COM 句柄是独占的（pyserial 的
+    CreateFile 共享模式 0），而 GUI 的 SerialSource 为了画波形已经打开了 COM13；
+    JtagLink.start() 再 open 一次会直接 SerialException（Access is denied），
+    一条命令都发不出去。命令回包本来就和波形混在同一条 UART TX 流里，由
+    SerialSource -> StreamDecoder 解析（model.replies），所以这里只保留
+    "写邮箱 + 等 xsdb 确认"这半边，回包让 GUI 从流里看。
+
+    维护提示：start()/send() 复用 JtagLink 的 _proc/_xsdb_reader/_exec/_tag_n
+    （jtag_shell.py 没有公开这些名字）；改那边时要一起看。
+    """
+
+    def start(self):
+        self._proc = subprocess.Popen(  # noqa: S603 - fixed local path
+            [self.xsdb_path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1,
+        )
+        threading.Thread(target=self._xsdb_reader, daemon=True).start()
+        # 和 JtagLink.start() 一样：connect 可能要起 hw_server，慢，不在这里判死，
+        # 真正的失败交给第一条命令的超时/错误行。
+        self._exec("connect", wait_ms=25000)
+        self._exec('targets -set -filter {name =~ "APU*"}', wait_ms=15000)
+
+    def send(self, cmd, quiesce_ms=jtag_shell.QUIESCE_MS,
+             max_wait_ms=jtag_shell.MAX_WAIT_MS):
+        """只写邮箱并等 xsdb 的 sentinel；不读串口，所以返回 b""。
+
+        req 必须最后写（jtag_shell.build_tcl 已保证）：固件看到 req 非 0 就立刻
+        取走并清 0，正文和长度必须已经在那儿了。
+        """
+        self._tag_n += 1
+        tag = "JCMD%d" % self._tag_n
+        seen = self._exec(
+            jtag_shell.build_tcl(cmd, self.line, self.ln, self.req, tag),
+            wait_ms=max_wait_ms)
+        bad = [ln for ln in seen if "rror" in ln]
+        if bad:
+            # xsdb 对失败的 mwr 也会继续执行后面的 puts，sentinel 照样回来；
+            # 不检查输出的话，"写失败"会被记成"发送成功"。
+            raise RuntimeError("xsdb 写邮箱失败: %s" % bad[-1].strip())
+        # 给固件主循环留出"取走本条、清掉 req"的时间，别让下一条追尾覆盖正文。
+        if MAILBOX_PACE_S > 0:
+            time.sleep(MAILBOX_PACE_S)
+        return b""
+
+
+class MailboxTransport(Transport):
+    """JTAG 邮箱命令通道：GUI 里唯一能真的改板子设置的 transport。
+
+    事实（docs/决策_PL_UART命令通道.md §8，2026-11-30 实测）：
+      * PS UART1 的 RX 引脚没有信号：往 COM13 写命令，固件一个字节都收不到
+        （发 474 B 后 STAT 仍报 urx=0），所以 SerialTransport 在真机上是空写；
+      * 固件主循环每圈读 g_jtag_req/len/line，xsdb 的 `mwr -force` 在 A9
+        **运行中**就能写这三个字；req 最后写；
+      * 三个地址在 .data 里，每次编译都搬家 -> 只能用本次上电 banner
+        （`# MB line=.. len=.. req=..`）或一份抓包文件，绝不能写死。
+
+    线程边界（为什么这样切）：
+      * GUI 线程只跑 send()：查地址、入队、立刻返回。不 import pyserial、
+        不碰 xsdb，Qt 事件循环不会被 5 s 的 xsdb connect 或 20 s 的命令等待卡住；
+      * 一个 worker 线程独占 link 的 start()/send()/close()，按 FIFO 发；
+      * close() 由 GUI 线程调用：置停止位、叫醒 worker、join，然后确保同一个
+        link 只 close 一次（重复 close() 是无害的）。
+
+    队列有界（QUEUE_MAX 条）：GUI 的命令是"人点一下"级别的，64 条足够；
+    满了 send() 返回 False 并记一条 error，而不是在 GUI 线程里阻塞等待。
+
+    link_factory 默认 jtag_shell.JtagLink（"不占串口的场合"用）；GUI 的
+    make_transport() 传 GuiJtagLink —— 因为 SerialSource 已经打开 COM13。
     """
 
     name = "mailbox"
+    QUEUE_MAX = 64
 
-    def __init__(self, xsdb=None, echo=None):
+    def __init__(self, port=None, mb_line=None, mb_len=None, mb_req=None,
+                 capture_path=None, xsdb=None, link_factory=None, echo=None,
+                 queue_max=None):
+        self.port = port
         self.xsdb = xsdb
         self.echo = echo
-        self.unsent = []
+        self._link_factory = link_factory or jtag_shell.JtagLink
+        self._lock = threading.Lock()
+        self._events = collections.deque(maxlen=128)
+        # 给 GUI 之外的调用方/测试一个直接可读的历史（GUI 自己用 drain_events()，
+        # 因为事件要"取走并显示"；这两条留着排查"最后几条到底发没发出去"）。
+        self.replies = collections.deque(maxlen=32)
+        self.errors = collections.deque(maxlen=32)
+        self._closed = False
+        self._stop = threading.Event()
+        self._q = queue.Queue(maxsize=int(queue_max or self.QUEUE_MAX))
+        self._thread = None
+        self._link = None
+        self._link_error = None
+        self._rxbuf = bytearray()
+        self._addr, self._addr_source = self._resolve(
+            mb_line, mb_len, mb_req, capture_path)
+        if self._addr_source == "partial":
+            self._event("error", None,
+                        "只给了部分 --mb-line/--mb-len/--mb-req（三个要一起给），"
+                        "先忽略；等 banner 或 --mb-from-capture")
 
+    # ---- 地址 ------------------------------------------------------------
+    @staticmethod
+    def _resolve(mb_line, mb_len, mb_req, capture_path):
+        """按优先级定地址：显式三个 -> 抓包文件 -> None（留给 banner 自动抓）。
+
+        注意和 jtag_shell.main() 的差别：那边给了 --from-capture 会**覆盖**
+        显式地址；这里按 SPEC 的优先级，显式三个齐全时先赢，连文件都不读。
+        """
+        vals = (mb_line, mb_len, mb_req)
+        if all(v is not None for v in vals):
+            return (int(mb_line), int(mb_len), int(mb_req)), "explicit"
+        if capture_path:
+            # 复用 jtag_shell 的实现：抓包里没有 banner 时它抛 SystemExit，
+            # 消息已经写清楚（"这份抓包是 v1 之前的固件？"），这里不重写一份。
+            mb = jtag_shell.mb_from_capture(capture_path)
+            return (mb["line"], mb["len"], mb["req"]), "capture"
+        if any(v is not None for v in vals):
+            return None, "partial"
+        return None, None
+
+    @property
+    def ready(self):
+        """地址齐了没有（不代表 xsdb 已经连上；链路错误单独进事件）。"""
+        with self._lock:
+            return self._addr is not None and not self._closed
+
+    def observe(self, data):
+        """从正在读的串口字节里自动抓 banner 地址（GUI 的 on_tick 每块都喂）。
+
+        为什么要这个：地址只在上电 banner 里，而用户往往**先开 GUI、后复位
+        板子**。那时命令行还没给地址，只能从 SerialSource 正在收的字节里认。
+        显式/抓包地址优先：已经定下的地址绝不会被后来的 banner 悄悄改掉。
+        """
+        if not data:
+            return
+        with self._lock:
+            if self._closed or self._addr is not None:
+                return
+            self._rxbuf.extend(data)
+            if len(self._rxbuf) > 65536:
+                # banner 是一行短文本；留最近 32 KB 就够跨块拼接，别让波形流
+                # 把内存撑爆（地址若已经滚出窗口，本来也抓不回来了）。
+                del self._rxbuf[:-32768]
+            blob = bytes(self._rxbuf)
+        # 便宜的预筛：没有 "MB" 就不必每 tick 解码 64 KB（老固件根本没这行）。
+        if b"MB" not in blob:
+            return
+        # 复用 jtag_shell 的正则：和 mb_from_capture() 必须认同一行，
+        # 不能出现"抓包能读、串口流读不出"的两套规则。
+        m = jtag_shell._BANNER_RE.search(blob.decode("utf-8", "replace"))
+        if not m:
+            return
+        addr = (int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16))
+        with self._lock:
+            if self._addr is not None or self._closed:
+                return
+            self._addr = addr
+            self._addr_source = "banner"
+            self._rxbuf.clear()
+        self._event("info", None,
+                    "从串口 banner 抓到邮箱地址 line=0x%x len=0x%x req=0x%x" % addr)
+
+    # ---- 事件（GUI 显示用）-----------------------------------------------
+    def _event(self, kind, cmd, text="", data=None):
+        ev = {"kind": kind, "cmd": cmd, "text": text, "data": data,
+              "ts": time.time()}
+        with self._lock:
+            self._events.append(ev)
+            if kind == "reply":
+                self.replies.append(ev)
+            elif kind == "error":
+                self.errors.append(ev)
+        # 没有 GUI 的调用方（echo=print）也能看到失败/地址发现，不用去翻队列。
+        if self.echo is not None and kind != "reply":
+            try:
+                self.echo("[mailbox] %s" % text)
+            except Exception:
+                pass
+        return ev
+
+    def drain_events(self):
+        """取走 worker 攒下的回复/错误（GUI 每 tick 调一次，不会阻塞）。"""
+        with self._lock:
+            out = list(self._events)
+            self._events.clear()
+        return out
+
+    @staticmethod
+    def _reply_text(data):
+        if not data:
+            return "(已写入邮箱；回包见串口流)"
+        # backslashreplace 而不是 replace：U+FFFD 在 GBK 控制台上打不出来。
+        text = data.decode("ascii", "backslashreplace").strip()
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return " | ".join(lines[:6])
+
+    # ---- GUI 线程：send() 只入队 -----------------------------------------
     def send(self, cmd, *args):
-        line = protocol.build_command(cmd, *args)
-        self.unsent.append(line)
-        msg = ("[mailbox] GUI 不驱动 xsdb，命令 %r 没有发送；真机请用 "
-               "tools/jtag_cmd.py（板子启动会打印 # MB line/len/req 地址）" % line)
-        if self.echo:
-            self.echo(msg)
-        else:
-            print(msg)
-        return False
+        try:
+            line = protocol.build_command(cmd, *args)
+        except ValueError as exc:
+            self._event("error", None, "命令不合法，未发送: %s" % exc)
+            return False
+        with self._lock:
+            closed = self._closed
+            ready = self._addr is not None
+        if closed:
+            self._event("error", line, "transport 已经 close()，命令未发送")
+            return False
+        if not ready:
+            # 不抛异常：GUI 点按钮不该弹 traceback。说清楚现在缺什么、怎么补。
+            self._event("error", line,
+                        "邮箱地址还没拿到：本次命令没有发送。请复位板子让 banner "
+                        "打出 `# MB line=.. len=.. req=..`（GUI 会从串口流里自动抓），"
+                        "或者加 --mb-line/--mb-len/--mb-req，"
+                        "或 --mb-from-capture <抓包.txt>。")
+            return False
+        if not self._ensure_worker():
+            self._event("error", line, "transport 已经 close()，命令未发送")
+            return False
+        try:
+            self._q.put_nowait(line)
+        except queue.Full:
+            self._event("error", line,
+                        "邮箱队列已满（%d 条），命令丢弃：上一条命令/链接还没回完？"
+                        % self.QUEUE_MAX)
+            return False
+        return True
+
+    def _ensure_worker(self):
+        with self._lock:
+            if self._closed:
+                return False
+            if self._thread is None:
+                t = threading.Thread(target=self._worker, name="mailbox-tx",
+                                     daemon=True)
+                self._thread = t
+                t.start()
+            return True
+
+    # ---- worker 线程：独占 link ------------------------------------------
+    def _get_link(self):
+        with self._lock:
+            if self._link is not None:
+                return self._link
+            addr = self._addr
+            if addr is None or self._closed:
+                return None
+            factory, port, xsdb = self._link_factory, self.port, self.xsdb
+        link = None
+        try:
+            # 只把 xsdb 路径传给认识它的工厂（JtagLink/GuiJtagLink）；离线测试的
+            # 假 link 通常只有 (port, line, ln, req) 四个参数。
+            if xsdb:
+                link = factory(port, addr[0], addr[1], addr[2], xsdb=xsdb)
+            else:
+                link = factory(port, addr[0], addr[1], addr[2])
+            link.start()
+        except Exception as exc:
+            msg = "%s: %s" % (type(exc).__name__, exc)
+            with self._lock:
+                self._link_error = msg
+            try:
+                if link is not None:
+                    link.close()
+            except Exception:
+                pass
+            self._event("error", None, "JTAG 链路启动失败: %s" % msg)
+            return None
+        with self._lock:
+            if self._closed:
+                ok = False
+            else:
+                self._link = link
+                self._link_error = None
+                ok = True
+        if not ok:
+            try:
+                link.close()
+            except Exception:
+                pass
+            return None
+        return link
+
+    def _take_link(self):
+        with self._lock:
+            link, self._link = self._link, None
+            return link
+
+    def _close_link_once(self):
+        """close 当前 link 一次；worker 和 close() 谁先到谁关，另一个看到 None。"""
+        link = self._take_link()
+        if link is None:
+            return
+        try:
+            link.close()
+        except Exception as exc:
+            self._event("error", None, "关闭 JTAG 链路失败: %s: %s"
+                        % (type(exc).__name__, exc))
+
+    def _worker(self):
+        try:
+            while True:
+                try:
+                    item = self._q.get(timeout=0.2)   # 有界等待，不是自旋
+                except queue.Empty:
+                    if self._stop.is_set():
+                        break
+                    continue
+                if item is None or self._stop.is_set():
+                    break
+                link = self._get_link()
+                if link is None:
+                    if not self._stop.is_set():
+                        self._event("error", item,
+                                    "JTAG 链路不可用，命令未发送（见上一条错误）")
+                        # 不要对队列里剩下的每一条再试一次 start()（xsdb connect
+                        # 一次可能 25 s）：这一批一起判失败，下次点击再重新连。
+                        while True:
+                            try:
+                                nxt = self._q.get_nowait()
+                            except queue.Empty:
+                                break
+                            if nxt is None:
+                                break
+                            self._event("error", nxt, "JTAG 链路不可用，命令未发送")
+                    continue
+                try:
+                    data = link.send(item)
+                except Exception as exc:
+                    if not self._stop.is_set():
+                        self._event("error", item,
+                                    "发送失败（命令 %s）: %s: %s"
+                                    % (item, type(exc).__name__, exc))
+                    continue
+                self._event("reply", item, self._reply_text(data or b""), data)
+        finally:
+            self._close_link_once()
+
+    def close(self):
+        """停 worker、关 link；重复调用无副作用（GUI 的 closeEvent 可能重入）。"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._stop.set()
+        try:
+            self._q.put_nowait(None)      # 叫醒 get(timeout=0.2)，别等满 200 ms
+        except queue.Full:
+            pass
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            # 不无限等：link.send() 可能正在 20 s 的命令等待里。超时后直接关
+            # link（串口/xsdb 的关闭会让 send 自己抛出来），worker 是 daemon。
+            t.join(timeout=2.0)
+        self._close_link_once()
 
     def describe(self):
-        return "jtag-mailbox（GUI 不驱动 xsdb；真机走 tools/jtag_cmd.py）"
+        with self._lock:
+            if self._closed:
+                return "mailbox(closed)"
+            addr = self._addr
+            if addr is None:
+                return "mailbox(no addresses yet)"
+            where = "%s " % self.port if self.port else ""
+            txt = "mailbox(%sline=0x%x)" % (where, addr[0])
+            if self._link_error:
+                txt += " link=FAILED"
+            return txt
 
 
 def make_transport(args, source):
@@ -430,7 +791,15 @@ def make_transport(args, source):
             raise SystemExit("--transport serial 需要同时给 --port COM13")
         return SerialTransport(source)
     if args.transport == "mailbox":
-        return MailboxTransport(xsdb=args.xsdb)
+        # GUI 里 SerialSource 已经独占 COM13，所以用 GuiJtagLink（只开 xsdb，
+        # 不再 open 串口）；回包由串口流 -> model.replies 显示。
+        return MailboxTransport(
+            port=args.port,
+            mb_line=args.mb_line, mb_len=args.mb_len, mb_req=args.mb_req,
+            capture_path=args.mb_from_capture,
+            xsdb=args.xsdb,
+            link_factory=GuiJtagLink,
+        )
     raise SystemExit("未知 transport %r" % args.transport)
 
 
@@ -1306,11 +1675,151 @@ def selftest(args=None):
     text = buf.getvalue()
     check("dry-run 打印命令", "[dry-run] RATE 2" in text and "[dry-run] EDGE F" in text,
           repr(text.strip().replace("\n", " | ")))
-    mb = MailboxTransport()
-    with redirect_stdout(io.StringIO()):
-        ok = mb.send("STOP")
-    check("mailbox 是占位通道：如实返回 False（不假发）",
-          ok is False and mb.unsent == ["STOP"])
+
+    # 9b. mailbox：真的 JTAG 邮箱通道。全部用 fake link，不碰 xsdb/串口，
+    #     这样离线就能测线程边界、地址优先级、失败可见性和 close 语义。
+    def wait_until(cond, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return cond()
+
+    def drain_until(mb, n, timeout=5.0):
+        out = []
+        deadline = time.time() + timeout
+        while len(out) < n and time.time() < deadline:
+            out.extend(mb.drain_events())
+            time.sleep(0.01)
+        out.extend(mb.drain_events())
+        return out
+
+    class FakeLink(object):
+        """和 JtagLink 同表面（start/send/close），但不碰硬件。"""
+
+        def __init__(self, port, line, ln, req, xsdb=None):
+            self.port = port
+            self.addr = (line, ln, req)
+            self.xsdb = xsdb
+            self.sent = []
+            self.calls = []
+            self.fail_on = None
+            self.started = 0
+            self.closed = 0
+
+        def start(self):
+            self.started += 1
+
+        def send(self, cmd):
+            self.calls.append(cmd)
+            if self.fail_on and self.fail_on in cmd:
+                raise TimeoutError("fake link 故意失败: %s" % cmd)
+            self.sent.append(cmd)
+            return ("# OK %s\n" % cmd).encode("ascii")
+
+        def close(self):
+            self.closed += 1
+
+    def fake_factory(fail_on=None):
+        links = []
+
+        def factory(port, line, ln, req, xsdb=None):
+            lk = FakeLink(port, line, ln, req, xsdb=xsdb)
+            lk.fail_on = fail_on
+            links.append(lk)
+            return lk
+
+        return factory, links
+
+    factory0, links0 = fake_factory()
+    mb0 = MailboxTransport(port="COM13", link_factory=factory0)
+    ok0 = mb0.send("NS", 512)
+    ev0 = mb0.drain_events()
+    check("mailbox 没地址：send 返回 False（不抛、不启动 link）",
+          ok0 is False and mb0.ready is False and not links0
+          and mb0._thread is None,
+          "describe=%r" % mb0.describe())
+    check("mailbox 没地址：describe 说 no addresses，事件说清怎么补",
+          "no addresses yet" in mb0.describe()
+          and any("banner" in e["text"] and "--mb-from-capture" in e["text"]
+                  for e in ev0),
+          " | ".join(e["text"] for e in ev0)[:100])
+    mb0.close()
+
+    factory1, links1 = fake_factory()
+    mb1 = MailboxTransport(port="COM13", mb_line=0x6DFC, mb_len=0x6DF8,
+                           mb_req=0x6DF4, link_factory=factory1)
+    queued = [mb1.send("RATE", 2), mb1.send("NS", 512), mb1.send("CH", 1)]
+    check("mailbox 地址齐了：send 立刻入队（3 条都 True）",
+          queued == [True, True, True] and "line=0x6dfc" in mb1.describe(),
+          "describe=%r" % mb1.describe())
+    got_order = wait_until(
+        lambda: links1 and links1[0].sent == ["RATE 2", "NS 512", "CH 1"])
+    check("mailbox 单 worker 按 FIFO 顺序交给 link.send()", got_order,
+          "sent=%r started=%d" % (links1[0].sent if links1 else None,
+                                  links1[0].started if links1 else -1))
+    ev1 = drain_until(mb1, 3)
+    replies1 = [e for e in ev1 if e.get("kind") == "reply"]
+    check("mailbox 回包记成事件（GUI 能显示，不是丢掉）",
+          len(replies1) == 3 and "# OK RATE 2" in replies1[0].get("text", ""),
+          "events=%d replies=%d" % (len(ev1), len(replies1)))
+
+    factory2, links2 = fake_factory(fail_on="NS")
+    mb2 = MailboxTransport(port="COM13", mb_line=0x6DFC, mb_len=0x6DF8,
+                           mb_req=0x6DF4, link_factory=factory2)
+    ok_fail = mb2.send("NS", 512)
+    wait_until(lambda: bool(links2) and links2[0].calls == ["NS 512"])
+    ev2 = drain_until(mb2, 1)
+    check("mailbox 失败链路：error 事件带原因（不静默丢命令）",
+          ok_fail is True and any(e.get("kind") == "error"
+                                  and "发送失败" in e.get("text", "") for e in ev2)
+          and not any(e.get("kind") == "reply" for e in ev2),
+          " | ".join(e.get("text", "") for e in ev2)[:100])
+    mb2.close()
+
+    mb1.close()
+    alive1 = mb1._thread is not None and mb1._thread.is_alive()
+    closed1 = links1[0].closed if links1 else -1
+    mb1.close()                       # 重复 close 必须无害（GUI closeEvent 可能重入）
+    check("mailbox close() 停 worker、link 只 close 一次（重复调用无害）",
+          (not alive1) and closed1 == 1 and links1[0].closed == 1,
+          "alive=%s closed=%d" % (alive1, links1[0].closed if links1 else -1))
+    after1 = mb1.send("STOP")
+    ev_after = mb1.drain_events()
+    check("mailbox 关闭后 send 返回 False（不再入队）",
+          after1 is False and any("close()" in e.get("text", "")
+                                  for e in ev_after),
+          " | ".join(e.get("text", "") for e in ev_after)[:80])
+
+    cap_path = os.path.join(tmpdir, "mb_capture.txt")
+    with open(cap_path, "w", encoding="utf-8") as fh:
+        fh.write("# fake capture\n"
+                 "# MB line=0x00003308 len=0x00003304 req=0x00003300\n")
+    factory3, links3 = fake_factory()
+    mb3 = MailboxTransport(port="COM13", capture_path=cap_path,
+                           link_factory=factory3)
+    check("--mb-from-capture 从抓包取地址（复用 mb_from_capture）",
+          mb3.ready and "line=0x3308" in mb3.describe(), mb3.describe())
+    factory4, links4 = fake_factory()
+    mb4 = MailboxTransport(port="COM13", mb_line=0x6DFC, mb_len=0x6DF8,
+                           mb_req=0x6DF4,
+                           capture_path=os.path.join(tmpdir, "does_not_exist.txt"),
+                           link_factory=factory4)
+    check("显式 --mb-* 优先于 --mb-from-capture（没去读文件）",
+          mb4.ready and "line=0x6dfc" in mb4.describe(), mb4.describe())
+
+    factory5, links5 = fake_factory()
+    mb5 = MailboxTransport(port="COM13", link_factory=factory5)
+    mb5.observe(b"boot: hello\r\n# MB line=0x0000")
+    partial_ready = mb5.ready
+    mb5.observe(b"3308 len=0x00003304 req=0x00003300\r\n")
+    mb5.observe(b"# MB line=0x1111 len=0x2222 req=0x3333\r\n")
+    check("串口流里的 banner 自动补地址（跨块；已定的不被覆盖）",
+          partial_ready is False and mb5.ready
+          and "line=0x3308" in mb5.describe(), mb5.describe())
+    for mb in (mb3, mb4, mb5):
+        mb.close()
 
     # 10. 模型统计：fps 有值、坏帧计数为 0
     check("fps>0 / bad=0", model.fps() >= 0 and model.bad_frames == 0,
@@ -1656,6 +2165,10 @@ def run_gui(args):
             self._log("source: %s" % source.describe())
             if isinstance(transport, DryRunTransport):
                 self._log("当前是 dry-run：命令只打印，不发到板子（--transport serial 才真发）")
+            if isinstance(transport, MailboxTransport):
+                self._log("mailbox: 命令走 JTAG 邮箱（xsdb 在后台线程），回包仍在串口流里")
+                if not transport.ready:
+                    self._log("mailbox: 地址还没拿到；复位板子出 banner，或 --mb-line/--mb-len/--mb-req，或 --mb-from-capture")
 
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self.on_tick)
@@ -1668,8 +2181,10 @@ def run_gui(args):
 
         def _send(self, cmd, *cargs):
             ok = transport.send(cmd, *cargs)
-            self._log("%s %s %s" % ("[tx]" if ok else "[tx-fail]", cmd,
-                                    " ".join(str(a) for a in cargs)))
+            # mailbox 的 True 只代表"入队"，不是"板子收到了"——日志别假装已发。
+            queued = " (queued)" if (ok and isinstance(transport, MailboxTransport)) else ""
+            self._log("%s %s %s%s" % ("[tx]" if ok else "[tx-fail]", cmd,
+                                      " ".join(str(a) for a in cargs), queued))
             return ok
 
         def _set_env_visible(self, visible):
@@ -1836,7 +2351,21 @@ def run_gui(args):
         # -- 定时拉数据 --
         def on_tick(self):
             data = source.read(65536)
+            if isinstance(transport, MailboxTransport):
+                # 用户常常先开 GUI 再复位板子：banner 的 `# MB ...` 就在这数据里。
+                transport.observe(data)
             frames = model.feed(data)
+            if isinstance(transport, MailboxTransport):
+                # worker（JTAG 线程）攒下的回复/失败，在这里搬到日志控件。
+                for ev in transport.drain_events():
+                    kind = ev.get("kind")
+                    if kind == "info":
+                        self._log("[mb] %s" % ev.get("text", ""))
+                    elif kind == "error":
+                        self._log("! mailbox: %s" % ev.get("text", ""))
+                    else:
+                        self._log("[mb] %s -> %s" % (ev.get("cmd") or "-",
+                                                     ev.get("text") or "(ok)"))
             if model.replies:
                 for line in model.replies[-3:]:
                     if line:
@@ -2123,6 +2652,7 @@ def parse_args(argv=None):
   python tools/scope_serial.py --sim
   python tools/scope_serial.py --sim --shape triangle --ns 1024 --env
   python tools/scope_serial.py --port COM13 --transport serial
+  python tools/scope_serial.py --port COM13 --transport mailbox --mb-from-capture cap.txt
   python tools/scope_serial.py --selftest
   python tools/scope_serial.py --sim --headless --frames 200
 """)
@@ -2152,8 +2682,18 @@ def parse_args(argv=None):
     cfg.add_argument("--transport", choices=("dry", "serial", "mailbox"),
                      default="dry", help="命令通道，默认 dry-run 只打印")
     cfg.add_argument("--xsdb", default=r"D:\vivado\2025.2\Vivado\bin\xsdb.bat",
-                     help="mailbox transport 记录的 xsdb 路径（GUI 不驱动 xsdb，"
-                          "真机命令走 tools/jtag_cmd.py）")
+                     help="mailbox transport 的 xsdb 路径（后台线程里只起一个常驻进程）")
+    mb = p.add_argument_group("邮箱命令通道（--transport mailbox）")
+    mb.add_argument("--mb-line", type=lambda s: int(s, 0), default=None,
+                    metavar="0xADDR", help="g_jtag_line[64] 地址（三个一起给才生效）")
+    mb.add_argument("--mb-len", type=lambda s: int(s, 0), default=None,
+                    metavar="0xADDR", help="g_jtag_len 地址")
+    mb.add_argument("--mb-req", type=lambda s: int(s, 0), default=None,
+                    metavar="0xADDR", help="g_jtag_req 地址")
+    mb.add_argument("--mb-from-capture", dest="mb_from_capture", default=None,
+                    metavar="TXT",
+                    help="从抓包 .txt 的 `# MB line=.. len=.. req=..` 取地址"
+                         "（复用 jtag_shell.mb_from_capture）")
     cfg.add_argument("--out-dir", default="artifacts", help="CSV/截图输出目录")
     cfg.add_argument("--autoquit", type=float, default=0.0,
                      help="秒数后自动关窗（自检/演示用）")

@@ -510,6 +510,15 @@ static u32 g_host_awg_present = 1U;
  * 而 PROD 2 的块模式天然是"RESET 重新武装 → 采样器填满一块"；默认 0（不改变
  * 老测试的 FIFO 语义），只有块门控那条测试会临时打开它。 */
 static u32 g_host_refill = 0U;
+/* v3.2：假模型的 GCTL.run 状态（1 = 采样器在写 FIFO）。语义照 RTL：
+ *   GCTL_STOP ⇒ 0（STOP 优先于 RUN）、GCTL_RUN ⇒ 1、GCTL.RESET **不动它**；
+ *   复位值 1（rec_mmio.sv 的 gctl_run_r 复位就是自由采样，不是 CSV 建议的 0）。
+ * 这是"STOP 之后 FIFO 再也不进新样本"这条真板行为的唯一执行点：run=0 时
+ * frame_grab() 的"排空后补帧"不补，于是没写回 RUN 的固件在 host 上拿到的
+ * 就是短帧/0 点（= 真板的 ERR 503），自测才能抓到它。
+ * ★ 例外：g_host_refill（PROD 2 块模式）补的是 blk_arm 里 RESET→RUN 之后
+ *   那一块，是测试近似，故意不跟 run 闸门走（见那个开关自己的注释）。 */
+static u32 g_host_run = 1U;
 static char g_out[4096];          /* 4 KB 自测输出捕获（只在 host 里用） */
 static u32 g_out_len;             /*   4 B */
 static u32 g_tx_bytes;            /*   4 B */
@@ -783,7 +792,9 @@ static inline u32 mmio_rd(u32 idx)
 
         if ((g_host_arm != 0U) && ((v & ADC_ST_LEVEL) == 0U)) {
             g_host_arm = 0U;
-            host_src_replay();
+            /* v3.2：run=0 ⇒ 采样器不写 FIFO，"续帧"永远不来。见 g_host_run
+             * 的注释：这条闸门就是自测能复现"STOP 之后 503"的地方。 */
+            if (g_host_run != 0U) { host_src_replay(); }
         }
         return v;
     }
@@ -889,6 +900,14 @@ static inline void mmio_wr(u32 idx, u32 v)
         }
         host_st_refresh();
     } else if (idx == IDX_GCTL) {
+        /* v3.2：GCTL 的写语义照 RTL（rec_mmio.sv：STOP 优先于 RUN；RESET 单拍、
+         * **不动 run**；复位值 run=1）。g_host_run 是假 FIFO"还有没有新样本"的
+         * 开关，执行点在 ADC_ST 的读分支（见 §3a 的状态注释）。 */
+        if ((v & GCTL_STOP) != 0U) {
+            g_host_run = 0U;
+        } else if ((v & GCTL_RUN) != 0U) {
+            g_host_run = 1U;
+        }
         /* GCTL.RESET 单拍：清 FIFO 指针/level/ovf/ADC_CNT，**不动 run**
          * （rec_mmio.sv:315-323 + xadc_sampler.sv:269-277）。 */
         if ((v & GCTL_RESET) != 0U) {
@@ -2418,6 +2437,27 @@ static void fifo_flush_stale(void)
 static u32 frame_grab(u32 want)
 {
     u32 n, st0, st1;
+
+    /* ★ v3.2：采集自愈 —— 每个取帧命令进这里都**无条件**先把 GCTL.RUN 写回去。
+     * 缺陷（真板实测两条命令即复现）：`STOP` / `PROD 0` 写 GCTL_STOP 清掉
+     *   GCTL.RUN，而一次性命令只走 adc_prepare()（只写 ADC_CTL）⇒ 采样器不再
+     *   往 FIFO 写字，之后 CAP/PRE/MEAS/FFT/BODE 全是 `ERR 503 fifo_timeout`，
+     *   直到重启（STAT 的 cnt 照涨，因为转换本身不受 run 闸门控制 —— 假象）。
+     *   开机 acq_start_clean() 只补一次 RUN，挡不住后来的 STOP。
+     * 为什么放在**这里**：CAP/PRE/PROD 走 frame_send()，MEAS/FFT/BODE 直接调
+     *   frame_grab() —— 全仓只有这一个取数入口。放在这里，以后新加的命令不可能忘。
+     * 为什么**无条件**写而不是用影子判一下：影子正是这类缺陷的来源（写 GCTL 的
+     *   有 blk_arm / acq_start_clean / CH 的 RESET / fn_prod 的 STOP|RUN /
+     *   frame_send 的 RESET，任何新路径都可能绕过影子），而每帧多一笔 AXI 写相对
+     *   8.8 ms 一帧可以忽略。GCTL_RUN 只置 run 位（RTL：STOP 优先、RESET 单拍、
+     *   不碰 blk/armed/帧状态），重写幂等 —— 块模式里这一笔正好落在 blk_arm 的
+     *   RESET→RUN 之后，顺序不变。
+     * ★ 这里**只**写 RUN，**不**写 GCTL.RESET：RESET 会每帧先把 FIFO 清空，
+     *   CAP 就恒 0 点了（见 adc_prepare 的同一条注释）。
+     * g_run 跟着写 1：这一帧之后引擎**真的**在跑，STAT 的 run=1 是诚实的；
+     * g_prod 不动 —— "引擎在跑但不出连续帧"正是 STOP 之后做过一次性命令的状态。 */
+    mmio_wr(IDX_GCTL, GCTL_RUN);
+    g_run = 1U;
 
     st0 = mmio_rd(IDX_ADC_ST);
     adc_prepare();
@@ -5556,6 +5596,72 @@ int main(void)
     hsend("STOP");
     bad += hcheck("STOP alias", strstr(g_out, "# OK STOP") != NULL);
     bad += hcheck("STOP clears", g_prod == 0U && g_run == 0U);
+
+    /* =========================================================================
+     * v3.2：采集自愈 —— STOP/`PROD 0` 之后一次性命令必须把 GCTL.RUN 写回来
+     * 真板缺陷（两次上板、确定性复现；docs/交接_上下文.md §3.4 记的"PROD 0/STOP
+     * 之后不能再 BODE/PRE"就是它的症状）：STOP 清 GCTL.RUN 之后，CAP/PRE/
+     * MEAS/FFT/BODE 只写 ADC_CTL ⇒ 采样器不再往 FIFO 写字，之后每条取帧命令
+     * 都是 ERR 503，直到重启（STAT 的 cnt 照涨 —— 转换不受 run 闸门控制，假象）。
+     * 判据钉的是"frame_grab() 是所有取帧路径的唯一入口"：CAP（走 frame_send）、
+     * MEAS（直接调 frame_grab）、PRE 1 各来一遍，每条都要求
+     *   ① 真出帧（不是 503） ② GCTL 的最后一笔是 RUN ③ 假模型的 run 状态为 1；
+     * 再连打两次 STOP 后 MEAS，证明补 RUN 是幂等的、不是一次性闩锁。
+     * 假模型：run=0 时"排空后补帧"不补（见 g_host_run），所以**没有这次修复时
+     * 四条出帧判据必然 503**（run=1 那条也会因 g_run 停在 0 而失败）—— 这就是
+     * 它们存在的意义。
+     * ====================================================================== */
+    {
+        /* ---- STOP -> CAP ---- */
+        hsend("STOP");                          /* 真板现场：GCTL.RUN 被清 0 */
+        host_fifo_fill(0U);                     /* 停写期间 FIFO 里没有新样本 */
+        host_src_fill(2048U, g_ns);             /* RUN 恢复后采样器会出的那一帧 */
+        hsend("CAP");
+        bad += hcheck("STOP->CAP: frame_grab re-asserts GCTL.RUN (real frame, not 503)",
+                      (g_last_rc == 0U)
+                      && (strncmp(g_out, "CAP ", 4) == 0)
+                      && (g_mm[IDX_GCTL] == GCTL_RUN)
+                      && (g_host_run == 1U) && (g_run == 1U));
+
+        /* ---- STOP -> MEAS（MEAS 直接调 frame_grab，不走 frame_send）---- */
+        hsend("STOP");
+        host_fifo_fill(0U);
+        host_src_fill(1500U, g_ns);
+        hsend("MEAS");
+        bad += hcheck("STOP->MEAS: frame_grab re-asserts GCTL.RUN (real frame, not 503)",
+                      (g_last_rc == 0U)
+                      && (strstr(g_out, "# MEAS min=1500 max=1500 vpp=0 mean=1500"
+                                       " cnt=256 frames=1") != NULL)
+                      && (g_mm[IDX_GCTL] == GCTL_RUN)
+                      && (g_host_run == 1U) && (g_run == 1U) && (g_prod == 0U));
+        hsend("STAT");
+        bad += hcheck("one-shot MEAS reports run=1 while prod stays 0",
+                      (strstr(g_out, " run=1") != NULL) && (g_prod == 0U));
+
+        /* ---- STOP -> PRE 1 ---- */
+        hsend("STOP");
+        host_fifo_fill(0U);
+        host_src_fill(777U, g_ns);
+        hsend("PRE 1");
+        bad += hcheck("STOP->PRE 1: frame_grab re-asserts GCTL.RUN (real frame, not 503)",
+                      (g_last_rc == 0U)
+                      && (strncmp(g_out, "CAP ", 4) == 0)
+                      && (g_mm[IDX_GCTL] == GCTL_RUN)
+                      && (g_host_run == 1U) && (g_run == 1U));
+
+        /* ---- STOP 两次 -> MEAS：补 RUN 幂等（不是"只补一次"的闩锁）---- */
+        hsend("STOP");
+        hsend("STOP");
+        host_fifo_fill(0U);
+        host_src_fill(2500U, g_ns);
+        hsend("MEAS");
+        bad += hcheck("STOP STOP->MEAS: re-assert is idempotent (real frame, not 503)",
+                      (g_last_rc == 0U)
+                      && (strstr(g_out, "# MEAS min=2500 max=2500 vpp=0 mean=2500"
+                                       " cnt=256 frames=1") != NULL)
+                      && (g_mm[IDX_GCTL] == GCTL_RUN)
+                      && (g_host_run == 1U) && (g_run == 1U) && (g_prod == 0U));
+    }
 
     /* =========================================================================
      * v2.1：PROD 2 的**块门控**（判据 #2/#21 的固件侧）

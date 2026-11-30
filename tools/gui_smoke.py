@@ -55,6 +55,13 @@
      码的真三角波。曲线点数/逐点值/峰峰值/均值必须等于**独立解码**的输入，
      标题带 seq/ns/ch，频率用 count_periods 同口径并且和抓包自己的 AWG 2000
      对得上；Y 量程必须从这一帧的数据来（两组幅度差 10 倍的帧，量程要跟着变）。
+
+2026-11-30 追加（GUI 终于能改板子设置）：
+  8. 第二遍 `run_gui(--transport mailbox)` + 假 link（没有 xsdb、没有串口）：
+     窗口照建、状态栏带上 `mailbox(COM13 line=0x3308)`（地址是从回放的
+     **真板 banner** 字节里自动抓的）、`NS` 旋钮的命令经后台 worker 到
+     `link.send()`（`[tx] ... (queued)`）、回包进入日志、关窗停 worker 且
+     link 只 close 一次。
 """
 
 import argparse
@@ -63,6 +70,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -180,6 +188,39 @@ class FixtureSource(object):
     def describe(self):
         names = ", ".join(name for name, _ in self._blobs) or "(empty)"
         return "fixture-replay(%s)" % names
+
+
+class FakeMailboxLink(object):
+    """假 JtagLink：有 start/send/close 表面，但不碰 xsdb、也不碰串口。
+
+    真 JtagLink 是"一个常驻 xsdb + 一个常驻串口读线程"；这里只记录 GUI 到底
+    把哪些命令交出来了，并像固件那样回一行 `# OK ...`，让 transport 的事件
+    通道（GUI 日志）也被真的走一遍。没有这块，mailbox 的 GUI 路径只能靠人看。
+    """
+
+    def __init__(self, port, line, ln, req, xsdb=None):
+        self.port = port
+        self.addr = (line, ln, req)
+        self.xsdb = xsdb
+        self.started = 0
+        self.closed = 0
+        self._sent = []
+        self._lock = threading.Lock()
+
+    def start(self):
+        self.started += 1
+
+    def send(self, cmd):
+        with self._lock:
+            self._sent.append(cmd)
+        return ("# OK %s\n" % cmd).encode("ascii")
+
+    def close(self):
+        self.closed += 1
+
+    def snapshot(self):
+        with self._lock:
+            return list(self._sent)
 
 
 # ---- Qt 小工具 ----------------------------------------------------------------
@@ -328,6 +369,7 @@ def run_scenario(app, ctx):
                  "找到 %d 个 QMainWindow" % len(wins)):
         return
     win = wins[0]
+    ctx["main_win"] = win          # mailbox 场景要能分辨"哪一个是第二个窗口"
 
     sh = win.sizeHint()
     check("窗口 sizeHint 非零", sh.width() > 0 and sh.height() > 0,
@@ -1011,8 +1053,81 @@ def run_scenario(app, ctx):
 
 # ---- 装配（替换三个接缝，然后照常调 run_gui） ----------------------------------
 
-def install_hooks(scope_serial, source, models, replies):
+def run_mailbox_scenario(app, ctx):
+    """第二次 run_gui：--transport mailbox + 假 link，证明 GUI 旋钮真的入队。
+
+    不碰硬件：link 是 FakeMailboxLink（没有 xsdb、没有串口）；地址也不是
+    --mb-* 给的，而是从 FixtureSource 回放的**真板 banner** 里自动抓的 ——
+    和现场"先开 GUI、后复位板子"的路径一致。
+    """
+    QtCore, QtGui, QtWidgets = ctx["QtCore"], ctx["QtGui"], ctx["QtWidgets"]
+    source = ctx["mailbox_source"]
+    fake_links = ctx["fake_links"]
+    timeout = ctx["timeout"]
+    ss = ctx["ss"]
+
+    source.resume()
+    settle(app, 0.35)
+    main_win = ctx.get("main_win")
+    wins = [w for w in app.topLevelWidgets()
+            if isinstance(w, QtWidgets.QMainWindow) and w is not main_win]
+    if not check("mailbox 场景：第二次 run_gui 建出了新窗口", bool(wins),
+                 "新增 QMainWindow=%d" % len(wins)):
+        return
+    win = wins[-1]
+    transport = win.transport
+
+    check("mailbox 场景：窗口用的是 MailboxTransport（不是 dry/serial）",
+          isinstance(transport, ss.MailboxTransport),
+          type(transport).__name__)
+
+    # 地址来自串口流里的 banner：命令行没给 --mb-*
+    got_addr = pump(app, lambda: "line=0x3308" in win.lbl_status.text(),
+                    timeout=timeout)
+    check("mailbox 场景：状态栏带 transport 名 + 自动抓到的地址",
+          got_addr and "mailbox(COM13 line=0x3308)" in win.lbl_status.text(),
+          win.lbl_status.text()[:120])
+    log0 = win.log.toPlainText()
+    check("mailbox 场景：启动时地址还没到，日志如实写 no addresses yet",
+          "mailbox(no addresses yet)" in log0,
+          " | ".join(ln for ln in log0.splitlines() if "mailbox" in ln)[:120])
+
+    # GUI 旋钮 -> 有界队列 -> 后台 worker -> link.send()
+    win.spins["NS"].setValue(512)
+    win.on_param("NS")
+    got_send = pump(app, lambda: any(l.snapshot() for l in fake_links),
+                    timeout=timeout)
+    sent = fake_links[0].snapshot() if fake_links else []
+    check("mailbox 场景：旋钮命令经 worker 到达 link（NS 512，顺序不乱）",
+          got_send and sent == ["NS 512"], "sent=%r" % (sent,))
+    check("mailbox 场景：日志写 queued（入队 != 板子已收到）",
+          "[tx] NS 512 (queued)" in win.log.toPlainText(),
+          " | ".join(ln for ln in win.log.toPlainText().splitlines()
+                     if "[tx]" in ln)[:120])
+    got_reply = pump(app, lambda: "# OK NS 512" in win.log.toPlainText(),
+                     timeout=timeout)
+    check("mailbox 场景：link 的回包进入 GUI 日志（事件通道通了）", got_reply,
+          " | ".join(ln for ln in win.log.toPlainText().splitlines()
+                     if "[mb]" in ln)[:120])
+
+    # 关窗：worker 停、link 只 close 一次
+    win.close()
+    settle(app, 0.2)
+    thread = transport._thread
+    stopped = thread is None or not thread.is_alive()
+    transport.close()                 # 再关一次：必须无害、且不会第二次 close link
+    check("mailbox 场景：关窗停 worker，link 只 close 一次（可重入）",
+          stopped and fake_links and fake_links[0].closed == 1,
+          "alive=%s links=%d closed=%s"
+          % (not stopped, len(fake_links),
+             fake_links[0].closed if fake_links else "-"))
+    check("mailbox 场景：关闭后 send 返回 False（不往死队列塞）",
+          transport.send("STOP") is False, "")
+
+
+def install_hooks(scope_serial, source, mailbox_source, models, replies, fake_links):
     real_model = scope_serial.ScopeModel
+    real_transport = scope_serial.make_transport
 
     class RecordingModel(real_model):
         """只是记下实例和回复行，行为 100% 继承产品代码。
@@ -1032,8 +1147,26 @@ def install_hooks(scope_serial, source, models, replies):
                 replies.append(raw)
             real_model._on_reply(self, ev)
 
+    def make_transport(args, src):
+        if args.transport == "mailbox":
+            def make_link(*a, **k):
+                link = FakeMailboxLink(*a, **k)
+                fake_links.append(link)
+                return link
+            # 真的 MailboxTransport（线程/队列/地址逻辑全是产品代码），只有
+            # link 被换成假的。不给 --mb-*，让地址走 banner 自动发现。
+            return scope_serial.MailboxTransport(
+                port=args.port,
+                mb_line=args.mb_line, mb_len=args.mb_len, mb_req=args.mb_req,
+                capture_path=args.mb_from_capture,
+                link_factory=make_link,
+            )
+        return real_transport(args, src)
+
     scope_serial.ScopeModel = RecordingModel
-    scope_serial.make_source = lambda args: source      # 串口换成本地抓包
+    scope_serial.make_source = lambda args: (mailbox_source
+                                             if args.transport == "mailbox" else source)
+    scope_serial.make_transport = make_transport
     # 还回**真**类：断言里造的"反例模型"不该被 RecordingModel 记进 replies/models，
     # 否则后面 last_stat_kv() 会读到测试自己灌的那条 STAT。
     return real_model
@@ -1092,34 +1225,54 @@ def main(argv=None):
     print("[info] 修复证据图 -> %s" % os.path.abspath(args.fixed_png))
 
     source = FixtureSource([FIXTURE_MAIN])
+    mailbox_source = FixtureSource([FIXTURE_MAIN])   # 第二次 run_gui 用，单独一份
     models = []
     replies = []
-    real_model = install_hooks(ss, source, models, replies)
+    fake_links = []
+    real_model = install_hooks(ss, source, mailbox_source, models, replies, fake_links)
 
-    # 用"接真板"那套参数起界面（默认 --ns 256 / --level 2048 / --fs 115740），
+    # 第一遍：用"接真板"那套参数起界面（默认 --ns 256 / --level 2048 / --fs 115740），
     # 只有数据源和命令通道被换掉：source -> 抓包回放，transport 仍是 dry-run。
+    # 第二遍：--transport mailbox + 假 link，走真的 MailboxTransport（线程/队列/
+    # banner 自动发现地址），只把 xsdb 那一半换成记录用的假 link。
     # --out-dir 指向临时目录：导出按钮会把 CSV 写到这里，别往 CWD（可能是 C:\）
     # 或仓库里丢文件。
     tmpdir = tempfile.mkdtemp(prefix="gui_smoke_")
     run_args = ss.parse_args(["--port", "COM13", "--out-dir", tmpdir])
+    mailbox_args = ss.parse_args(["--port", "COM13", "--transport", "mailbox",
+                                  "--out-dir", tmpdir])
     print("[info] run_gui(args): --port COM13 --out-dir %s"
           "（source 被换成抓包回放，transport=dry-run）" % tmpdir)
+    print("[info] run_gui(args): --port COM13 --transport mailbox"
+          "（source 被换成抓包回放，link 换成 FakeMailboxLink，不碰 xsdb/串口）")
 
     ctx = {"QtCore": QtCore, "QtGui": QtGui, "QtWidgets": QtWidgets,
-           "source": source, "models": models, "replies": replies, "ss": ss,
+           "source": source, "mailbox_source": mailbox_source,
+           "models": models, "replies": replies, "ss": ss,
+           "fake_links": fake_links, "main_win": None,
            "ModelCls": real_model,
            "png": os.path.abspath(args.png),
            "fixed_png": os.path.abspath(args.fixed_png),
            "timeout": args.timeout, "final": None, "fixed": None}
 
     class SmokeApp(QtWidgets.QApplication):
-        """把 exec_ 换成"跑断言再返回 0"，这样 run_gui() 不会真的进事件循环。"""
+        """把 exec_ 换成"跑断言再返回 0"，这样 run_gui() 不会真的进事件循环。
 
+        scenario 在两次 run_gui 之间切换：第一遍是完整的 dry-run 场景，第二遍
+        是 mailbox 场景。用同一个 QApplication 是因为 Qt 不允许一个进程里建
+        两个；两次 run_gui 各自新建自己的 ScopeWindow。
+        """
+
+        scenario = "main"
         scenario_error = None
 
         def exec_(self):
+            self.scenario_error = None
             try:
-                run_scenario(self, ctx)
+                if self.scenario == "mailbox":
+                    run_mailbox_scenario(self, ctx)
+                else:
+                    run_scenario(self, ctx)
             except Exception:
                 self.scenario_error = traceback.format_exc()
                 check("断言脚本本身没有抛异常", False, "见下面的 traceback")
@@ -1130,7 +1283,15 @@ def main(argv=None):
     app = SmokeApp(sys.argv[:1])
     rc = ss.run_gui(run_args)
     if app.scenario_error:
-        print("\n---- traceback ----\n%s" % app.scenario_error)
+        print("\n---- traceback (main) ----\n%s" % app.scenario_error)
+    else:
+        app.scenario = "mailbox"
+        rc2 = ss.run_gui(mailbox_args)
+        if app.scenario_error:
+            print("\n---- traceback (mailbox) ----\n%s" % app.scenario_error)
+        if rc2 != 0:
+            print("== gui_smoke: FAIL (mailbox run_gui 返回 %d) ==" % rc2)
+            rc = rc2
 
     # ---- 汇总 --------------------------------------------------------------
     final = ctx.get("final") or {}
