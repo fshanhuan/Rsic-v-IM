@@ -55,37 +55,41 @@ module rv_zip #(
     // 与 xadc_sampler 的 FIFO_AW 一致（1024 深）。idx26/27 的地址域就是 [9:0]。
     parameter int FIFO_AW = 10
 ) (
-    input  logic               clk,
-    input  logic               rst,
+    /* ★ 端口一律 `input wire` / `output logic`（与 rv_bridge.sv 逐字同风格）。
+     *   不能写 `input logic`：本文件顶端有 `default_nettype none`，Vivado 会报
+     *   [Synth 8-6735] "net type must be explicitly specified for 'clk'" —— 2026-12-01
+     *   第一次 W7 构建就是死在这一条上（iverilog 不报，Vivado 才报）。 */
+    input  wire                clk,
+    input  wire                rst,
 
     /* ---- 读口：idx 来自 board_top_ps_rec 的"PS 优先"两主 mux（与 u_rv 同源）----
      * 读没有选通（与 rec_mmio/rv_bridge 一样是组合地址译码）。 */
-    input  logic [5:0]         rd_idx,
+    input  wire  [5:0]         rd_idx,
     output logic [31:0]        rd_data,
 
     /* ---- 软核**专用**读口（★ 2026-12-01 修并发抢读，见下面 rd_view 的注释）----
      * board_top_ps_rec 用它直接覆盖 ext_rdata，所以软核轮询 idx32/读 tap 时
      * 不会被"PS 正在发事务"那一拍抢走 idx。 */
-    input  logic [5:0]         cpu_rd_idx,
+    input  wire  [5:0]         cpu_rd_idx,
     output logic [31:0]        cpu_rd_data,
 
     /* ---- PS 写口（AXI-Lite 桥给的单拍 we + 原始地址/数据）---- */
-    input  logic               ps_we,
-    input  logic [5:0]         ps_idx,
-    input  logic [31:0]        ps_wdata,
+    input  wire                ps_we,
+    input  wire  [5:0]         ps_idx,
+    input  wire  [31:0]        ps_wdata,
 
     /* ---- 软核写口（board_top 的 EXT_MMIO 扩展写口；只认 26..33）---- */
-    input  logic               cpu_we,
-    input  logic [5:0]         cpu_idx,
-    input  logic [31:0]        cpu_wdata,
+    input  wire                cpu_we,
+    input  wire  [5:0]         cpu_idx,
+    input  wire  [31:0]        cpu_wdata,
 
     /* ---- 采样器抽头（xadc_sampler 的 FIFO 写侧 + 顶层已有信号）---- */
-    input  logic               fifo_wr,     // = do_wr：本拍真的写进 FIFO
-    input  logic [FIFO_AW-1:0] fifo_waddr,  // = wp：FIFO 写指针（也是 tap 写地址低半）
-    input  logic [15:0]        fifo_wdata,  // = rx：本次转换结果（16 位，左对齐 12 位）
-    input  logic               adc_full,    // = FIFO full（上升沿 = 一整帧到齐）
-    input  logic               acq_reset,   // = GCTL.RESET 单拍
-    input  logic [31:0]        sample_cnt   // = ADC_CNT（冻结时把 [15:0] 记进 tap_seq）
+    input  wire                fifo_wr,     // = do_wr：本拍真的写进 FIFO
+    input  wire  [FIFO_AW-1:0] fifo_waddr,  // = wp：FIFO 写指针（也是 tap 写地址低半）
+    input  wire  [15:0]        fifo_wdata,  // = rx：本次转换结果（16 位，左对齐 12 位）
+    input  wire                adc_full,    // = FIFO full（上升沿 = 一整帧到齐）
+    input  wire                acq_reset,   // = GCTL.RESET 单拍
+    input  wire  [31:0]        sample_cnt   // = ADC_CNT（冻结时把 [15:0] 记进 tap_seq）
 );
 
     localparam int RES_AW    = 10;                    // 结果区 1024×32
