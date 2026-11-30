@@ -191,20 +191,25 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 ## 当前状态
 
-**v0.2.0** —— 第二轮功能集（AWG / FFT / BODE / MEAS / RVLOAD / FEATX + 软核桥）已在
-EES-331 真板上跑通：**22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3
-契约黑名单（永远不做），`#15 幅频滚降` 在本硬件上物理不成立。额外三条不变量
-`#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-交付报告见 [`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)。
+**v0.3.2** —— 一条能用的示波器产品线：采样/触发/测量/FFT/扫频/波形发生器 + 上位机可调参，
+在三通道与两条串口上都有真板证据。**产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**。
 
-- 固件 **21 条命令**（16 原有 + `MEAS` + `FFT` + `BODE` + `RVLOAD` + `FEATX`），
-  host 自测 **223 项** PASS
-- 位流 `artifacts/core_e4/soc_min_wrapper.bit`，4,045,691 B，
-  WNS 2.324 / WHS 0.028 / 0 failing
-- 门禁：`scripts/offline_gate.ps1` **21 项**、`diag/test_raw_replay.py` 32 项、
-  `tools/gui_smoke.py` 67 项
-- **已上板验证**：`fshw == fclk/312`（实测 `fclk=36,324,338`、`fshw=116,424`）、
-  触发/RATE/NS/ENV/PRE、DAC 13 根引脚、`PROD 2` 块门控、软核桥都有真板抓包
-- 已知缺口：PS UART1 的 RX 仍不可用（SPEC H2），命令只能 boot-script 预置；
-  三通道扫描 `{AD11, AD10, AD2}` 现在只开 AD11
-- 路线图：交互式命令通道 / 三通道对齐 / SD 卡记录 / 自启动镜像
+- **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
+  `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
+  额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
+- 位流 `artifacts/core_e5/.../impl_1/soc_min_wrapper.bit`，4,045,691 B，
+  **WNS 3.817 / WHS 0.029 / 0 failing，DRC 0 Errors**
+- 固件 **21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
+  host 自测 **269 项** PASS、ARM **0 warning**
+- 门禁 `scripts\offline_gate.ps1` **27 项**、`diag/test_raw_replay.py` 32 项、
+  `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项
+- 真板夹具 **9 份**（8 份 boot-script + 1 份**交互式** `live_20261130_104518`，18 PASS / 0 FAIL）
+- **已上板验证**：`fshw == fclk/312`（实测 `fclk≈36.324 MHz`、`fshw≈116,434`）、
+  两点定标 4/873/1743/3130、三通道切换与回读（`rb41=0x21A0 rb49=0x0C04`）、
+  第二条串口（PS UART0→EMIO→A16/A17）、`PROD 0/STOP` 之后取帧自愈、`BODE 12` 出 12 个频点
+- 命令通道的现实：**PS UART1 的 RX 在这块板上没有信号**（发 474 字节后 `urx` 仍为 0），
+  所以改设置走 **JTAG 邮箱**（`tools/jtag_shell.py`、`tools/live_capture.py`、
+  `scope_serial.py --transport mailbox`）；PL UART（A16/A17）已实现，**外部 dongle 线测未做**
+- 已知缺口（都需要动硬件，见产品报告 §6.1）：AD10/AD2 外部未接线、`#15` 需要抗混叠低通、
+  B17/B15 未单独量线、CP2103 不枚举、CI 尚未在 GitHub 上真跑
+
