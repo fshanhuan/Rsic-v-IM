@@ -184,7 +184,13 @@ static u32 g_trg_en;    /* 4 B  触发开关 */
 static u32 g_trg_edge;  /* 4 B  边沿：0=上升 1=下降 */
 static u32 g_run;       /* 4 B  运行标志（STAT 的 run=） */
 static u32 g_env_on;    /* 4 B  预览包络（ENV） */
-static u32 g_fmt;       /* 4 B  输出档：0=CSV 1=二进制（FMT） */
+static u32 g_fmt;       /* 4 B  请求的输出档：0=CSV 1=二进制 2=12bit 3=RVZ（FMT） */
+/* ★ v3.3（W1）：**实际发出去**的那一档 —— STAT 的 fmt= 打的就是它。
+ * 为什么不能直接用 g_fmt：FMT 3 在没有 RVZ 流（老位流 / rvz != ok / NS != 1024）
+ * 时必须回落到 FMT 2（协议 §3.7），这个"回落"必须在 STAT 里看得见；同理包络帧
+ * （ENV 1）永远走 LE16 老路（= FMT 1 语义）。只在 frame_send() 里更新，
+ * FMT/ENV 命令自己也同步一次（"设了但还没发帧"时 fmt= 立刻反映请求档）。 */
+static u32 g_fmt_eff;   /* 4 B  最近一次真正发出去的帧的档（0..3） */
 static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控（v2.1 起 2 还开块门控） */
 
 /* --- 1.4b v2.1：块门控影子（idx38.bit3 = ADC_CTL blk）---------------------
@@ -1714,8 +1720,8 @@ static void uart_init_port(u32 base, int want_rx)
     /* 两个复位位先脉冲一次（自清）。位号依据见 scope_v1.h §9b（UG585 Table 19-4）。 */
     uart_reg_wr(base, UART_CR_OFST,      UART_CR_RXRST | UART_CR_TXRST);
     uart_reg_wr(base, UART_MR_OFST,      UART_MR_8N1);          /* 8N1，无校验 */
-    uart_reg_wr(base, UART_BAUDDIV_OFST, SCOPE_UART_CD);        /* CD = 6 */
-    uart_reg_wr(base, UART_BAUDGEN_OFST, SCOPE_UART_BAUDGEN);   /* BAUDGEN = 124 */
+    uart_reg_wr(base, UART_BAUDDIV_OFST, SCOPE_UART_CD);        /* CD（缺省 6） */
+    uart_reg_wr(base, UART_BAUDGEN_OFST, SCOPE_UART_BAUDGEN);   /* BAUDGEN：115200⇒124 / 1.6M⇒8 */
     /* 先清掉 BootROM/ps7_init 可能留下的接收错误位（ISR 是 W1C）：urxe/puxe 只统计
      * 本固件打开 RX 之后真正发生的事件，而不是上电前的残值。 */
     uart_reg_wr(base, UART_ISR_OFST, UART_ISR_OVER | UART_ISR_FRAMING);
@@ -3131,6 +3137,65 @@ static void env_build(const u16 *s, u32 n)
     }
 }
 
+/* =============================================================================
+ * 10-W1b. ★ v3.3（W1 链路）：FMT 2 / FMT 3 的帧体（两个新档，见协议 §3.6/§3.7）
+ * -----------------------------------------------------------------------------
+ * 两个函数都**只换 payload 的编码**，帧头/帧尾一个字节都不动（bin_begin/bin_end
+ * 原样复用）：A5 5A | ver | seq | ns | ch | flags | payload | crc16。
+ *   · ns 字段仍是**样本数**（1024）—— 不是字节数，不是压缩流字数；
+ *   · CRC16 仍覆盖 ver..payload 末尾（tx_byte_crc 累加 g_crc）；
+ *   · flags 只多一个位（bit3 = PACK12 / bit4 = RVZ），TRIG/OVF 照旧；
+ *   · g_samples/g_frames 的口径与 FMT 1 完全一致（"这一帧发了 n 个样本"）。
+ * ========================================================================== */
+
+/* FMT 2：n 个 12 位样本按 **LSB-first** 紧打包（无差分、无 RLE，先保证简单可逆）。
+ * 位流 = v0 | v1<<12 | v2<<24 | ...，再按字节小端切开 ⇒ 1024 点时正好 1536 B。
+ * ★ 与 RVZ 的区别：这一档**不需要 W7 位流**，core_e5 上也能用（协议 §3.6）；
+ *   压缩率是固定的 1.5 B/样本（2048 → 1536），好处是零依赖、解码是纯移位。 */
+static void frame_bin_pack12(u32 n, u8 flags)
+{
+    u32 i, acc = 0U, nbits = 0U;
+
+    bin_begin(n, flags | SCOPE_FLAG_PACK12);
+    for (i = 0U; i < n; i++) {
+        acc |= ((u32)g_samp[i] & SCOPE_ADC_MASK) << nbits;
+        nbits += 12U;
+        while (nbits >= 8U) {
+            tx_byte_crc((u8)(acc & 0xFFU));
+            acc >>= 8;
+            nbits -= 8U;
+        }
+    }
+    if (nbits != 0U) { tx_byte_crc((u8)(acc & 0xFFU)); }   /* 12 位倍数时这条不执行 */
+    bin_end();
+    g_samples += n;
+    g_frames++;
+}
+
+/* FMT 3：直接把 W7 软核已经算好的 RVZ-v1 压缩流当 payload 发出去（协议 §3.7）。
+ * payload = g_rvz_words 的前 4*len 字节，**逐字节原样**（ARM 小端，u32 数组的
+ * 内存字节序 == 协议 §4.2 的字节流 —— 这也是 rvz_fetch 敢把它直接喂 CRC32 的理由）。
+ * ★ 前置条件由 frame_send() 保证：g_fmt == 3、本帧 rvz=ok、len != 0、ns == 1024。
+ *   函数自己再守一次 len 的上界（越界就只能按 0 字节发，绝不能读穿数组）。
+ * ★ SCOPE_RVZIP_EN=0 的构建里连 g_rvz_words 都不存在 ⇒ 这个函数整段不编进去
+ *   （那些构建上 FMT 3 只可能回落到 FMT 2）。 */
+#if SCOPE_RVZIP_EN
+static void frame_bin_rvz(u32 n, u8 flags)
+{
+    u32 i, nbytes;
+    const u8 *p = (const u8 *)g_rvz_words;
+
+    if ((g_rvz_words_n == 0U) || (g_rvz_words_n > RV_ZIP_MAX_WORDS)) { nbytes = 0U; }
+    else { nbytes = g_rvz_words_n * 4U; }
+
+    bin_begin(n, flags | SCOPE_FLAG_RVZ);
+    for (i = 0U; i < nbytes; i++) { tx_byte_crc(p[i]); }
+    bin_end();
+    g_samples += n;
+    g_frames++;
+}
+#endif /* SCOPE_RVZIP_EN */
+
 /* 取一帧并按当前档发出去。trig_only=1 时只发"触发帧"（PROD 2 用）。
  * 返回 0 = 已发（或按触发门控刻意跳过），<0 = 错误码的相反数。 */
 static int frame_send(int trig_only)
@@ -3171,12 +3236,34 @@ static int frame_send(int trig_only)
     b0 = g_tx_bytes_all;
 
     if (g_env_on != 0U) {
+        /* 包络帧只有 LE16 一种宽度（协议 §3.2）：FMT 2/3 在 ENV 1 下一律按 FMT 1
+         * 的二进制包络发（不是 CSV），**g_fmt_eff 记 1** —— STAT 的 fmt= 会把这次
+         * 回落如实报出来（判据要看的是"这一帧到底按哪档编的"，不是"请求过什么"）。 */
         env_build(g_samp, n);
-        if (g_fmt != 0U) { frame_bin_env(SCOPE_ENV_PAIRS, flags); }
-        else             { frame_csv_env(SCOPE_ENV_PAIRS); }
+        if (g_fmt != 0U) { g_fmt_eff = 1U; frame_bin_env(SCOPE_ENV_PAIRS, flags); }
+        else             { g_fmt_eff = 0U; frame_csv_env(SCOPE_ENV_PAIRS); }
+    } else if (g_fmt >= 2U) {
+        /* v3.3（W1）：新两档。FMT 3 的**唯一**条件 = 这一帧 rvz=ok（软核压出来的流
+         * 已经与 ARM 手里的 g_samp 逐点比对过）+ len 非 0 + ns 正好 1024（规格 §3.2
+         * 的前提）。任一不成立就回落到 FMT 2 —— 老位流 / 软核没载 zip 镜像 / 短帧 /
+         * NS != 1024 全部走这条，**永远不会发一个空 payload 的 RVZ 帧**。 */
+#if SCOPE_RVZIP_EN
+        if ((g_fmt == 3U) && (g_rvz_state == (u8)RVZ_ST_OK)
+            && (g_rvz_words_n != 0U) && (n == RV_ZIP_NS_REQUIRED)) {
+            g_fmt_eff = 3U;
+            frame_bin_rvz(n, flags);
+        } else
+#endif
+        {
+            g_fmt_eff = 2U;
+            frame_bin_pack12(n, flags);
+        }
+    } else if (g_fmt == 1U) {
+        g_fmt_eff = 1U;
+        frame_bin_samples(n, flags);
     } else {
-        if (g_fmt != 0U) { frame_bin_samples(n, flags); }
-        else             { frame_csv_samples(n); }
+        g_fmt_eff = 0U;
+        frame_csv_samples(n);
     }
 
     frame_note_tx(t0, g_tx_bytes_all - b0);
@@ -3814,7 +3901,10 @@ static int fn_stat(int argc, char **argv)
     uart_puts(" env=");
     uart_put_u32(g_env_on);
     uart_puts(" fmt=");
-    uart_put_u32(g_fmt);
+    /* ★ v3.3（W1）：打 **g_fmt_eff**（最近一帧实际用的档），不是请求档 g_fmt。
+     * 这样"FMT 3 但本帧没有压缩流 ⇒ 回落 FMT 2"在 STAT 里直接看得见；
+     * 0/1 两档下 g_fmt_eff 恒等于 g_fmt，老判据/老夹具一个数都不变。 */
+    uart_put_u32(g_fmt_eff);
     if (fs_meas_bad() != 0) { uart_puts(" fsbad=1"); }
     uart_puts(" dbg=");
     uart_put_hex(st);
@@ -3957,18 +4047,30 @@ static int fn_ns(int argc, char **argv)
 }
 
 /* -------------------------------- 11.5 ENV / FMT ------------------------- */
+/* FMT <0..3> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
+ * 仍是 21 条 + 3 别名 —— 见 docs/协议_v1.md §2.4）。
+ * ★ v3.3（W1）：FMT 的参数域从 0|1 扩到 0..3，**0/1 的语义一个字都没变**：
+ *     0 = CSV 档          1 = 二进制 LE16（老档，逐点 2 B）
+ *     2 = 二进制 12 bit 打包（1.5 B/样本，无依赖，老位流也能用）
+ *     3 = RVZ-v1 压缩流（需要 W7 位流 + 本帧 rvz=ok；否则自动回落 2）
+ *   ENV 仍然只收 0|1（"包络"是正交开关，不是格式档；ENV 1 时 FMT 2/3 按 FMT 1
+ *   的二进制包络发，见 frame_send 的注释）。
+ * ★ g_fmt 是**请求**，g_fmt_eff 是**实际发出**的那一档（STAT 的 fmt= 打 eff：
+ *   回落要在 STAT 里看得见 —— 这是 W1 任务书的要求）。 */
 static int fn_env(int argc, char **argv)
 {
-    u32 v;
+    u32 v, vmax;
     int is_fmt = str_eq(argv[0], "FMT");
 
-    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > 1U)) {
-        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0|1)" : "bad_arg (ENV 0|1)");
+    vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 1U;
+    if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > vmax)) {
+        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..3)" : "bad_arg (ENV 0|1)");
         return ERR_BAD_ARG;
     }
 
     if (is_fmt != 0) {
-        g_fmt = v;                     /* 0 = CSV 档，1 = 二进制档 */
+        g_fmt     = v;                 /* 请求档（0=CSV 1=LE16 2=12bit 3=RVZ） */
+        g_fmt_eff = v;                 /* 还没发帧时先如实显示请求档 */
         ok_begin();
         uart_puts("FMT ");
         uart_put_u32(v);
@@ -5797,6 +5899,7 @@ static void state_defaults(void)
     g_run    = 1U;
     g_env_on = 0U;
     g_fmt    = 0U;                 /* 默认 CSV 档：一上电 PC 端就能看懂 */
+    g_fmt_eff = 0U;                /* 实际档与请求档同源起步（v3.3 / W1） */
     g_prod   = 0U;
     /* v2.0 的观察量：全部只写软件影子，**不碰 MMIO**（banner 还在前面）。
      * ALM_CTL 缺省 = en=1 + margin=64 码；真正的 idx20 写在 main 里 banner 之后。 */
@@ -6156,7 +6259,12 @@ int main(void)
          *   sr      bit3(0x08) 应为 1 = TXEMPTY；
          *   uartclk 应为 0x00001003（bit0 CLKACT0 + bit1 CLKACT1）；
          *   aper    应为 0x017C000D（bit20 UART0 + bit21 UART1）。 */
-        uart_puts("# UART0 emio ok baud=115200 rx=A16 tx=A17 sr=");
+        uart_puts("# UART0 emio ok baud=");
+        /* ★ v3.3（W1）：不再写死 115200 —— 1.6 M 构建（SCOPE_UART_FAST_BAUD=1）
+         * 下这一行必须跟着变，否则现场按 banner 建链会读到一堆乱码还以为板子坏了。
+         * 缺省构建打出来仍是 "baud=115200"，与历史抓包逐字节一致。 */
+        uart_put_u32(SCOPE_UART_BAUD);
+        uart_puts(" rx=A16 tx=A17 sr=");
         uart_put_hex(g_uart0_sr);
         uart_puts(" uartclk=");
         uart_put_hex(PS_RD(SLCR_BASE + UART_CLK_CTRL_OFST));
@@ -6428,6 +6536,65 @@ int main(void)
         bad += hcheck("CRC16 matches", (crc & 0xFFU) == (u8)g_out[(SCOPE_PKT_OVERHEAD + 1024U) - 2U]
                                     && ((crc >> 8) & 0xFFU) == (u8)g_out[(SCOPE_PKT_OVERHEAD + 1024U) - 1U]);
     }
+
+    /* =========================================================================
+     * v3.3（W1 链路）：FMT 2 = 12 bit 打包（1.5 B/样本）—— **不依赖 W7**
+     * 放在主线（不在 SCOPE_RVZIP_EN 里）就是要证明"core_e5 那种没有软核压缩
+     * 的位流上它也照常工作"。四条锁：
+     *   ① 帧长 = 13 + 1536（ns=1024、ENV 0）；
+     *   ② flags.bit3(PACK12)=1、bit4(RVZ)=0、ns 字段仍是 1024（不是字节数）；
+     *   ③ payload 按 LSB-first 解回来逐点等于刚发出去的 g_samp；
+     *   ④ CRC16 仍覆盖 ver..payload 末尾（帧尾两字节自洽）。
+     * 另外两条钉参数域：FMT 4 / ENV 2 都必须 400（FMT 扩到 0..3，ENV 仍 0|1）。
+     * ====================================================================== */
+    hsend("NS 1024");
+    hsend("ENV 0");
+    hsend("FMT 2");
+    bad += hcheck("W1 FMT 2 accepted", strstr(g_out, "# OK FMT 2") != NULL);
+    host_fifo_fill(1024U);
+    hsend("CAP");
+    {
+        u32 i, k, rr, okpack = 1U;
+        u16 crc2 = SCOPE_CRC_INIT;
+        u32 nsfield = (u32)((u8)g_out[7]) | ((u32)((u8)g_out[8]) << 8);
+        u8  f2 = (u8)g_out[10];
+
+        bad += hcheck("W1 FMT2 frame len = 13 + 1536 (1.5 B/sample)",
+                      g_tx_bytes == (SCOPE_PKT_OVERHEAD + 1536U));
+        bad += hcheck("W1 FMT2 flags: PACK12=1 RVZ=0, ns field still 1024",
+                      ((f2 & SCOPE_FLAG_PACK12) != 0U)
+                      && ((f2 & SCOPE_FLAG_RVZ) == 0U) && (nsfield == 1024U));
+        for (i = 0U; (i < 1024U) && (okpack != 0U); i++) {
+            rr = 0U;
+            for (k = 0U; k < 12U; k++) {
+                u32 bp = (i * 12U) + k;
+                if ((((u32)(u8)g_out[11U + (bp >> 3)]) >> (bp & 7U)) & 1U) {
+                    rr |= (1U << k);
+                }
+            }
+            if ((u16)rr != (u16)(g_samp[i] & SCOPE_ADC_MASK)) { okpack = 0U; }
+        }
+        bad += hcheck("W1 FMT2 payload LSB-first == the 1024 samples sent",
+                      okpack != 0U);
+        for (i = 2U; i < (g_tx_bytes - 2U); i++) { crc2 = crc16_update(crc2, (u8)g_out[i]); }
+        bad += hcheck("W1 FMT2 CRC16 covers ver..payload (frame tail self-consistent)",
+                      ((crc2 & 0xFFU) == (u8)g_out[g_tx_bytes - 2U])
+                      && (((crc2 >> 8) & 0xFFU) == (u8)g_out[g_tx_bytes - 1U]));
+    }
+    {
+        u32 fv = 0U;
+
+        hsend("STAT");
+        bad += hcheck("W1 STAT fmt= reports the format actually sent (2)",
+                      hfield(" fmt=", &fv) == 0 && fv == 2U);
+    }
+    hsend("FMT 4");
+    bad += hcheck("W1 FMT 4 rejected (domain is 0..3)", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("ENV 2");
+    bad += hcheck("W1 ENV 2 still rejected (domain stays 0|1)",
+                  g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("FMT 1");
+    hsend("NS 512");                     /* 还原成下一段假设的 512 点 */
 
     /* PRE 3：应连发 3 帧 CSV（先把 FIFO 灌满、帧长降到 256 才够 3 帧） */
     hsend("FMT 0");
@@ -7850,6 +8017,40 @@ int main(void)
                           && (strstr(g_out, needle) != NULL));
         }
 
+        /* ---- (1b) ★ v3.3（W1 链路）：FMT 3 = 直接把 RVZ 流发出去（协议 §3.7）----
+         * 三条锁：
+         *   ① 帧长 = 13 + 4*len（len = 上面 STAT 刚报的 rvzn）；
+         *   ② flags.bit4(RVZ)=1、bit3(PACK12)=0、ns 字段仍是 **1024**（样本数）；
+         *   ③ payload 与 g_rvz_words 的前 4*len 字节**逐字节相同** —— 即 ARM 把
+         *      软核算出来的那条流原样转发，没有重新编码/重排一次。
+         * 再钉一条 STAT：这一帧之后 fmt= 必须立刻变 3（请求档 == 实际档）。 */
+        hsend("FMT 3");
+        bad += hcheck("W1 FMT 3 accepted", strstr(g_out, "# OK FMT 3") != NULL);
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        {
+            u32 i, okpay = 1U, nsfield, wantlen;
+            u8 f3 = (u8)g_out[10];
+
+            wantlen = 4U * g_rvz_words_n;
+            nsfield = (u32)((u8)g_out[7]) | ((u32)((u8)g_out[8]) << 8);
+            bad += hcheck("W1 FMT3 frame len = 13 + 4*len (RVZ payload)",
+                          (g_rvz_words_n > 0U)
+                          && (g_tx_bytes == (SCOPE_PKT_OVERHEAD + wantlen)));
+            bad += hcheck("W1 FMT3 flags: RVZ=1 PACK12=0, ns field still 1024",
+                          ((f3 & SCOPE_FLAG_RVZ) != 0U)
+                          && ((f3 & SCOPE_FLAG_PACK12) == 0U) && (nsfield == 1024U));
+            for (i = 0U; i < wantlen; i++) {
+                if ((u8)g_out[11U + i] != ((const u8 *)g_rvz_words)[i]) { okpay = 0U; }
+            }
+            bad += hcheck("W1 FMT3 payload == softcore RVZ stream (byte for byte)",
+                          (wantlen != 0U) && (okpay != 0U));
+        }
+        hsend("STAT");
+        bad += hcheck("W1 STAT fmt=3 after a real RVZ frame",
+                      (hfield(" fmt=", &v2) == 0) && (v2 == 3U));
+        hsend("FMT 0");
+
         /* ---- (2) 三种失败注入 ---- */
         g_host_zip_badcrc = 1U;
         host_fifo_fill(1024U);
@@ -7985,6 +8186,26 @@ int main(void)
                       && (strstr(g_out, " rvzf=0") != NULL));
         bad += hcheck("W7 old bitstream: idx26..33 read exactly once (the idx33 probe)",
                       (g_host_zip_ops - ops0) == 1U);
+        /* ★ v3.3（W1）：**FMT 3 在没有压缩流时必须回落 FMT 2**（协议 §3.7）。
+         * 这里就是"老位流（idx33=0）"这个最常用的现场：用户敲了 FMT 3，位流没有
+         * W7 ⇒ 不能发空 payload，也不能假装成功；发 FMT 2（1536 B）并让 STAT 的
+         * fmt= 报 2。判据逐位看 flags 与帧长，不看字符串。 */
+        hsend("FMT 3");
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        {
+            u32 fv2 = 0U;
+            u8 f2b = (u8)g_out[10];
+
+            bad += hcheck("W1 FMT3 without W7 falls back to FMT2 (bit3 set, 1536 B)",
+                          ((f2b & SCOPE_FLAG_PACK12) != 0U)
+                          && ((f2b & SCOPE_FLAG_RVZ) == 0U)
+                          && (g_tx_bytes == (SCOPE_PKT_OVERHEAD + 1536U)));
+            hsend("STAT");
+            bad += hcheck("W1 STAT fmt=2 after the FMT3->FMT2 fallback",
+                          (hfield(" fmt=", &fv2) == 0) && (fv2 == 2U));
+        }
+        hsend("FMT 0");
         g_host_zip_ver = RV_ZIP_VER_MAGIC;
         host_rvz_forget();
 

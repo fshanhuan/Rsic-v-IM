@@ -59,7 +59,7 @@ module tb_rv_zip_prog;
 
     /* ---------------- board_top：EXT_MMIO=1，IROM 里跑 prog_zip.hex ---------- */
     logic        ext_we;
-    logic [5:0]  ext_idx;
+    logic [6:0]  ext_idx;
     logic [31:0] ext_wdata, ext_rdata;
 
     logic        cpu_hold;
@@ -68,9 +68,9 @@ module tb_rv_zip_prog;
     logic [31:0] rv_rd_data;
 
     logic        ps_we, ps_rd;
-    logic [5:0]  ps_idx;
+    logic [6:0]  ps_idx;
     logic [31:0] ps_wdata;
-    wire  [5:0]  rd_idx = ps_rd ? ps_idx : ext_idx;
+    wire  [6:0]  rd_idx = ps_rd ? ps_idx : ext_idx;
 
     board_top #(
         .IROM_WORDS   (IROM_WORDS),
@@ -155,7 +155,7 @@ module tb_rv_zip_prog;
     logic [31:0] we_run, we_max_run;        // 连续为高的长度（必须停在 1）
     logic [31:0] we_dup;                    // 相邻两拍同 idx 同数据 = 一次 store 被当成两次
     logic        ext_we_q;
-    logic [5:0]  ext_idx_q;
+    logic [6:0]  ext_idx_q;
     logic [31:0] ext_wdata_q;
     logic [31:0] frame_cyc, frame_words;    // idx28 -> idx30 的拍数
     logic [31:0] cnt26, cnt29, cnt28, cnt30;  // 每类写的次数（诊断）

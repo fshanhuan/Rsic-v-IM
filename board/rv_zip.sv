@@ -67,23 +67,23 @@ module rv_zip #(
 
     /* ---- 读口：idx 来自 board_top_ps_rec 的"PS 优先"两主 mux（与 u_rv 同源）----
      * 读没有选通（与 rec_mmio/rv_bridge 一样是组合地址译码）。 */
-    input  wire  [5:0]         rd_idx,
+    input  wire  [6:0]         rd_idx,
     output logic [31:0]        rd_data,
 
     /* ---- 软核**专用**读口（★ 2026-12-01 修并发抢读，见下面 rd_view 的注释）----
      * board_top_ps_rec 用它直接覆盖 ext_rdata，所以软核轮询 idx32/读 tap 时
      * 不会被"PS 正在发事务"那一拍抢走 idx。 */
-    input  wire  [5:0]         cpu_rd_idx,
+    input  wire  [6:0]         cpu_rd_idx,
     output logic [31:0]        cpu_rd_data,
 
     /* ---- PS 写口（AXI-Lite 桥给的单拍 we + 原始地址/数据）---- */
     input  wire                ps_we,
-    input  wire  [5:0]         ps_idx,
+    input  wire  [6:0]         ps_idx,
     input  wire  [31:0]        ps_wdata,
 
     /* ---- 软核写口（board_top 的 EXT_MMIO 扩展写口；只认 26..33）---- */
     input  wire                cpu_we,
-    input  wire  [5:0]         cpu_idx,
+    input  wire  [6:0]         cpu_idx,
     input  wire  [31:0]        cpu_wdata,
 
     /* ---- 采样器抽头（★ 抓的是 ARM 的**弹出**，不是 FIFO 写入）----
@@ -162,8 +162,8 @@ module rv_zip #(
 
     /* 单拍写选通（组合）：越界后**不再写**，只置 res_err（结果区里已有的字不动）。
      * 一个 cpu_we 脉冲最多对应一次 push —— 这里是组合判决，真正 +1 只发生一次。 */
-    wire cpu_push = cpu_we && (cpu_idx == 6'd29) && (res_wptr < RES_WORDS);
-    wire res_ovf_push = cpu_we && (cpu_idx == 6'd29) && (res_wptr >= RES_WORDS);
+    wire cpu_push = cpu_we && (cpu_idx == 7'd29) && (res_wptr < RES_WORDS);
+    wire res_ovf_push = cpu_we && (cpu_idx == 7'd29) && (res_wptr >= RES_WORDS);
 
     /* ============================== tap 存储体 ==============================
      * 写：**弹出**有效且已武装时 tap[{wr_sel, tap_cnt}] <= 被弹出的样本。
@@ -221,7 +221,7 @@ module rv_zip #(
             res_err         <= 1'b0;
         end else begin
             /* ---- 0) PS 写 idx32 = 武装：从下一个弹出样本开始录一整帧 ---- */
-            if (ps_we && (ps_idx == 6'd32)) begin
+            if (ps_we && (ps_idx == 7'd32)) begin
                 tap_arm <= 1'b1;
                 tap_cnt <= {FIFO_AW{1'b0}};
             end
@@ -247,11 +247,11 @@ module rv_zip #(
             end
 
             /* ---- 2) idx26 RV_TAP_ADDR：CPU 或 PS 写 ---- */
-            if (cpu_we && (cpu_idx == 6'd26)) tap_addr_r <= cpu_wdata[FIFO_AW-1:0];
-            if (ps_we  && (ps_idx  == 6'd26)) tap_addr_r <= ps_wdata[FIFO_AW-1:0];
+            if (cpu_we && (cpu_idx == 7'd26)) tap_addr_r <= cpu_wdata[FIFO_AW-1:0];
+            if (ps_we  && (ps_idx  == 7'd26)) tap_addr_r <= ps_wdata[FIFO_AW-1:0];
 
             /* ---- 3) idx28 PS：结果区读地址（只影响读口，不改写指针） ---- */
-            if (ps_we && (ps_idx == 6'd28)) begin
+            if (ps_we && (ps_idx == 7'd28)) begin
                 res_raddr_r     <= ps_wdata[RES_AW-1:0];
                 res_addr_view_r <= ps_wdata[RES_AW-1:0];
             end
@@ -266,7 +266,7 @@ module rv_zip #(
              *   （tap_drop），而软核压的是上一帧、还会发布出去 ⇒ ARM 每次
              *   `rvz=badcmp`。受理条件加上 tap_ready 之后，误启动变成"白压一次
              *   + 发布被下一条挡住"，冻结帧原封不动留给下一圈。 */
-            if (cpu_we && (cpu_idx == 6'd28)) begin
+            if (cpu_we && (cpu_idx == 7'd28)) begin
                 res_wptr        <= {1'b0, cpu_wdata[RES_AW-1:0]};
                 res_addr_view_r <= cpu_wdata[RES_AW-1:0];
                 if (tap_ready) begin
@@ -276,20 +276,20 @@ module rv_zip #(
             end
 
             /* ---- 5) idx29 CPU：压一个字进结果区，写指针 +1 ---- */
-            if (cpu_we && (cpu_idx == 6'd29)) begin
+            if (cpu_we && (cpu_idx == 7'd29)) begin
                 if (cpu_push)         res_wptr <= res_wptr + 1'b1;
                 else if (res_ovf_push) res_err <= 1'b1;   // 越过 1023：置错，不写
             end
 
             /* ---- 6) idx31 CPU：CRC32 ---- */
-            if (cpu_we && (cpu_idx == 6'd31)) res_crc <= cpu_wdata;
+            if (cpu_we && (cpu_idx == 7'd31)) res_crc <= cpu_wdata;
 
             /* ---- 7) idx30 CPU：发布 ----
              * ★ 只在**真的开工过**（tap_busy）时受理：误启动那一轮压出来的是
              *   旧帧，不能把它发布成"这一帧的结果"（否则 ARM 会读到上一次的
              *   len/crc 并判 badcmp）。被挡住时 res_done 保持 0，ARM 那一帧
              *   报 rvz=none —— 这是"没压成"，不是"压错了"。 */
-            if (cpu_we && (cpu_idx == 6'd30) && tap_busy) begin
+            if (cpu_we && (cpu_idx == 7'd30) && tap_busy) begin
                 res_len  <= cpu_wdata[15:0];
                 res_done <= 1'b1;
                 res_err  <= 1'b0;
@@ -299,7 +299,7 @@ module rv_zip #(
             end
 
             /* ---- 8) idx30 PS：应答 + 解锁 ---- */
-            if (ps_we && (ps_idx == 6'd30)) begin
+            if (ps_we && (ps_idx == 7'd30)) begin
                 res_done  <= 1'b0;
                 tap_ready <= 1'b0;
                 tap_drop  <= 1'b0;
@@ -330,15 +330,15 @@ module rv_zip #(
     always_comb begin
         rd_data = 32'b0;
         case (rd_idx)
-            6'd26: rd_data = {22'b0, tap_addr_r};
-            6'd27: rd_data = {16'b0, tap_rd_r};
-            6'd28: rd_data = {22'b0, res_addr_view_r};
-            6'd29: rd_data = res_rd_r;
-            6'd30: rd_data = {16'b0, res_len};
-            6'd31: rd_data = res_crc;
-            6'd32: rd_data = {tap_seq, pub_cnt, 4'b0,
+            7'd26: rd_data = {22'b0, tap_addr_r};
+            7'd27: rd_data = {16'b0, tap_rd_r};
+            7'd28: rd_data = {22'b0, res_addr_view_r};
+            7'd29: rd_data = res_rd_r;
+            7'd30: rd_data = {16'b0, res_len};
+            7'd31: rd_data = res_crc;
+            7'd32: rd_data = {tap_seq, pub_cnt, 4'b0,
                               tap_drop, res_err, res_done, tap_ready};
-            6'd33: rd_data = 32'h525A_0001;
+            7'd33: rd_data = 32'h525A_0001;
             default: rd_data = 32'b0;
         endcase
     end
@@ -346,15 +346,15 @@ module rv_zip #(
     always_comb begin
         cpu_rd_data = 32'b0;
         case (cpu_rd_idx)
-            6'd26: cpu_rd_data = {22'b0, tap_addr_r};
-            6'd27: cpu_rd_data = {16'b0, tap_rd_r};
-            6'd28: cpu_rd_data = {22'b0, res_addr_view_r};
-            6'd29: cpu_rd_data = res_rd_r;
-            6'd30: cpu_rd_data = {16'b0, res_len};
-            6'd31: cpu_rd_data = res_crc;
-            6'd32: cpu_rd_data = {tap_seq, pub_cnt, 4'b0,
+            7'd26: cpu_rd_data = {22'b0, tap_addr_r};
+            7'd27: cpu_rd_data = {16'b0, tap_rd_r};
+            7'd28: cpu_rd_data = {22'b0, res_addr_view_r};
+            7'd29: cpu_rd_data = res_rd_r;
+            7'd30: cpu_rd_data = {16'b0, res_len};
+            7'd31: cpu_rd_data = res_crc;
+            7'd32: cpu_rd_data = {tap_seq, pub_cnt, 4'b0,
                                   tap_drop, res_err, res_done, tap_ready};
-            6'd33: cpu_rd_data = 32'h525A_0001;
+            7'd33: cpu_rd_data = 32'h525A_0001;
             default: cpu_rd_data = 32'b0;
         endcase
     end

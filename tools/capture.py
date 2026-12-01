@@ -66,6 +66,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DEFAULT_XSDB = r"D:\vivado\2025.2\Vivado\bin\xsdb.bat"
 DEFAULT_PORT = "COM13"
+DEFAULT_BAUD = 115200          # 与固件缺省一致；1.6 M 构建必须显式 --baud 1600000
 DEFAULT_BIT = os.path.join("artifacts", "core_c4", "min_proj", "min_proj.runs",
                            "impl_1", "soc_min_wrapper.bit")
 DEFAULT_ELF = os.path.join("sw", "build", "v1", "scope_v1.elf")
@@ -193,6 +194,10 @@ def main(argv=None):
                     "capture the PS UART to artifacts/logs/.")
     parser.add_argument("--port", default=DEFAULT_PORT,
                         help="serial port (default: %(default)s)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD,
+                        help="serial baud rate (default: %(default)s). A firmware built with "
+                             "SCOPE_UART_FAST_BAUD=1 runs at 3456000, =2 at 1600000 -- the PC "
+                             "side MUST match, otherwise every captured byte is garbage")
     parser.add_argument("--bit", default=DEFAULT_BIT,
                         help="bitstream path, relative to the repo root "
                              "(default: artifacts/core_c4/.../soc_min_wrapper.bit)")
@@ -266,9 +271,9 @@ def main(argv=None):
         handle.write(encoded)
 
     try:
-        ser = serial.Serial(args.port, 115200, timeout=0.05)
+        ser = serial.Serial(args.port, args.baud, timeout=0.05)
     except Exception as exc:
-        say("error: cannot open %s: %r" % (args.port, exc))
+        say("error: cannot open %s @ %d: %r" % (args.port, args.baud, exc))
         if not args.keep_script_path:
             try:
                 os.remove(tcl_path)

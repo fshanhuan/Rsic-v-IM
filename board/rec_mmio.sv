@@ -33,6 +33,17 @@
  *   0xD0 / idx52  SYS_ID    ※v1 新增  RO  32'h5343_4F50 魔术
  *   0xD4 / idx53  SYS_VER   ※v1 新增  RO  {fw_major, fw_minor, bit_build, xdc_ver}
  *
+ * ★ 2026-12-01（W3）：**索引空间 6 位 → 7 位**（idx 0..127），并新增
+ *   0x100 / idx64  SAMPLE_PERIOD  RW  "每个采样节拍多少拍"，8..4095，复位 312（0x138）
+ *      312 = 三通道序列（4 × 3 × 26）⇒ fs = fclk/312 ≈ 115.7 kSa/s（现状）
+ *      104 = 单通道序列（4 × 1 × 26）⇒ fs = fclk/104 ≈ 347.2 kSa/s（3 倍）
+ *   为什么扩：16..63 已被 rec_mmio（16..58）/ rv_bridge（21、55..63）/
+ *   rv_zip（26..33）/ 固件影子占满，W3+W4+W5 还要继续加号 ⇒ 从 64 起开"第二页"。
+ *   影响谁：`board_top.sv` 的 `bus_mmio_idx`/`ext_idx`、`board_top_ps_rec.sv` 的
+ *   `m_addr[8:2]`（原来是 [7:2]）、`rv_bridge`/`rv_zip` 的四个 idx 端口，
+ *   以及所有接这些端口的 TB（只改位宽）。
+ *   **0..63 逐位不变**：偏移、复位值、读回、副作用、时序全部照旧。
+ *
  * ★ 2026-11-29：idx47..50 从"仅占号"变成**真有 RTL**（v1 采集引擎的寄存器面）：
  *   47/48/49 是纯配置影子（这里存，采样器用）；50 是命令/状态（单拍动作）；
  *   54 是只读状态（帧边界粘滞位 + frame_cnt/frame_pos）。
@@ -76,9 +87,14 @@ module rec_mmio (
     input  wire         clk,
     input  wire         rst,
 
-    /* ---- 通用扩展口（来自 board_top.sv 的 EXT_MMIO）---- */
+    /* ---- 通用扩展口（来自 board_top.sv 的 EXT_MMIO）----
+     * ★ W3（2026-12-01）：idx 从 **6 位扩到 7 位**（0..127 = 字节偏移 0x000..0x1FC）。
+     *   低位语义逐位不变：0..63 的偏移、复位值、读回、副作用一个字都没改
+     *   （只是比较位宽从 6 位变 7 位，case 项从 6'dNN 写成 7'dNN，数值同一个）。
+     *   新空间从 idx64 / 0x100 起是"第二页"。为什么要扩：16..63 已经被
+     *   rec_mmio / rv_bridge / rv_zip / 固件影子占满，W3/W4/W5 都需要新号。 */
     input  wire         we,
-    input  wire  [5:0]  idx,
+    input  wire  [6:0]  idx,
     input  wire  [31:0] wdata,
     output logic [31:0] rdata,
 
@@ -151,6 +167,10 @@ module rec_mmio (
     output logic [8:0]  adc_rate_div,   // idx48 RATE_DIV：1..256（0 当 1）
     output logic [10:0] adc_frame_ns,   // idx49 FRAME_NS：16..1024
     output logic        adc_acq_reset,  // GCTL.RESET：单拍清 FIFO+计数
+    /* ---- W3（2026-12-01）：idx64 SAMPLE_PERIOD → xadc_sampler.period ----
+     * "每个采样节拍多少拍"。复位 312（三通道），写 104 = 单通道（3 倍速）。
+     * 本模块负责**钳位**（8..4095）与读回；采样器里再钳一次（防单模块误用）。 */
+    output logic [15:0] adc_period,     // idx64 SAMPLE_PERIOD：8..4095，复位 312
     /* v2：idx38.bit3 块门控（`PROD 2`）。1 = 采样器只填**一块** frame_ns 就停写，
      * 直到 GCTL.RESET 重新武装；0 = 与 v1 逐拍一致（连续写）。 */
     output logic        adc_blk,
@@ -289,10 +309,10 @@ module rec_mmio (
 
             if (we) begin
                 case (idx)
-                    6'd22: begin
+                    7'd22: begin
                         /* v2：AWG_CFG 写侧。位域照表 B：shape[1:0] en[2] div[7:4]
                          * amp[15:8] offset[23:16] duty[31:24]，一位都不搬。
-                         * ★ core_e1（2026-11-29）：**加了读回**（见下面 rd_adc 的 6'd22）——
+                         * ★ core_e1（2026-11-29）：**加了读回**（见下面 rd_adc 的 7'd22）——
                          * 表 B 标的是 RW，固件写了什么应该能读回来对账（AWG 回包里
                          * 打 inc/div 就是同一个思路）。读回返回这 6 个字段拼成的影子。 */
                         awg_shape_r  <= wdata[1:0];
@@ -302,17 +322,17 @@ module rec_mmio (
                         awg_offset_r <= wdata[23:16];
                         awg_duty_r   <= wdata[31:24];
                     end
-                    6'd51: begin
+                    7'd51: begin
                         /* v2：REC_DDS = 32 位相位增量。非 0 ⇒ 硬件 DDS 拥有 DAC（H4）；
                          * 写 0 ⇒ 交还软件（idx34）—— 固件 `DAC n` 的老规矩"先写 51=0"
                          * 从此**真的有作用**了。 */
                         dds_tuning_r <= wdata;
                     end
-                    6'd34: begin
+                    7'd34: begin
                         dac_data_r <= wdata[7:0];
                         dac_wr     <= 1'b1;
                     end
-                    6'd38: begin
+                    7'd38: begin
                         /* ★ 2026-11-17 上板实测抓到的真 bug（症状：上电 5 s 后采样永久停住）
                          *   ADC_CTL 的 bit2 是**单拍弹出选通**，不是配置位。原来这一句写成
                          *       adc_en_r <= wdata[0];
@@ -338,7 +358,7 @@ module rec_mmio (
                         adc_rd_en_r   <= wdata[2];   // 单拍选通，下一拍自动清（见上面默认赋值）
                         blk_r         <= wdata[3];   // v2：块门控电平（0 = v1 行为）
                     end
-                    6'd39: begin
+                    7'd39: begin
                         adc_ch1_en_r <= wdata[15];
                         adc_ch1_r    <= wdata[14:8];
                         adc_ch0_r    <= wdata[6:0];
@@ -393,6 +413,10 @@ module rec_mmio (
     logic [ 9:0] pre_depth_r;
     logic [ 8:0] rate_div_r;
     logic [10:0] frame_ns_r;
+    /* ★ W3（2026-12-01）：idx64 SAMPLE_PERIOD 的影子（"每个采样节拍多少拍"）。
+     * 复位 312 = 三通道序列（4 × 3 × 26）；写 104 = 单通道（4 × 1 × 26）⇒ 3 倍速。
+     * 钳位 8..4095（写 0 / 0xFFFF 都被夹住，绝不允许"0 拍一次"把节拍发生器打爆）。 */
+    logic [15:0] period_r;
     logic        gctl_run_r, gctl_armed_r, gctl_wait_r, acq_reset_r;
     logic        frame_lat_r;
     wire         pre_ok = (pre_depth_r <= frame_ns_r);
@@ -402,6 +426,7 @@ module rec_mmio (
             pre_depth_r  <= 10'd0;
             rate_div_r   <= 9'd1;        // fs = fclk/312
             frame_ns_r   <= 11'd1024;    // 默认一整帧 1024 点
+            period_r     <= 16'd312;     // W3：三通道序列（idx64 复位值 = 0x138）
             gctl_run_r   <= 1'b1;        // 自由采样上电（见上面 §GCTL 的取舍说明）
             gctl_armed_r <= 1'b0;
             gctl_wait_r  <= 1'b0;
@@ -413,20 +438,20 @@ module rec_mmio (
 
             if (we) begin
                 case (idx)
-                    6'd47: pre_depth_r <= wdata[9:0];    // 0..1023，占位记录
-                    6'd48: begin
+                    7'd47: pre_depth_r <= wdata[9:0];    // 0..1023，占位记录
+                    7'd48: begin
                         /* 1..256；写 0 当 1；超过 256 钳到 256（9 位能装 511） */
                         if      (wdata[8:0] == 9'd0)   rate_div_r <= 9'd1;
                         else if (wdata[8:0] > 9'd256)  rate_div_r <= 9'd256;
                         else                           rate_div_r <= wdata[8:0];
                     end
-                    6'd49: begin
+                    7'd49: begin
                         /* 16..1024；越界钳位（11 位能装 2047） */
                         if      (wdata[10:0] < 11'd16)   frame_ns_r <= 11'd16;
                         else if (wdata[10:0] > 11'd1024) frame_ns_r <= 11'd1024;
                         else                             frame_ns_r <= wdata[10:0];
                     end
-                    6'd50: begin
+                    7'd50: begin
                         /* RESET 单拍：清采集侧计数（FIFO 由采样器清）并收回 ARM；
                          * **不改 run** —— 复位 ≠ 停，软件可以 RESET 后继续采。 */
                         if (wdata[2]) begin
@@ -454,6 +479,18 @@ module rec_mmio (
                             gctl_wait_r  <= 1'b1;
                         end
                     end
+                    /* ---- W3（2026-12-01）：idx64 SAMPLE_PERIOD（第二页第一号）----
+                     * 写：钳到 8..4095（写 0 当 8；>4095 当 4095）。为什么下限是 8
+                     * 而不是 1：一个采样节拍至少要容得下 DRP 的 IDLE→ISSUE→WAIT→CAP
+                     * （4 拍）再加上看门狗余量，否则 tick 会比状态机还快，读会被下一
+                     * 次 tick 打断。上限 4095 是 16 位寄存器的"可读回整数"边界
+                     * （再大也没意义：4095 拍 @36 MHz 已经是 8.8 kSa/s）。
+                     * 读：{16'b0, period_r}（"读回 = 当前值"，写进去的钳位结果）。 */
+                    7'd64: begin
+                        if      (wdata[15:0] < 16'd8)    period_r <= 16'd8;
+                        else if (wdata[15:0] > 16'd4095) period_r <= 16'd4095;
+                        else                             period_r <= wdata[15:0];
+                    end
                     default: ;
                 endcase
             end else if (gctl_armed_r && trig_fired) begin
@@ -468,6 +505,7 @@ module rec_mmio (
     assign adc_rate_div  = rate_div_r;
     assign adc_frame_ns  = frame_ns_r;
     assign adc_acq_reset = acq_reset_r;
+    assign adc_period    = period_r;      // W3：idx64 → xadc_sampler.period
 
     /* ------------------------------ S4 触发寄存器 ------------------------------
      * 只有 th/mode/en/clear 四个位域；没有"触发窗宽/迟滞"（11-22 就没有）。
@@ -486,8 +524,8 @@ module rec_mmio (
             trig_clear <= 1'b0;
             if (we) begin
                 case (idx)
-                    6'd43: trig_th <= wdata[15:0];
-                    6'd44: begin
+                    7'd43: trig_th <= wdata[15:0];
+                    7'd44: begin
                         trig_en    <= wdata[0];
                         trig_mode  <= wdata[3:2];
                         if (wdata[1]) trig_clear <= 1'b1;
@@ -533,9 +571,9 @@ module rec_mmio (
             if (cfg_done_i) cfg_done_l <= 1'b1; // 完成 ⇒ 置粘滞
             if (we) begin
                 case (idx)
-                    6'd23: cfg_addr_r <= wdata[6:0];
-                    6'd24: cfg_data_r <= wdata[15:0];
-                    6'd25: begin
+                    7'd23: cfg_addr_r <= wdata[6:0];
+                    7'd24: cfg_data_r <= wdata[15:0];
+                    7'd25: begin
                         /* bit0 = 发一次写；同拍清掉上一次的 done（新的开始） */
                         if (wdata[0]) begin
                             cfg_go_r   <= 1'b1;
@@ -632,44 +670,48 @@ module rec_mmio (
     always_comb begin
         rd_adc = 32'b0;
         case (idx)
-            6'd35: rd_adc = {16'b0, adc_rd_data};
+            7'd35: rd_adc = {16'b0, adc_rd_data};
             /* v2 core_e1：idx22 AWG_CFG 的读回影子（表 B 标 RW）。
              * 位域与写侧**逐位对齐**：{duty[31:24], offset[23:16], amp[15:8],
              * div[7:4], 1'b0[3], en[2], shape[1:0]}。读回值 = 最后一次写进去的东西，
              * 上电 = 0x0000_0000（与表 B 的复位值一致）。 */
-            6'd22: rd_adc = {awg_duty_r, awg_offset_r, awg_amp_r,
+            7'd22: rd_adc = {awg_duty_r, awg_offset_r, awg_amp_r,
                              awg_div_r, 1'b0, awg_en_r, awg_shape_r};
             /* v2：idx38 的读回视图。v1 里 idx38 读恒 0（无读回）；契约 §3 要求
              * bit3 = blk 的**软件影子**（判据 #2 就判它），所以这里破例只给 bit3，
              * 其余位仍读 0 —— 按位取的固件看不出差别（v1 读到的 0 位还是 0）。 */
-            6'd38: rd_adc = {28'b0, blk_r, 3'b0};
-            6'd36: rd_adc = {29'b0, (adc_level != 11'd0), adc_ovf, adc_full};
-            6'd37: rd_adc = {21'b0, adc_level};
-            6'd40: rd_adc = adc_cnt;
-            6'd41: rd_adc = {16'b0, adc_last};
+            7'd38: rd_adc = {28'b0, blk_r, 3'b0};
+            7'd36: rd_adc = {29'b0, (adc_level != 11'd0), adc_ovf, adc_full};
+            7'd37: rd_adc = {21'b0, adc_level};
+            7'd40: rd_adc = adc_cnt;
+            7'd41: rd_adc = {16'b0, adc_last};
             /* v3.0：XADC 配置写通道。23/24 回读影子（"写进去的就是读出来的"，
              * TB 的"写-读自洽"就判这两条）；25 的 bit2=busy bit1=done（粘滞）。 */
-            6'd23: rd_adc = {25'b0, cfg_addr_r};
-            6'd24: rd_adc = {16'b0, cfg_data_r};
-            6'd25: rd_adc = {29'b0, cfg_busy_i, cfg_done_l, 1'b0};
+            7'd23: rd_adc = {25'b0, cfg_addr_r};
+            7'd24: rd_adc = {16'b0, cfg_data_r};
+            7'd25: rd_adc = {29'b0, cfg_busy_i, cfg_done_l, 1'b0};
             /* idx42 PL_CYCCNT：自由运行的 fclk 拍数（纯增量读，无副作用）。
              * 32 位在 32.9 MHz 下 130 s 回绕 —— 测量窗口别开到分钟级。 */
-            6'd42: rd_adc = cyc_cnt;
-            6'd45: rd_adc = {30'b0, trig_above, trig_fired};
-            6'd46: rd_adc = trig_cnt;
+            7'd42: rd_adc = cyc_cnt;
+            7'd45: rd_adc = {30'b0, trig_above, trig_fired};
+            7'd46: rd_adc = trig_cnt;
             /* v1 采集引擎（2026-11-29）。CSV 上 47/48/49 标 readback=N，
              * 本版给读回是为了调试/自检；固件目前不读它们，行为不变。 */
-            6'd47: rd_adc = {16'b0, 5'b0, pre_ok, pre_depth_r};  // bit10=PRE_OK
-            6'd48: rd_adc = {23'b0, rate_div_r};
-            6'd49: rd_adc = {21'b0, frame_ns_r};
-            6'd50: rd_adc = {29'b0, gctl_wait_r, gctl_armed_r, gctl_run_r};
+            7'd47: rd_adc = {16'b0, 5'b0, pre_ok, pre_depth_r};  // bit10=PRE_OK
+            7'd48: rd_adc = {23'b0, rate_div_r};
+            7'd49: rd_adc = {21'b0, frame_ns_r};
+            7'd50: rd_adc = {29'b0, gctl_wait_r, gctl_armed_r, gctl_run_r};
+            /* ★ W3（2026-12-01）idx64 SAMPLE_PERIOD：读回 = 当前值（= 被钳过的
+             * 影子，不是最后一次写进去的原始 wdata —— 写 0 读回 8，写 0xFFFF
+             * 读回 4095）。固件据此知道自己真的拿到了多少拍。 */
+            7'd64: rd_adc = {16'b0, period_r};
             /* idx54 FRAME_ST（v1 新增只读状态，占"留号未用"的 54）：
              *   [31:16] frame_cnt   已完成帧数
              *   [15]    frame_lat   帧边界粘滞位（GCTL.RESET 清）
              *   [14:11] 0
              *   [10:0]  frame_pos   当前帧已收样本数（0..NS-1） */
-            6'd54: rd_adc = {adc_frame_cnt, frame_lat_r, 4'b0, adc_frame_pos};
-            6'd58: rd_adc = {8'b0, dac_byte_eff, adc_last_b};
+            7'd54: rd_adc = {adc_frame_cnt, frame_lat_r, 4'b0, adc_frame_pos};
+            7'd58: rd_adc = {8'b0, dac_byte_eff, adc_last_b};
             default: rd_adc = 32'b0;
         endcase
     end
@@ -679,8 +721,8 @@ module rec_mmio (
     always_comb begin
         rd_sys = 32'b0;
         case (idx)
-            6'd52: rd_sys = V1_MAGIC;
-            6'd53: rd_sys = V1_VER_WORD;
+            7'd52: rd_sys = V1_MAGIC;
+            7'd53: rd_sys = V1_VER_WORD;
             default: rd_sys = 32'b0;
         endcase
     end

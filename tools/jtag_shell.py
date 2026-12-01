@@ -312,6 +312,9 @@ def main(argv=None) -> int:
     ap.add_argument("--from-banner", metavar="COM", help="从正在输出的 banner 里取地址")
     ap.add_argument("--banner-timeout", type=float, default=25.0)
     ap.add_argument("--port", default=DEFAULT_PORT)
+    ap.add_argument("--baud", type=int, default=DEFAULT_BAUD,
+                    help="串口波特率（默认 %(default)s）。固件 SCOPE_UART_FAST_BAUD=1 "
+                         "时是 3456000，=2 时是 1600000；主机必须同步，否则回包全是乱码")
     ap.add_argument("--xsdb", default=os.environ.get("XSDB") or DEFAULT_XSDB)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--verbose", action="store_true")
@@ -322,7 +325,7 @@ def main(argv=None) -> int:
         args.mb_line, args.mb_len, args.mb_req = mb["line"], mb["len"], mb["req"]
     if args.from_banner and not (args.mb_line and args.mb_len and args.mb_req):
         mb = mb_from_banner(args.port if args.from_banner == "auto" else args.from_banner,
-                            args.banner_timeout)
+                            args.banner_timeout, args.baud)
         args.mb_line, args.mb_len, args.mb_req = mb["line"], mb["len"], mb["req"]
 
     if not (args.mb_line and args.mb_len and args.mb_req):
@@ -342,10 +345,10 @@ def main(argv=None) -> int:
             print(build_tcl("<stdin>", args.mb_line, args.mb_len, args.mb_req, "JCMD1"))
         return 0
 
-    print("[jtag] mb line=0x%X len=0x%X req=0x%X port=%s" %
-          (args.mb_line, args.mb_len, args.mb_req, args.port))
+    print("[jtag] mb line=0x%X len=0x%X req=0x%X port=%s baud=%d" %
+          (args.mb_line, args.mb_len, args.mb_req, args.port, args.baud))
     link = JtagLink(args.port, args.mb_line, args.mb_len, args.mb_req,
-                    xsdb=args.xsdb, verbose=args.verbose)
+                    xsdb=args.xsdb, baud=args.baud, verbose=args.verbose)
     failures = 0
     try:
         link.start()

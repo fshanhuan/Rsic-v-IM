@@ -52,7 +52,7 @@ module tb_rv_prog;
 
     /* ---------------- board_top：EXT_MMIO=1，IROM 里跑 prog.hex ---------------- */
     logic        ext_we;
-    logic [5:0]  ext_idx;
+    logic [6:0]  ext_idx;
     logic [31:0] ext_wdata, ext_rdata;
 
     logic        cpu_hold;
@@ -68,9 +68,9 @@ module tb_rv_prog;
     end
 
     logic        ps_we, ps_rd;
-    logic [5:0]  ps_idx;
+    logic [6:0]  ps_idx;
     logic [31:0] ps_wdata;
-    wire  [5:0]  rd_idx = ps_rd ? ps_idx : ext_idx;
+    wire  [6:0]  rd_idx = ps_rd ? ps_idx : ext_idx;
 
     always_comb begin
         ext_rdata = rv_rd_data;      // idx55/56/57/59/21/60..63 来自软核桥

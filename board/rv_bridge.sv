@@ -55,17 +55,17 @@ module rv_bridge (
     /* ---- 读口：idx 来自 board_top_ps_rec 的"PS 优先" mux ----
      * 读没有选通（与 rec_mmio 一样是组合地址译码），所以 CPU 在 PS 空闲时也能读
      * idx55..57/59（软核自己不需要，但调试/TB 用得上）。 */
-    input  wire [ 5:0] rd_idx,
+    input  wire [ 6:0] rd_idx,
     output logic [31:0] rd_data,
 
     /* ---- PS 写口（AXI-Lite 桥给的单拍 we + 原始地址/数据）---- */
     input  wire        ps_we,
-    input  wire [ 5:0] ps_idx,
+    input  wire [ 6:0] ps_idx,
     input  wire [31:0] ps_wdata,
 
     /* ---- 软核发布口（board_top 的 EXT_MMIO 扩展写口）---- */
     input  wire        cpu_we,
-    input  wire [ 5:0] cpu_idx,
+    input  wire [ 6:0] cpu_idx,
     input  wire [31:0] cpu_wdata,
 
     /* ---- IROM 端口 B 的窗口（接 board_top 的 irom_win_*）---- */
@@ -115,11 +115,11 @@ module rv_bridge (
              * 不需要在程序里维护一个递增的 32 位数（少一条指令、少一个寄存器）。 */
             if (cpu_we) begin
                 case (cpu_idx)
-                    6'd55: featver_r <= cpu_wdata;
-                    6'd56: plseq_r   <= plseq_r + 32'd1;
-                    6'd57: magic_r   <= cpu_wdata;
-                    6'd59: words_r   <= cpu_wdata;
-                    6'd21: result_r  <= cpu_wdata;
+                    7'd55: featver_r <= cpu_wdata;
+                    7'd56: plseq_r   <= plseq_r + 32'd1;
+                    7'd57: magic_r   <= cpu_wdata;
+                    7'd59: words_r   <= cpu_wdata;
+                    7'd21: result_r  <= cpu_wdata;
                     default: ;
                 endcase
             end
@@ -127,15 +127,15 @@ module rv_bridge (
             /* ---------------- PS 窗口口 ---------------- */
             if (ps_we) begin
                 case (ps_idx)
-                    6'd60: begin
+                    7'd60: begin
                         wdata_r <= ps_wdata;
                         err_r   <= 1'b0;
                     end
-                    6'd61: begin
+                    7'd61: begin
                         addr_r <= ps_wdata[13:0];
                         err_r  <= 1'b0;
                     end
-                    6'd62: begin
+                    7'd62: begin
                         /* ★ HOLD 是电平台阶，但**只在"纯控制写"（bit0=0）时更新**。
                          * 这条是刻意的：docs/寄存器表_v1.md 表 B 给 62 的定义只有
                          * bit0=wr / bit1=inc，固件按契约写 0x2/0x3 就灌 IROM，
@@ -176,7 +176,7 @@ module rv_bridge (
     /* IROM 写口：只有在停机且 PS 这一拍真的写 idx62.bit0 时有效。
      * 用组合而不是 FSM：sync_mem_dp 的写是同步单拍，AXI-Lite 的写完成（B 响应）
      * 保证这一拍已经过去，固件随后读 idx63 一定看到 done=1。 */
-    assign irom_we    = ps_we & (ps_idx == 6'd62) & ps_wdata[0] & hold_r;
+    assign irom_we    = ps_we & (ps_idx == 7'd62) & ps_wdata[0] & hold_r;
     assign irom_addr  = {18'b0, addr_r, 2'b00};
     assign irom_wdata = wdata_r;
 
@@ -195,17 +195,17 @@ module rv_bridge (
     always_comb begin
         rd_data = 32'b0;
         case (rd_idx)
-            6'd55: rd_data = featver_r;
-            6'd56: rd_data = plseq_r;
-            6'd57: rd_data = magic_r;
-            6'd59: rd_data = words_r;
-            6'd21: rd_data = result_r;
-            6'd60: rd_data = hold_r ? irom_rdata : 32'b0;
-            6'd61: rd_data = {18'b0, addr_r};
+            7'd55: rd_data = featver_r;
+            7'd56: rd_data = plseq_r;
+            7'd57: rd_data = magic_r;
+            7'd59: rd_data = words_r;
+            7'd21: rd_data = result_r;
+            7'd60: rd_data = hold_r ? irom_rdata : 32'b0;
+            7'd61: rd_data = {18'b0, addr_r};
             /* idx62 读回只给 HOLD 位（其余是写侧动作位） */
-            6'd62: rd_data = {29'b0, hold_r, 2'b0};
+            7'd62: rd_data = {29'b0, hold_r, 2'b0};
             /* bit0 busy（恒 0）bit1 done bit2 held bit3 err */
-            6'd63: rd_data = {28'b0, err_r, hold_r, done_r, 1'b0};
+            7'd63: rd_data = {28'b0, err_r, hold_r, done_r, 1'b0};
             default: rd_data = 32'b0;
         endcase
     end

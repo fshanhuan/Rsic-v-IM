@@ -8,7 +8,7 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the six testbenches;
+#   * compile + run of the eight testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC).
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
@@ -415,6 +415,20 @@ Invoke-Sim -Name 'tb_rec_mmio_cap' -Iverilog $iverilog.Path -Vvp $vvp.Path `
 Invoke-Sim -Name 'tb_xadc_cfg' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_xadc_cfg.sv', 'board\rec_mmio.sv', 'board\xadc_sampler.sv')
+
+# W3 (2026-12-01): "cycles per sample" is a runtime register now (idx64
+# SAMPLE_PERIOD -> xadc_sampler.period): 312 = three channels (115.7 kSa/s),
+# 104 = one channel (347.2 kSa/s), same bitstream.  The two failure modes are
+# SILENT, which is why this is a gate item and not a bench note:
+#   * a period that shrinks mid-count leaves the 16-bit phase past the new end
+#     => with a `==` compare the tick generator stalls for 65536 cycles (looks
+#     exactly like a deadlock on the board, no error anywhere);
+#   * a period of 0 (unclamped) stalls for a full wrap the same way.
+# The bench pins 312 -> 312, 104 -> 104, a mid-run 312 -> 104 (no overflow, no
+# FIFO level jump, ADC_CNT still +1 per conversion) and the 0 / 0xFFFF clamps.
+Invoke-Sim -Name 'tb_period' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_period.sv', 'board\xadc_sampler.sv')
 
 # --- W7: soft-core offload (2026-12-01) ---------------------------------------
 # rv_zip is the pair of windows the RISC-V core reads a whole frame through

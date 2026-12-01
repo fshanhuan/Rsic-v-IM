@@ -2668,7 +2668,9 @@ def parse_args(argv=None):
     src.add_argument("--sim", action="store_true", help="用内置伪造帧源（无板演示）")
     src.add_argument("--port", default=None, metavar="COMn",
                      help="真串口，例如 COM13")
-    src.add_argument("--baud", type=int, default=115200)
+    src.add_argument("--baud", type=int, default=115200,
+                     help="串口波特率（默认 %(default)s）；固件 SCOPE_UART_FAST_BAUD=1 时是 "
+                          "3456000，=2 时是 1600000")
     src.add_argument("--sim-format", choices=("bin", "csv"), default="bin",
                      help="仿真源发二进制帧还是 CSV 帧（默认 bin）")
     src.add_argument("--shape", choices=SHAPES, default="triangle")

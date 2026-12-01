@@ -184,9 +184,11 @@ module board_top #(
 
     /* ---- 记录仪：通用 MMIO 扩展口（只在 EXT_MMIO=1 时有效）----
      * ext_we 已经在 MMIO 片选之内、并且限定 idx >= 16；
-     * ext_rdata 由外部模块按 idx 返回，未命中必须给 0。 */
+     * ext_rdata 由外部模块按 idx 返回，未命中必须给 0。
+     * ★ W3（2026-12-01）：idx 从 6 位扩到 **7 位**（0..127），与 rec_mmio/
+     *   rv_bridge/rv_zip 的 7 位 idx 端口对齐；0..63 的编号/语义/时序一位都不变。 */
     output logic        ext_we,
-    output logic [5:0]  ext_idx,
+    output logic [6:0]  ext_idx,
     output logic [31:0] ext_wdata,
     input  logic [31:0] ext_rdata,
 
@@ -262,7 +264,14 @@ module board_top #(
      * 再"减掉"它们（`perip_wen & ~mmio_sel & ~irom_win_sel`）。现在这三件事
      * 全在 soc_bus 里，加外设不用再改这里。 */
     logic        bus_hit_dram, bus_hit_code, bus_hit_mmio;
-    logic [ 5:0] bus_mmio_idx;   // S0：4→6 位（addr[7:2]），64 个 MMIO 寄存器
+    /* ★ W3（2026-12-01）：S0 的 6 位 → **7 位**（64 → 128 个 MMIO 寄存器号）。
+     *   `bus_mmio_idx6` 是 soc_bus 的 6 位输出（= addr[7:2]），这里**显式零扩展**
+     *   到 7 位 —— CPU（RISC-V 数据口）的号空间仍然只有 0..63，与改前逐位一致；
+     *   7 位那一页（idx 64..127）是留给 PS/AXI 侧的（board_top_ps_rec 的
+     *   `m_addr[8:2]`）。不直接把 7 位线接到 6 位端口上，是为了让"高位恒 0"
+     *   这件事在源码里看得见（悬空高位会变成 z，仿真里极难查）。 */
+    logic [ 5:0] bus_mmio_idx6;  // soc_bus 的 6 位 MMIO 索引（addr[7:2]）
+    logic [ 6:0] bus_mmio_idx;   // W3：7 位（高 1 位恒 0，见上）
     logic        bus_re_dram, bus_re_code;
     logic        bus_we_dram, bus_we_code, bus_we_mmio;
     logic        bus_unmapped;
@@ -294,7 +303,7 @@ module board_top #(
         .hit_dram   (bus_hit_dram),
         .hit_code   (bus_hit_code),
         .hit_mmio   (bus_hit_mmio),
-        .mmio_idx   (bus_mmio_idx),
+        .mmio_idx   (bus_mmio_idx6),
         .re_dram    (bus_re_dram),
         .re_code    (bus_re_code),
         .we_dram    (bus_we_dram),
@@ -320,8 +329,11 @@ module board_top #(
      * idx >= 16 的读写交给外部模块（board/rec_mmio.sv）。
      * ★ EXT_MMIO=0 时 ext_we 恒 0、ext_rdata 不进 mux —— 网表与 v18 逐位相同。
      * ★ 只在"写真的发生"那一拍给 ext_we（bus_we_mmio 已经含片选），
-     *   读走的是地址译码（与其它外设一样，不需要 ren）。 */
-    assign ext_we    = EXT_MMIO && bus_we_mmio && (bus_mmio_idx >= 6'd16);
+     *   读走的是地址译码（与其它外设一样，不需要 ren）。
+     * ★ W3（2026-12-01）：比较位宽 6 → 7 位（阈值仍是 16，语义不变）；
+     *   `bus_mmio_idx = {1'b0, bus_mmio_idx6}` 见 §2a 上面两行的说明。 */
+    assign bus_mmio_idx = {1'b0, bus_mmio_idx6};
+    assign ext_we    = EXT_MMIO && bus_we_mmio && (bus_mmio_idx >= 7'd16);
     assign ext_idx   = bus_mmio_idx;
     assign ext_wdata = perip_wdata;
 
@@ -808,11 +820,12 @@ module board_top #(
             `SOC_MMIO_IDX_MTIMECMPH: mmio_rdata = 32'b0;
             // ---- 双核协同：控制寄存器回读（bit1 = irq_ps 当前电平）----
             `SOC_MMIO_IDX_CTL:       mmio_rdata = {30'b0, irq_ps_r, 1'b0};
-            default:              mmio_rdata = (EXT_MMIO && (bus_mmio_idx >= 6'd16))
+            default:              mmio_rdata = (EXT_MMIO && (bus_mmio_idx >= 7'd16))
                                               ? ext_rdata : 32'b0;
                                   // TXDATA/LED/BOOTREQ/RXPOP/IRQSW 读回 0
-                                  // ★ S0 之后 idx 有 6 位，16 及以上是扩展区，
-                                  //   转发给 rec_mmio；EXT_MMIO=0 时仍是 0（v18 行为）
+                                  // ★ S0 之后 idx 有 6 位、W3 起 7 位，16 及以上是
+                                  //   扩展区，转发给 rec_mmio；EXT_MMIO=0 时仍是 0
+                                  //   （v18 行为）。0..15 的号与语义一位没变。
         endcase
     end
 

@@ -578,8 +578,14 @@ typedef signed long long   s64;
  *
  *   二进制包：
  *     A5 5A | ver(1)=0x01 | seq(4 LE) | ns(2 LE) | ch(1) | flags(1) |
- *     payload(ns*2, LE) | crc16(2, LE)
+ *     payload | crc16(2, LE)
  *     crc16 = CCITT-FALSE，init 0xFFFF，poly 0x1021，覆盖 ver..payload 末尾
+ *
+ *   payload 的长度由 flags 的**帧型位**唯一决定（v3.3 起有三档，宏见下面）：
+ *     bit0=0 且 bit3=0 且 bit4=0：payload = ns*2 字节（ns 个 LE16；FMT 1）
+ *     bit0=1（包络）             ：payload = ns*2 字节（ns 个 LE16，交错 MIN/MAX）
+ *     bit3=1（PACK12，FMT 2）    ：payload = ceil(12*ns/8) 字节，12 bit LSB-first
+ *     bit4=1（RVZ，FMT 3）       ：payload = 4*len 字节（RVZ-v1 流，长度自带）
  *
  *   ★★ ENV（包络）帧到底发多少：SPEC §4 有**两个数字互相矛盾** ★★
  *     "256 对 MIN/MAX（512 字节）"：12 位采样下 256 对 = 512 个 u16 = 1024 字节。
@@ -601,6 +607,17 @@ typedef signed long long   s64;
 #define SCOPE_FLAG_ENV    0x01U     /* bit0 包络（MIN-MAX 交错） */
 #define SCOPE_FLAG_TRIG   0x02U     /* bit1 触发帧 */
 #define SCOPE_FLAG_OVF    0x04U     /* bit2 溢出过 */
+/* ★ v3.3（W1 链路）：bit3/bit4 是**帧型位**，原来文档写"3..7 保留必须写 0"，
+ *   现在这两位有了定义（`docs/协议_v1.md` §3.5/§3.6）。两位互斥，且都**只改变
+ *   payload 的编码方式**，不改变 ns/ch/CRC 的任何语义：
+ *     bit3 PACK12 = payload 是 12 bit 打包（FMT 2，1.5 B/样本，无压缩）
+ *     bit4 RVZ    = payload 是 W7 的 RVZ-v1 压缩流（FMT 3，4*len 字节）
+ *   两者都不与 bit0(ENV) 同时出现：包络帧永远走 LE16 那条老路（FMT 1 语义）。 */
+#define SCOPE_FLAG_PACK12 0x08U     /* bit3 12 bit 打包（FMT 2） */
+#define SCOPE_FLAG_RVZ    0x10U     /* bit4 RVZ-v1 压缩流（FMT 3） */
+
+/* FMT 的合法档位：0=CSV，1=二进制 LE16（老档），2=二进制 12 bit 打包，3=RVZ 压缩。 */
+#define SCOPE_FMT_MAX     3U
 
 /* CRC16/CCITT-FALSE 参数（不要改成反射版，PC 侧按这个校） */
 #define SCOPE_CRC_INIT    0xFFFFU
@@ -686,8 +703,10 @@ typedef signed long long   s64;
  *        PCW_UART0_PERIPHERAL_CLKSRC 这种属性）。
  *      ⇒ 同一个时钟、同一条公式 baud = CLK/(CD*(BAUDGEN+1))，所以 UART0 用
  *        SCOPE_UART_CD=6 / SCOPE_UART_BAUDGEN=124 就是 115200，
- *        **不需要**另算一套。ADR-003 §6 第 7 条也把
- *        "86.4 MHz / 124 / 6"钉成实测锚点：动了整条回复链一起偏。
+ *        **不需要**另算一套（v3.3 的快档同理：CD/BAUDGEN 由 §9d 的宏统一给出，
+ *        两个口仍然共用同一套，只是这一套的值随编译开关变）。
+ *        ADR-003 §6 第 7 条也把 "86.4 MHz / 124 / 6" 钉成实测锚点：
+ *        动了整条回复链一起偏（**缺省档**必须保持这三个数）。
  *   4) **回包镜像**：uart_putc() 写 UART1 的同时也写 UART0（同一字节），
  *      这样 COM13 仍看得到全部输出、J8 那个口也看得到。g_tx_bytes_all 只
  *      自增一次（它是 UART1 链路的 duty 分子，不能因为镜像翻倍）。
@@ -801,9 +820,50 @@ typedef signed long long   s64;
  * 注意：**不跑 ps7_init 时 BootROM 的时钟档不同**，那时这个值不成立；v1 的上板流程
  * 一律带 ps7_init（tools/board_flash.py --ps7-init），所以按 86.4 MHz 写死。 */
 #define SCOPE_UART_CLK_HZ  86400000UL
+
+/* -----------------------------------------------------------------------------
+ * 9d. ★ v3.3（W1 链路）：1.6 Mbaud = **编译期开关，默认关**
+ * -----------------------------------------------------------------------------
+ * 为什么默认关：1.6 M 是"可选构建"，不是新的缺省。115200 仍是交付口径 ——
+ * 夹具、accept.py、现场 PC、老位流全都按 115200 建链；把缺省改掉等于一次性
+ * 推翻整条验证链（而且改错一个字节，连 banner 都收不到，看起来像板子坏了）。
+ *
+ * 数值（两个口共用同一路 86.4 MHz 参考时钟，所以 CD/BAUDGEN 必须共用一套）：
+ *   baud = CLK / (CD * (BAUDGEN + 1))
+ *   115200  : CD=6, BAUDGEN=124  ⇒ 86.4e6 / (6*125)  =   115200   误差 0
+ *   1600000 : CD=6, BAUDGEN=8    ⇒ 86.4e6 / (6*9)    =  1600000   误差 0
+ *   3456000 : CD=5, BAUDGEN=4    ⇒ 86.4e6 / (5*5)    =  3456000   误差 0
+ * ★ 档位取值：0 = 115200（缺省） / **1 = 3.456 Mbaud（"快"档）** / 2 = 1.6 Mbaud（中间档）。
+ *   3.456 M 是"快档"的缺省选择（2026-12-01 W6 侦察复核，见 docs/决策_PL_UART命令通道.md §9）：
+ *   控制台 COM13 是 FTDI FT2232H（上限 12 Mbaud），单口 3.456 M = 345.6 KB/s；
+ *   1.6 M 更像"保守快档"（老一些的 USB-TTL 也能吃），所以留作 2。
+ * ★ 快档下 PC 侧**必须同步** `--baud 3456000`（capture/live_capture/
+ *   jtag_shell/scope_serial 都有这个参数），否则收到的全是乱码。
+ * ★ 每字节 8N1 = 10 bit：115200 ⇒ 86.8 µs / 11.5 KB/s，1.6 M ⇒ 6.25 µs / 160 KB/s，
+ *   3.456 M ⇒ 2.89 µs / 345.6 KB/s。理论线路时间见 docs/协议_v1.md §4.5。
+ * ★ duty=/gap= 两个 STAT 字段用的就是 SCOPE_UART_BAUD，所以切档后
+ *   它们的百分比/毫秒仍然自洽（换了宏，不是换了公式）。
+ * -------------------------------------------------------------------------- */
+#ifndef SCOPE_UART_FAST_BAUD
+#define SCOPE_UART_FAST_BAUD 0    /* 0=115200（交付口径） 1=3.456M（快） 2=1.6M（中） */
+#endif
+#if (SCOPE_UART_FAST_BAUD < 0) || (SCOPE_UART_FAST_BAUD > 2)
+#error "SCOPE_UART_FAST_BAUD must be 0 (115200), 1 (3456000) or 2 (1600000)"
+#endif
+
+#if SCOPE_UART_FAST_BAUD == 1
+#define SCOPE_UART_CD      5U
+#define SCOPE_UART_BAUDGEN 4U        /* 86.4e6 / (5 * 3.456e6) - 1 = 4 */
+#define SCOPE_UART_BAUD    3456000UL /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) */
+#elif SCOPE_UART_FAST_BAUD == 2
 #define SCOPE_UART_CD      6U
-#define SCOPE_UART_BAUDGEN 124U   /* 86.4e6 / (6 * 115200) - 1 = 124 */
+#define SCOPE_UART_BAUDGEN 8U        /* 86.4e6 / (6 * 1.6e6) - 1 = 8 */
+#define SCOPE_UART_BAUD    1600000UL /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) */
+#else
+#define SCOPE_UART_CD      6U
+#define SCOPE_UART_BAUDGEN 124U      /* 86.4e6 / (6 * 115200) - 1 = 124 */
 #define SCOPE_UART_BAUD    115200UL  /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) = 115200 */
+#endif
 #define SCOPE_UART_TX_GUARD 50000U  /* 等 TX FIFO 的上限，防外设异常挂死打印 */
 
 /* SLCR（系统级控制寄存器，PS 私有） */

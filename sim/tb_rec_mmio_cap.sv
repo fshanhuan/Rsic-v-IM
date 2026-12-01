@@ -96,7 +96,7 @@ module tb_rec_mmio_cap;
     logic        m_req, m_we, m_gnt, m_rvalid;
     logic [3:0]  m_wstrb;
     logic        mmio_rvalid_q;
-    logic [5:0]  mmio_idx;
+    logic [6:0]  mmio_idx;   // W3：6 → 7 位（与 rec_mmio 的 idx 端口对齐）
 
     axil_slave #(.GNT_TMO(GNT_TMO)) u_bridge (
         .aclk           (aclk),
@@ -137,7 +137,7 @@ module tb_rec_mmio_cap;
     );
 
     /* ---- 简单总线从端胶合：与 board_top_ps_rec.sv 的 "当拍收、读打一拍" 相同 ---- */
-    assign mmio_idx = m_addr[7:2];
+    assign mmio_idx = m_addr[8:2];
     assign m_gnt    = m_req;                    // rec_mmio 当拍就能收
 
     always_ff @(posedge aclk) begin

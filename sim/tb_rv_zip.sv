@@ -59,19 +59,19 @@ module tb_rv_zip;
     always #10 clk = ~clk;
 
     /* ------------------------------ DUT 端口 ------------------------------ */
-    logic [5:0]  rd_idx   = 6'd0;
+    logic [6:0]  rd_idx   = 7'd0;
     logic [31:0] rd_data;
     /* 软核专用读视图（W7 并发抢读修复）：本 tb 里与 rd_idx 同源，另有一条
      * 专测"两个视图可以同时看不同 idx"（T11）。 */
-    logic [5:0]  cpu_rd_idx = 6'd0;
+    logic [6:0]  cpu_rd_idx = 7'd0;
     logic [31:0] cpu_rd_data;
 
     logic        ps_we    = 1'b0;
-    logic [5:0]  ps_idx   = 6'd0;
+    logic [6:0]  ps_idx   = 7'd0;
     logic [31:0] ps_wdata = 32'd0;
 
     logic        cpu_we    = 1'b0;
-    logic [5:0]  cpu_idx   = 6'd0;
+    logic [6:0]  cpu_idx   = 7'd0;
     logic [31:0] cpu_wdata = 32'd0;
 
     /* ★ 采样器抽头：抓的是**弹出**（pop_en 单拍 + pop_data），不是 FIFO 写入。

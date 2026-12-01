@@ -43,7 +43,7 @@ module tb_recorder;
 
     /* ---------------- DUT 互连 ---------------- */
     logic        ext_we;
-    logic [5:0]  ext_idx;
+    logic [6:0]  ext_idx;
     logic [31:0] ext_wdata, ext_rdata;
     logic [31:0] d_wb_pc;
     logic        d_have_inst;

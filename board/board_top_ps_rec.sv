@@ -36,6 +36,15 @@
  *     tb_board_top_uart / tb_console / tb_boot / tb_irq / tb_clint 都依赖它）；
  *     36.111 MHz 只从这里传下去，且**只影响采样器分频**，不影响 board_top 内部。
  *
+ * ★★ W3（2026-12-01）：**采样节拍变成运行时寄存器**，`CLK_HZ/POLL_HZ` 降级成"默认值"。
+ *   `rec_mmio` 新增 `idx64 SAMPLE_PERIOD`（0x100，RW，复位 312 = 0x138，钳 8..4095），
+ *   经 `adc_period` 接到 `xadc_sampler.period`。同一颗位流两种模式：
+ *       312（三通道，4×3×26）⇒ fs = fclk/312 ≈ 115.7 kSa/s —— 上电默认，与改前逐拍一致
+ *       104（单通道，4×1×26）⇒ fs = fclk/104 ≈ 347.2 kSa/s —— 3 倍，零时序风险
+ *   `CLK_HZ/POLL_HZ` 两个参数**保留**但只用来算"period 端口悬空时的默认值"
+ *   （PERIOD_DEF，312），不再参与正常运行；老 TB 不接 period 时逐拍不变。
+ *   ★ 顺带把 MMIO 索引从 6 位扩到 7 位（0..127）：`m_addr[8:2]`，0..63 逐位不变。
+ *
  * ★★ 2026-11-29 v2（RTL-A + RTL-B 的前半）：DAC 通路复原 + 波形发生器 + 块门控。
  *   三件事，一个位流：
  *   1) **DAC 真的接出去了**（v1 这里是 `.dac_wr()`/`.dac_data()` 悬空、`.dac_byte_eff(8'hFF)`）：
@@ -68,7 +77,7 @@ module board_top_ps_rec #(
     parameter IROM_INIT  = "prog.hex",
     parameter IROM_BOOT  = 0,
     parameter int CLK_HZ  = 36_111_000,   // = PS FCLK_CLK0 实测值（JTAG 启动档）
-    parameter int POLL_HZ = 115_740       // = CLK_HZ/312（整数除法正好 312）
+    parameter int POLL_HZ = 115_740       // = CLK_HZ/312（整数除法正好 312；W3 起只算默认值）
 ) (
     input  logic        fclk,             // PS FCLK_CLK0（XDC 按 36.36 MHz 约束；实测 36.111 MHz）
     input  logic        periph_resetn,    // PS peripheral_aresetn
@@ -147,14 +156,17 @@ module board_top_ps_rec #(
     input  logic        s_axil_mmio_rready
 );
 
-    localparam int unsigned MMIO_IDX_W = 6;   // 只用低 6 位当寄存器索引（m_addr[7:2]）
+    /* ★ W3（2026-12-01）：7 位 ⇒ PS 侧寄存器号 0..127（字节偏移 0x000..0x1FC）。
+     *   取 m_addr[8:2]（原来是 [7:2]）；0..63 的偏移/语义/时序逐位不变，
+     *   idx64 起是"第二页"（第一个号 = SAMPLE_PERIOD / 0x100）。 */
+    localparam int unsigned MMIO_IDX_W = 7;   // 只用低 7 位当寄存器索引（m_addr[8:2]）
 
     logic rst;
     assign rst = ~periph_resetn;
 
     /* ================= 1. SoC 本体（CPU + IROM/DRAM + DRAM 的 AXI 从口） ================= */
     logic        ext_we;
-    logic [5:0]  ext_idx;
+    logic [6:0]  ext_idx;
     logic [31:0] ext_wdata;
     logic [31:0] ext_rdata;
 
@@ -236,14 +248,17 @@ module board_top_ps_rec #(
     /* ---- 简单总线从端：rec_mmio（当拍收，读打一拍） ---- */
     logic        mmio_rvalid_q;
     logic [31:0] mmio_rdata_q;
-    logic [5:0]  mmio_idx;
+    logic [6:0]  mmio_idx;             // W3：6 → 7 位（PS 侧 addr[8:2]）
 
     /* ★ v2.3 Tier2：idx 的**读**视图是"PS 优先"的两主 mux。
      *   PS 在发事务的那一拍优先（它当拍要把 mmio_rdata_comb 采进 mmio_rdata_q），
      *   其余时间 CPU 的读地址直通 rec_mmio —— 软核程序就靠这条路读 idx40/idx54。
      *   写没有这个问题：rec_mmio 的写口仍旧只有 PS（下面 .we 就是 m_req&m_we），
      *   CPU 的写只去 rv_bridge 的发布口，碰不到采集配置。 */
-    assign mmio_idx = m_req ? m_addr[7:2] : ext_idx;
+    /* ★ W3（2026-12-01）：索引 6 → 7 位 ⇒ 取 `m_addr[8:2]`（原来是 `[7:2]`）。
+     *   AXI 地址是字节地址，所以 idx = addr >> 2；bit2..8 = 7 位 = 0..127。
+     *   0..63 的事务拿到与改前**完全相同**的 idx（高位为 0），逐位不变。 */
+    assign mmio_idx = m_req ? m_addr[8:2] : ext_idx;
     assign m_gnt    = m_req;                 // rec_mmio 当拍就能收
 
     always_ff @(posedge fclk) begin
@@ -266,7 +281,7 @@ module board_top_ps_rec #(
      * 与"有一帧等我压"同形）。所以软核侧这 8 个号**用 rv_zip 自己的第二份译码**
      * 覆盖掉，PS 侧照旧走 mmio_rdata_comb（下面 §2c 的 cpu_rd_data）。
      * 其它 idx（0..25 / 34..63）仍然是"PS 优先"，与既有行为逐位一致。 */
-    assign ext_rdata = ((ext_idx >= 6'd26) && (ext_idx <= 6'd33))
+    assign ext_rdata = ((ext_idx >= 7'd26) && (ext_idx <= 7'd33))
                        ? rv_zip_cpu_rd_data : mmio_rdata_comb;
 
     /* ================= 2b. v2.3 Tier2：软核桥（IROM 写窗口 + 发布寄存器）================= */
@@ -276,7 +291,7 @@ module board_top_ps_rec #(
         .rd_idx     (mmio_idx),
         .rd_data    (rv_rd_data),
         .ps_we      (m_req & m_we),
-        .ps_idx     (m_addr[7:2]),
+        .ps_idx     (m_addr[8:2]),
         .ps_wdata   (m_wdata),
         .cpu_we     (ext_we),
         .cpu_idx    (ext_idx),
@@ -302,6 +317,10 @@ module board_top_ps_rec #(
     logic        adc_run, adc_acq_reset;
     logic [8:0]  adc_rate_div;
     logic [10:0] adc_frame_ns;
+    /* ★ W3（2026-12-01）：idx64 SAMPLE_PERIOD → xadc_sampler.period。
+     * 只在这一根线上跑："每个采样节拍多少拍"（复位 312 = 0x138，RW，钳 8..4095）。
+     * 312 ⇒ fclk/312 ≈ 115.7 kSa/s（三通道）· 104 ⇒ fclk/104 ≈ 347.2 kSa/s（单通道）。 */
+    logic [15:0] adc_period;
     logic        adc_blk;             // v2：idx38.bit3 块门控 → 采样器
     logic        adc_frame_stb;
     logic [15:0] adc_frame_cnt;
@@ -321,7 +340,7 @@ module board_top_ps_rec #(
      * + 结果区 1024×32（写 = 软核 push，读 = PS）+ idx26..33 的寄存器面。
      *
      * 读口与 u_rv 同源（`mmio_idx` = PS 优先的两主 mux）；PS 写口用 `m_req & m_we`
-     * + `m_addr[7:2]` + `m_wdata`（与 u_rv 逐根一致）；软核写口用 EXT_MMIO 的
+     * + `m_addr[8:2]` + `m_wdata`（与 u_rv 逐根一致）；软核写口用 EXT_MMIO 的
      * `ext_we/ext_idx/ext_wdata`。
      *
      * ★ idx 不重叠：rv_bridge 认 21/55..63，rv_zip 只认 26..33。rec_mmio 的读数据
@@ -349,7 +368,7 @@ module board_top_ps_rec #(
         .cpu_rd_idx  (ext_idx),
         .cpu_rd_data (rv_zip_cpu_rd_data),
         .ps_we      (m_req & m_we),
-        .ps_idx     (m_addr[7:2]),
+        .ps_idx     (m_addr[8:2]),
         .ps_wdata   (m_wdata),
         .cpu_we     (ext_we),
         .cpu_idx    (ext_idx),
@@ -482,6 +501,8 @@ module board_top_ps_rec #(
         // v1 采集引擎：idx47 PRE_DEPTH / idx48 RATE_DIV / idx49 FRAME_NS / idx50 GCTL
         .adc_run (adc_run), .adc_rate_div (adc_rate_div),
         .adc_frame_ns (adc_frame_ns), .adc_acq_reset (adc_acq_reset),
+        /* ★ W3：idx64 SAMPLE_PERIOD（采样节拍，复位 312）→ 采样器 */
+        .adc_period (adc_period),
         /* v2 块门控：idx38.bit3 → xadc_sampler.blk（`PROD 2`） */
         .adc_blk (adc_blk),
         .adc_frame_stb (adc_frame_stb),
@@ -508,8 +529,8 @@ module board_top_ps_rec #(
     );
 
     xadc_sampler #(
-        .CLK_HZ  (CLK_HZ),      // 36_111_000（PS 实测 fclk）
-        .POLL_HZ (POLL_HZ),     // 115_740 ⇒ PERIOD = 312 拍 = fclk/312
+        .CLK_HZ  (CLK_HZ),      // 36_111_000（PS 实测 fclk）—— ★ 只算 PERIOD_DEF 默认值
+        .POLL_HZ (POLL_HZ),     // 115_740 ⇒ PERIOD_DEF = 312（period 端口悬空时才用）
         .FIFO_AW (10),
         /* ★ 打开 v1 采集引擎：RATE_DIV 抽取 / FRAME_NS 帧边界 /
          *   GCTL.RUN 写闸门 / GCTL.RESET 清空。老 TB 不传这个参数（默认 0），
@@ -533,6 +554,10 @@ module board_top_ps_rec #(
          * 网络表证据：`u_xadc/DEN = <const0>`、`DADDR = 0x16`（正好是状态机的复位值）。
          * ★ 教训：改端口连接时**必须逐项对照原列表**，漏一根输入 Vivado 不报错。 */
         .en  (adc_en),
+        /* ★ W3（2026-12-01）：采样节拍 = idx64 SAMPLE_PERIOD（运行时寄存器）。
+         * 复位 312 = 三通道 ⇒ 上电行为与改前**逐拍一致**；写 104 = 单通道 ⇒ 3 倍速。
+         * 采样器内部只有节拍发生器消费它，FIFO/帧计数/ADC_CNT 都不受影响。 */
+        .period (adc_period),
         /* ★★ core_e1（2026-11-29）：**通道选择交回 rec_mmio**。
          * v1「方案 A」把这三根硬钉成 0x00/0x00/0、只读片内温度（理由见上面的历史注释，
          * 那是"不改端口"的临时办法）。真板实测：`MEAS min=2553 max=2570` = 41.8 °C，

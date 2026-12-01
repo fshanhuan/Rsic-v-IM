@@ -74,6 +74,7 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 from jtag_shell import (  # noqa: E402  - 必须在 sys.path 调整之后
+    DEFAULT_BAUD,
     JtagLink,
     build_tcl,
     mb_from_banner,
@@ -196,7 +197,8 @@ def resolve_mb(args):
             # --dry-run 的硬约束是不开串口、不 import pyserial，所以这条来源只能拒。
             raise ArgError("--dry-run 不读串口，--from-banner 要真板子；这次请改用 "
                            "--mb-line/--mb-len/--mb-req 或 --from-capture <cap_*.txt>")
-        return mb_from_banner(args.from_banner, args.banner_timeout)
+        return mb_from_banner(args.from_banner, args.banner_timeout,
+                              getattr(args, "baud", DEFAULT_BAUD))
 
     raise ArgError("没有邮箱地址。三种给法任选其一：\n"
                    "  1) --mb-line 0x6820 --mb-len 0x681c --mb-req 0x6818（三个一起给）\n"
@@ -344,6 +346,9 @@ def main(argv=None):
         description="经 JTAG 邮箱跑一轮命令并录成 accept.py --transport raw 能吃的抓包"
                     "（不重烧、不停核；小节标记由本工具在主机侧合成）")
     parser.add_argument("--port", default=DEFAULT_PORT, help="串口，回复字节从这里来（默认 %(default)s）")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD,
+                        help="串口波特率（默认 %(default)s）。固件 SCOPE_UART_FAST_BAUD=1 "
+                             "时是 3456000，=2 时是 1600000；主机必须同步，否则回包全是乱码")
     parser.add_argument("--cmds", required=True,
                         help="逗号分隔的命令，顺序原样执行，例如 \"VER,STAT\"")
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR,
@@ -400,11 +405,11 @@ def main(argv=None):
         return 0
 
     out_dir = repo_path(args.out_dir)
-    say("[live] mb line=0x%X len=0x%X req=0x%X port=%s cmds=%s"
-        % (mb["line"], mb["len"], mb["req"], args.port, "|".join(cmds)))
+    say("[live] mb line=0x%X len=0x%X req=0x%X port=%s baud=%d cmds=%s"
+        % (mb["line"], mb["len"], mb["req"], args.port, args.baud, "|".join(cmds)))
 
     link = JtagLink(args.port, mb["line"], mb["len"], mb["req"],
-                    xsdb=repo_path(args.xsdb))
+                    xsdb=repo_path(args.xsdb), baud=args.baud)
     try:
         link.start()
         stream, secs, tbin, rows, failures = run_session(link, cmds)

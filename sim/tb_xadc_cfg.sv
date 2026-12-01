@@ -54,7 +54,7 @@ module tb_xadc_cfg;
 
     /* ------------------------------ MMIO 写口 ------------------------------ */
     logic        we    = 1'b0;
-    logic [5:0]  idx_i = 6'd0;
+    logic [6:0]  idx_i = 7'd0;
     logic [31:0] wdata = 32'd0;
     logic [31:0] rdata;
 

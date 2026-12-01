@@ -30,12 +30,30 @@
  *   （do_wr 组合自 st），指针与计数全部交给下面的 FIFO 块。
  *
  * ★ 2026-11-29 v1 采集引擎（`ACQ_EN=1` 时启用；板级 board_top_ps_rec 传 1）
- *   ── 采样节拍：tick 仍是 `PERIOD = CLK_HZ/POLL_HZ` 拍一次。板级现在传
+ *   ── 采样节拍：tick 每 `period` 拍一次（见下面「W3 运行时 period」）。
+ *   ── 2026-12-01 之前它是编译期常量 `PERIOD = CLK_HZ/POLL_HZ`：板级传
  *      `CLK_HZ=36_111_000`（PS FCLK_CLK0 实测值）/ `POLL_HZ=115_740`，
  *      整数除法 36_111_000/115_740 = **312** ⇒ fs = 36_111_000/312
  *      = 115,740.4 Sa/s（STAT 实测报 115740，与 SPEC I2 的 fclk/312 一致）。
  *      312 = 4（DCLK→ADCCLK）× 3（序列通道）× 26（ADCCLK/conv），见 SPEC H1。
  *      ★ 这里只改"多久轮询一次"，DRP 的 4 步状态机与 XADC 序列器配置一个字没动。
+ *
+ * ★ W3（2026-12-01）：**采样节拍变成运行时寄存器** `idx64 SAMPLE_PERIOD` ⇒ 端口
+ *   `period[15:0]`（`rec_mmio` 出，复位 312，钳在 8..4095）。同一颗位流两种模式：
+ *     · period = **312** ⇒ 三通道序列（4 × 3 × 26）⇒ fs = fclk/312 ≈ 115.7 kSa/s（现状）
+ *     · period = **104** ⇒ 单通道序列（4 × 1 × 26）⇒ fs = fclk/104 ≈ 347.2 kSa/s（3 倍）
+ *   （fclk = 36.111 MHz 时 104 ⇒ 347,221 Sa/s；题面写的 349 kSa/s 是 fclk≈36.3 MHz 的口径。）
+ *   ── 312/104 只是**两种已标定的取值**，寄存器本身不认"通道数"：它只数拍。
+ *      换序列（DRP 0x41/0x48，见下 v3.0）与换 period 是两件独立的事，必须一起改才对。
+ *   ── 只有节拍发生器（`ph`/`tick`）消费 `period`；DRP 状态机、FIFO、抽取/帧边界
+ *      一个字都没动 ⇒ 改 period **不碰** FIFO 指针/帧计数，也不需要复位任何东西。
+ *   ── `period` 悬空（z/x，老 TB 不接这根线）时退回 `PERIOD_DEF = CLK_HZ/POLL_HZ`，
+ *      所以 tb_xadc_sampler / tb_acq_engine / tb_trig_gate / tb_awg / tb_recorder /
+ *      tb_xadc_cfg 逐拍行为与改前完全一致（tb_trig_gate 就靠它拿 16 拍）。
+ *   ── 合法窗口 8..4095 在这里**再钳一次**（rec_mmio 已经钳过）：越界值不许变成
+ *      "0 拍一次"（那会让节拍发生器每拍都 tick，等于把 DRP 状态机拖死在 S_IDLE）。
+ *   ── 全文件**只有节拍计数器**用过 312/PERIOD；**DRP/配置写的 256 拍看门狗不改**，
+ *      它等的是 DRP 握手（2~3 拍），不是采样节拍 —— 与 period 无关，改它反而是错。
  *   ── `RATE_DIV` 抽取：抽点放在**转换结果 → FIFO 写**之间：第 1、1+R、1+2R…
  *      个转换结果进 FIFO，其余丢弃（不进 FIFO、不增 level），有效采样率 fs/R。
  *   ── `FRAME_NS` 帧边界：每收满 NS 个**真正入 FIFO 的样本**打一拍 `frame_stb`；
@@ -104,8 +122,9 @@
  *   ★★ 仲裁规则（一句话）：**读优先、写只用空闲拍**。
  *     在 `S_IDLE` 里，`tick`（该发起一次转换结果读）优先；只有"本拍无 tick"
  *     才发起 DRP 写。因此：
- *       · 读的 DEN/DRDY 握手一拍都不动，采样节拍永远是 312 拍（判据 fshw 不变）；
- *       · 写最多等一个轮询周期（312 拍 ≈ 8.6 us），固件等 done 的时间尺度是 ms；
+ *       · 读的 DEN/DRDY 握手一拍都不动，采样节拍永远是 period 拍（判据 fshw 跟着 period 走）；
+ *       · 写最多等一个轮询周期（312 拍 ≈ 8.6 us @36 MHz，104 拍 ≈ 2.9 us），
+ *         固件等 done 的时间尺度是 ms；
  *       · 写只会出现在 `S_IDLE`（新状态 `S_CFG_WAIT` 里只有 DRDY 等待），
  *         不可能插进 `S_ISSUE/S_WAIT/S_CAP` 中间去抢 DADDR/DI。
  *     写通路自己也有 256 拍看门狗：DRP 不回应就放弃（`cfg_done` 不置），
@@ -120,6 +139,10 @@
  *     tb_xadc_sampler）逐拍行为与改前完全一致。
  * ============================================================================= */
 module xadc_sampler #(
+    /* ★ W3：这两个参数**不再是节拍本身**，只用来算"老 TB 不接 period 时的默认值"
+     *   `PERIOD_DEF = CLK_HZ/POLL_HZ`（见下面「轮询节拍」）。板级仍然传
+     *   36_111_000 / 115_740 ⇒ PERIOD_DEF = 312，与改前完全同值；
+     *   真正跑的节拍由端口 `period` 决定（idx64，复位 312）。 */
     parameter int CLK_HZ  = 50_000_000,
     parameter int POLL_HZ = 200_000,
     parameter int FIFO_AW = 10,         // 1024 深 × 16 位 = 2 KB
@@ -132,6 +155,11 @@ module xadc_sampler #(
     input  logic        rst,
 
     input  logic        en,
+    /* ---- W3（2026-12-01）：采样节拍 = "每个采样节拍多少拍"（idx64 SAMPLE_PERIOD）----
+     * 板级接 rec_mmio 的 idx64 影子（复位 312，RW，钳 8..4095）。
+     * 312 = 三通道 / 104 = 单通道（见文件头「W3 运行时 period」）。
+     * ★ 悬空（z/x）⇒ 退回 PERIOD_DEF（= CLK_HZ/POLL_HZ），老 TB 逐拍不变。 */
+    input  logic [15:0] period,
     input  logic [6:0]  ch0,
     input  logic [6:0]  ch1,
     input  logic        ch1_en,
@@ -190,10 +218,38 @@ module xadc_sampler #(
     output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
 );
 
-    localparam int PERIOD = (CLK_HZ / POLL_HZ < 2) ? 2 : (CLK_HZ / POLL_HZ);
+    /* ★ W3：原来的 `localparam int PERIOD = CLK_HZ/POLL_HZ` **已删除**，
+     *   节拍改由端口 `period` 决定；下面「轮询节拍」里保留 `PERIOD_DEF`（同一条算式）
+     *   只作为"period 悬空时老 TB 的默认值"，不再参与正常运行。 */
     localparam logic [FIFO_AW:0] DEPTH = (1 << FIFO_AW);
 
-    /* ------------------------------ 轮询节拍 ------------------------------ */
+    /* ------------------------------ 轮询节拍 ------------------------------
+     * tick 每 `period_i` 拍一次（period_i = 端口 period 钳到 8..4095）。
+     *
+     * ★ W3（2026-12-01）：节拍从编译期常量变成运行时寄存器，这里是**唯一**消费
+     *   它的地方。DRP 状态机、FIFO、抽取/帧边界都不看 `period` ⇒ 运行中改 period
+     *   只改"下一次 tick 什么时候来"，FIFO 指针/帧计数/ADC_CNT 全都不受影响。
+     *
+     * ★ PERIOD_DEF 只用于"period 悬空（z/x）"的老 TB：见 case-equality。
+     *   `(^period === 1'bx)` 对 z 向量为真（任何一位是 x/z，归约会得到 x）。
+     *
+     * ★ 比较用 `>=` 而不是 `==`（**这是运行时可改的关键**）：
+     *   若 period 在计数中途**变小**，ph 可能已经超过新的 period-1；用 `==` 就要
+     *   等 ph 数到 65535 再绕回（表现为"写完新 period 后采样停半分钟"），这在板上
+     *   看起来就是死锁。`>=` 让它下一拍就落拍。恒定 period 时 ph 单调 0..period-2，
+     *   两种写法**逐拍等价**，所以老 TB 的节拍一个不差。
+     *
+     * ★ `ph` 在 tick 那一拍归零（不是"减 period"）：改 period 后节拍相位从 0 重来，
+     *   不会出现"0 间隔"（tick 之间至少隔着新的 period 拍，因为落拍后 ph=0）。
+     * -------------------------------------------------------------------- */
+    localparam int PERIOD_DEF = (CLK_HZ / POLL_HZ < 2) ? 2 : (CLK_HZ / POLL_HZ);
+
+    /* period 的硬窗口：8..4095（与 rec_mmio idx64 的钳位一致，这里再钳一次） */
+    wire [15:0] period_clamped = (period < 16'd8)    ? 16'd8    :
+                                 (period > 16'd4095) ? 16'd4095 : period;
+    /* 悬空（z/x）⇒ 老 TB 的默认值；★ 只有"没接"才走这条路，写 0 不算（写 0 钳到 8） */
+    wire [15:0] period_i = (^period === 1'bx) ? PERIOD_DEF[15:0] : period_clamped;
+
     logic [15:0] ph;
     logic        tick;
 
@@ -203,7 +259,7 @@ module xadc_sampler #(
             tick <= 1'b0;
         end else begin
             tick <= 1'b0;
-            if (ph == (PERIOD - 1)) begin
+            if (ph >= (period_i - 16'd1)) begin
                 ph   <= 16'd0;
                 tick <= en;
             end else begin
@@ -260,7 +316,7 @@ module xadc_sampler #(
 
     /* ---------------------- v1 采集引擎：抽取 / RUN 闸门 / 帧边界 ----------------------
      * ★ 位置纪律：抽点与写闸门都放在**这里**（cap_now 之后、FIFO 之前）。
-     *   上面的 DRP 状态机与 XADC 序列器一波不动 ⇒ 采样节拍永远是 312 拍；
+     *   上面的 DRP 状态机与 XADC 序列器一波不动 ⇒ 采样节拍只由 `period`（idx64）决定；
      *   RATE_DIV 只决定"哪些转换结果进 FIFO"，不改 ADC 的转换率。
      * ★ ACQ_EN=0 时把控制输入换成常数，老 TB 的行为与改前逐拍相同。
      * ---------------------------------------------------------------------------- */
@@ -416,7 +472,9 @@ module xadc_sampler #(
                         st <= S_CAP;
                     end else if (wdog == 8'hFF) begin
                         /* 看门狗：DRP 没回应也要往前走，不能把整条链路卡死。
-                         * 256 拍 = 5.12 us @50MHz，远大于 DRP 的 2~3 拍延迟。 */
+                         * 256 拍 = 5.12 us @50MHz，远大于 DRP 的 2~3 拍延迟。
+                         * ★ 与 `period`（idx64）**无关**：它等的是 DRP 握手，不是采样
+                         *   节拍；period 最小时（8 拍）也远比 256 小，所以不用改。 */
                         st <= S_IDLE;
                     end else begin
                         wdog <= wdog + 8'd1;
@@ -505,7 +563,8 @@ module xadc_sampler #(
 
             /* ★ ADC_CNT(idx40) 按**真实转换次数**计：cap_now 一次 +1，
              *   与 RATE_DIV / RUN / FIFO 满都无关。固件读 idx40 的差分
-             *   就是硬件实际转换率（fclk/312），这正是 STAT fshw= 的判据。
+             *   就是硬件实际转换率（fclk/period，period=312 时即 fclk/312），这正是
+             *   STAT fshw= 的判据。
              *   旧写法（只在 do_wr 里 +1）在 RATE_DIV>1 时会把实测速率报小
              *   RATE 倍，FIFO 满时还会停住（老上板症状"adc_cnt 卡在 1024"）。 */
             if (cap_now) sample_cnt <= sample_cnt + 32'd1;
