@@ -959,9 +959,17 @@ typedef signed long long   s64;
 #define SCOPE_UART_BAUDGEN 4U        /* 86.4e6 / (5 * 3.456e6) - 1 = 4 */
 #define SCOPE_UART_BAUD    3456000UL /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) */
 #elif SCOPE_UART_FAST_BAUD == 2
+/* ★★ 实测标定（2026-12-01 深夜，真板）：这组值（CD=6, BAUDGEN=8）出来的
+ *   **实际线路速率是 1,843,200 baud**，不是注释里按 86.4 MHz 算的 1.6 M。
+ *   证据：把 FAST_BAUD=2 构建烧上板后，用 ELF 里的邮箱符号驱动命令、
+ *   在 28 个候选速率上逐一试读，只有 `--baud 1843200` 能读出 `# VER` / `# PLCHK`
+ *   / `# STAT`（其余 27 个全部无回包）。⇒ 参考时钟不是 86.4 MHz；
+ *   "115200 能通" 只锁定乘积、锁不住 ref 本身（见 docs\决策_PL_UART命令通道.md §10）。
+ *   ⇒ 这里必须以**实测值**为准：SCOPE_UART_BAUD 只用于 duty= 的分子与回包，
+ *     写错会让 STAT 的 duty 偏 15%，不会影响链路本身。 */
 #define SCOPE_UART_CD      6U
-#define SCOPE_UART_BAUDGEN 8U        /* 86.4e6 / (6 * 1.6e6) - 1 = 8 */
-#define SCOPE_UART_BAUD    1600000UL /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) */
+#define SCOPE_UART_BAUDGEN 8U
+#define SCOPE_UART_BAUD    1843200UL /* 实测：1,843,200（不是 1.6 M） */
 #else
 #define SCOPE_UART_CD      6U
 #define SCOPE_UART_BAUDGEN 124U      /* 86.4e6 / (6 * 115200) - 1 = 124 */
