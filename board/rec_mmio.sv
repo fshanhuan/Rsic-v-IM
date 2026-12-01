@@ -58,6 +58,15 @@
  *   trigger_unit.fired，这两样都不在本模块手里。本模块只做"存配置 / 出单拍命令 /
  *   收状态"，与 idx47..50 的分工完全一样。
  *
+ * ★ 2026-12-01（W5A）：新增 **idx71 `ETS_PHASE`（0x11C，RW，复位 0）**：
+ *   32 位相位偏置，全 32 位可写可读（读回 = 当前影子值）。它**直接送**
+ *   `awg_dds.phase_off`，在 DDS 里只参与"查表用哪个相位"（`ph_out = ph + phase_off`），
+ *   **不进**相位累加器 ⇒ 改它不改 AWG 频率、只平移输出相位（运行中改 = 相位跳变，
+ *   这是 ETS 的特性）。是"等效时间采样第一步"的硬件半边：固件循环 256 个相位步
+ *   （每步 2^32/256）各采一帧，交错重建出 256× 时间分辨率。
+ *   ★ 这一号**没有**"只写/只读"的拆分，也没有动作位：写什么读什么，一个纯粹的水平
+ *     寄存器。固件侧 `FMT 5` 是另一路的工作，RTL 只负责这个字段。
+ *
  * ★ 2026-11-29：idx47..50 从"仅占号"变成**真有 RTL**（v1 采集引擎的寄存器面）：
  *   47/48/49 是纯配置影子（这里存，采样器用）；50 是命令/状态（单拍动作）；
  *   54 是只读状态（帧边界粘滞位 + frame_cnt/frame_pos）。
@@ -214,6 +223,13 @@ module rec_mmio (
     input  wire         deep_cfg_err,
     input  wire  [16:0] deep_trig_ptr,  // idx70 DEEP_ST
     input  wire  [16:0] deep_depth,
+
+    /* ---- W5A（2026-12-01）：idx71 ETS_PHASE → awg_dds.phase_off ----
+     * 32 位相位偏置，**全宽可写可读**（没有钳位、没有动作位）。板级直接把它接到
+     * `awg_dds.phase_off`；DDS 里只做 `ph_out = ph + phase_off` 的查表偏置，
+     * 所以本寄存器**不改变 AWG 频率**，只平移输出相位（ETS 的时间轴）。
+     * 复位 0 ⇒ 上电与"没有这个功能"逐点相同。 */
+    output logic [31:0] ets_phase,      // idx71 ETS_PHASE：AWG 输出相位偏置
 
     /* ---- v3.0（2026-11-30）：XADC 序列器运行时重配（DRP 写通道）----
      * 为什么需要：BD 里的 `xadc_wiz:3.3` 的 SEQUENCER_MODE 是禁用参数，永远
@@ -460,6 +476,10 @@ module rec_mmio (
      *   arm/force/abort 是**一拍脉冲**（见端口注释），不在这里常驻。 */
     logic [16:0] deep_pre_r, deep_post_r, deep_addr_r;
     logic        deep_arm_r, deep_force_r, deep_abort_r;
+    /* ★ W5A（2026-12-01）：idx71 ETS_PHASE 的影子（32 位全宽，复位 0）。
+     * 没有钳位：相位偏置本来就是个"模 2^32"的圆，任何值都合法（`0xFFFF_FFFF` 就是
+     * -1 LSB 相位），钳位只会把 ETS 的等间隔网格搞乱。 */
+    logic [31:0] ets_phase_r;
     logic        gctl_run_r, gctl_armed_r, gctl_wait_r, acq_reset_r;
     logic        frame_lat_r;
     wire         pre_ok = (pre_depth_r <= frame_ns_r);
@@ -476,6 +496,7 @@ module rec_mmio (
             deep_arm_r   <= 1'b0;
             deep_force_r <= 1'b0;
             deep_abort_r <= 1'b0;
+            ets_phase_r  <= 32'd0;       // W5A：复位 0 ⇒ 相位偏置 0（与改前逐点相同）
             gctl_run_r   <= 1'b1;        // 自由采样上电（见上面 §GCTL 的取舍说明）
             gctl_armed_r <= 1'b0;
             gctl_wait_r  <= 1'b0;
@@ -560,6 +581,11 @@ module rec_mmio (
                     7'd66: deep_pre_r  <= wdata[16:0];
                     7'd67: deep_post_r <= wdata[16:0];
                     7'd68: deep_addr_r <= wdata[16:0];
+                    /* ---- W5A（2026-12-01）：idx71 ETS_PHASE ----
+                     * 纯水平寄存器：32 位全宽存，读回同一个值。**没有**单拍动作、
+                     * 没有钳位、不影响任何状态机 —— 它只喂 awg_dds.phase_off。
+                     * 写它的下一拍 DDS 的查表相位就偏了（输出相位跳变，是 ETS 的特性）。 */
+                    7'd71: ets_phase_r <= wdata;
                     default: ;
                 endcase
             end else if (gctl_armed_r && trig_fired) begin
@@ -590,6 +616,9 @@ module rec_mmio (
     assign deep_abort   = deep_abort_r;
     assign deep_rd_en   = we && (idx == 7'd68);
     assign deep_rd_addr = deep_rd_en ? wdata[16:0] : deep_addr_r;
+
+    /* W5A：idx71 ETS_PHASE 的影子 → 板级 → awg_dds.phase_off（同一个值，无组合加工） */
+    assign ets_phase    = ets_phase_r;
 
     /* ------------------------------ S4 触发寄存器 ------------------------------
      * 只有 th/mode/en/clear 四个位域；没有"触发窗宽/迟滞"（11-22 就没有）。
@@ -814,6 +843,9 @@ module rec_mmio (
             7'd68: rd_adc = {15'b0, deep_addr_r};
             7'd69: rd_adc = {16'b0, deep_rd_data};
             7'd70: rd_adc = deep_st_w;
+            /* ★ W5A（2026-12-01）idx71 ETS_PHASE：读回 = 当前影子值（写什么读什么，
+             * 全 32 位；`0xFFFF_FFFF` 也原样读回，不做任何符号/钳位加工）。 */
+            7'd71: rd_adc = ets_phase_r;
             /* idx54 FRAME_ST（v1 新增只读状态，占"留号未用"的 54）：
              *   [31:16] frame_cnt   已完成帧数
              *   [15]    frame_lat   帧边界粘滞位（GCTL.RESET 清）

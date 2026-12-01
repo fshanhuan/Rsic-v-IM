@@ -411,6 +411,10 @@ module board_top_ps_rec #(
     logic [ 3:0] awg_div;
     logic [ 7:0] awg_amp, awg_offset, awg_duty;
     logic [31:0] dds_tuning;
+    /* ★ W5A（2026-12-01）：idx71 ETS_PHASE —— DDS 的输出相位偏置。
+     * 一根线直连 rec_mmio.ets_phase → awg_dds.phase_off，中间没有任何加工：
+     * 写寄存器 = 下一拍查表相位就偏了（ETS 靠这个平移时间轴）。 */
+    logic [31:0] ets_phase;
     logic [ 7:0] awg_code;
     logic        awg_valid;
     logic        dac_sw_wr;           // rec_mmio → idx34 写脉冲（软件 DAC）
@@ -505,6 +509,8 @@ module board_top_ps_rec #(
         .awg_shape (awg_shape), .awg_en (awg_en), .awg_div (awg_div),
         .awg_amp (awg_amp), .awg_offset (awg_offset), .awg_duty (awg_duty),
         .dds_tuning (dds_tuning),
+        /* ★ W5A（2026-12-01）：idx71 ETS_PHASE → awg_dds.phase_off（§3c 的 .phase_off） */
+        .ets_phase (ets_phase),
 
         // ADC / FIFO
         .adc_en (adc_en), .adc_clr_ovf (adc_clr_ovf), .adc_rd_en (adc_rd_en),
@@ -687,6 +693,8 @@ module board_top_ps_rec #(
      *   引脚上的字节），不再接 mux 的输入侧。差别只在"复位/未写"的瞬间：
      *   接输入侧会读到 dac_data_r 的影子（老版本复位是 0xFF，真板上给了假的
      *   `pair=0x0000ff04`，与 H6 的老签名撞车）；接 dac_d 才是"引脚上到底是几"。
+     * ★ W5A（2026-12-01）：`.phase_off` 接 `idx71 ETS_PHASE`（上面 §3a 的 ets_phase）。
+     *   复位 0 ⇒ 与改前逐点相同；运行时改它只平移输出相位，不动频率（见 awg_dds 头）。
      * ======================================================================== */
     awg_dds u_awg (
         .clk    (fclk),
@@ -698,6 +706,7 @@ module board_top_ps_rec #(
         .offset (awg_offset),
         .duty   (awg_duty),
         .tuning (dds_tuning),
+        .phase_off (ets_phase),         // ★ W5A：idx71 ETS_PHASE
         .sample_tick (adc_sample_stb),
         .code   (awg_code),
         .valid  (awg_valid)

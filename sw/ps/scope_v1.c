@@ -186,7 +186,12 @@ static char  g_cmdline[SCOPE_LINE_MAX];                    /* 64 B */
 static char *g_argv[SCOPE_ARG_MAX + 2];                    /* 32 B */
 
 /* --- 1.3 数据缓冲 --------------------------------------------------------- */
-static u16 g_samp[SCOPE_NS_MAX];                           /* 2,048 B 一帧样本 */
+/* ★ v3.4（W3）：容量从 1024 扩到 2048（SCOPE_SAMP_MAX = 2×帧长上限）。
+ * 目的只有一个：`FFT` 的 fp= 要**一次取到严格相邻的两帧**（见 SCOPE_SAMP_MAX
+ * 的注释）。所有"用 g_samp"的地方都只碰前 n 个（n = 这一帧的点数 ≤ 1024）：
+ * frame_send / env_build / alm_frame_scan / feat10 / rv_irom_word / FMT2/3 的
+ * 编码器 / host 自测的逐点比对 —— 全部以 n 或 g_ns 为界，没有一处读满数组。 */
+static u16 g_samp[SCOPE_SAMP_MAX];                         /* 4,096 B 两帧样本 */
 static u16 g_env[SCOPE_ENV_VALS];                          /*   512 B 包络 128 对 */
 
 /* --- 1.4 影子状态 ---------------------------------------------------------
@@ -195,6 +200,9 @@ static u16 g_env[SCOPE_ENV_VALS];                          /*   512 B 包络 128
  *   rec_mmio 里也只有写、读返回 0。所以这些配置**只能**记在软件里。
  *   写寄存器是"尽力而为"：PL 没实现就只是被忽略，状态照样自洽。 */
 static u32 g_rate;      /* 4 B  采样率分频 1..256（默认 1 → fs=fclk/312） */
+static u32 g_period;    /* 4 B  采样节拍（idx64）：312=三通道 / 104=单通道 3× */
+static u32 g_pre;       /* 4 B  最近一次 `PRE n` 的 n（1..8）：FMT 4 深存储的
+                         *      预触发点数 = 1024×g_pre（一帧 = 1024 点） */
 static u32 g_ns;        /* 4 B  每帧点数 16..1024（默认 1024） */
 static u32 g_ch;        /* 4 B  通道 0..2（默认 0） */
 static u32 g_lvl;       /* 4 B  触发电平 0..4095（默认 2048 = 半量程） */
@@ -296,10 +304,9 @@ static u32 g_fft_us;         /* 4 B  最近一次 FFT 的纯计算耗时（µs�
 /* FFT 工作区：1024 点 32 位实/虚部。放在 .bss（不占 .text），共 8 KB。 */
 static s32 g_fft_re[SCOPE_FFT_MAX];   /* 4,096 B */
 static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
-/* v2.6（W2）：`FFT` 的第一帧副本 —— 相位差法要**两帧同时在手**（y1/y2），
- * 而 frame_grab() 只往 g_samp 里写，第二次取帧会把第一帧冲掉，所以这里留一份。
- * 只在 fn_fft 里用（逐点 u16 拷贝，n ≤ 1024）。2,048 B 从 OCM 余量里拿。 */
-static u16 g_fft_prev[SCOPE_FFT_MAX];  /* 2,048 B */
+/* ★ v3.4（W3）：原来这里有一份 g_fft_prev[1024]（2,048 B）存第一帧，因为两帧
+ * 要同时在手。现在两帧**一次取进 g_samp**（frame_grab(2n)），第一帧 = g_samp[0..n)，
+ * 第二帧 = g_samp[n..2n)，那份副本不再需要 —— 删掉正好抵掉 g_samp 加大的 2 KB。 */
 
 /* --- 1.8 v2.1：AWG 影子 ---------------------------------------------------
  * idx22(AWG_CFG) 与 idx51(REC_DDS) **都是只写**（board/rec_mmio.sv 2026-11-29
@@ -698,8 +705,15 @@ static u32 rvz_encode(const u16 *v, u32 n, u8 *out, u32 cap)
  *   这里只保证"寄存器写进去以后读回来是什么"与 RTL 一致。
  *   GCTL.RESET(bit2) 照 RTL 做：清 FIFO 指针/level/ovf/idx40，**不动 run**。 */
 #define HOST_FIFO_DEPTH 1024U     /* board/xadc_sampler.sv FIFO_AW=10 ⇒ 1024 深 */
+/* ★ v3.4（W3）：假"当前输入波形"的容量也是 2×帧长 —— FFT 用 frame_grab(2n) 取
+ * 严格相邻的两帧，host 上就必须记得住 2048 个样本（真板是采样器自己续，host 是
+ * 测试灌进来的）。回放按 FIFO 空位**分块**续，不是一次全推进去：FIFO 只有 1024 深，
+ * 一次 push 2048 会丢掉后半段（那正是"两帧不相邻"的假象）。 */
+#define HOST_SRC_MAX (SCOPE_NS_MAX * 2U)
 
-static u32 g_mm[64];              /* 256 B 假寄存器窗口 */
+/* ★ v3.4（W3）：假寄存器窗口从 64 扩到 **128** —— 索引空间扩到 7 位后
+ * idx64..70（SAMPLE_PERIOD / DEEP_*）不再和 0..6 别名。掩码同步改成 & 127U。 */
+static u32 g_mm[128];             /* 512 B 假寄存器窗口（idx 0..127） */
 static u32 g_wave_phase;          /*   4 B 假波形相位 */
 /* v2.1：1 = 假模型按 v2.1 位流建模 idx22/idx51（idx58 高字节 = 真正送 DAC 的字节）；
  * 0 = 按 v1 位流建模（idx22/idx51 没译码，idx58 高字节硬接 8'hFF）。BODE 的
@@ -738,7 +752,9 @@ static u32 g_host_refill = 0U;
  * ★ 例外：g_host_refill（PROD 2 块模式）补的是 blk_arm 里 RESET→RUN 之后
  *   那一块，是测试近似，故意不跟 run 闸门走（见那个开关自己的注释）。 */
 static u32 g_host_run = 1U;
-static char g_out[4096];          /* 4 KB 自测输出捕获（只在 host 里用） */
+static char g_out[24576];         /* 24 KB 自测输出捕获（只在 host 里用）：
+                                   * ★ v3.4（W4）：FMT 4 一条 CAP 最多发 9 帧 × 2061 B
+                                   * （PRE 8 ⇒ 9216 点）≈ 18.5 KB + 收尾行，4 KB 装不下。 */
 static u32 g_out_len;             /*   4 B */
 static u32 g_tx_bytes;            /*   4 B */
 /* 假 FIFO 本体：wp/rp 是**累计**计数，level = wp - rp（等价 RTL 的 cnt） */
@@ -756,10 +772,12 @@ static u32 g_host_rp;
  *                    在排空之后 arm；回放只发生一次，所以短帧仍然是短帧）
  *   g_host_lvl_stuck 故障注入：ADC_ST 的 level 位恒 1（排空上限判据）
  *   g_host_pops      ADC_CTL.POP 的写次数（排空上限判据的确定性观测口） */
-static u32 g_host_src[HOST_FIFO_DEPTH];
+static u32 g_host_src[HOST_SRC_MAX];
 static u32 g_host_src_n;
 static u32 g_host_src_quiet;
 static u32 g_host_arm;
+/* v3.4：本次"续帧"已经回放到 g_host_src 的第几个（分块续，见 HOST_SRC_MAX 注释） */
+static u32 g_host_replay_pos;
 static u32 g_host_lvl_stuck;
 static u32 g_host_pops;
 /* 开机顺序断言用：记录"第一次 MMIO 访问"发生的那一刻已经打印了什么。 */
@@ -900,8 +918,7 @@ static void host_fifo_fill(u32 n);
  *   g_host_zip_badcmp 编码器看到的第 0 点被改（CRC 仍自洽 ⇒ badcmp）
  *   g_host_zip_badlen 非 0 = 发布这个字数（0 或 >1024 ⇒ badlen） */
 #define HOST_ZIP_TAP_N 1024U
-static u32 g_host_zip_ver = RV_ZIP_VER_MAGIC;  /* idx33 读回值；0 = 老位流 */
-static u32 g_host_tap[HOST_ZIP_TAP_N];         /* tap 缓冲（存 v<<4） */
+static u32 g_host_zip_ver = RV_ZIP_VER_MAGIC;  /* idx33 读回值；0 = 老位流 */static u32 g_host_tap[HOST_ZIP_TAP_N];         /* tap 缓冲（存 v<<4） */
 static u32 g_host_tap_n;                       /* 武装之后已经录了几个（弹出计数 0..1024） */
 static u32 g_host_tap_arm;                     /* 1 = PS 写过 idx32，正在录这一帧 */
 static u32 g_host_tap_addr;
@@ -922,6 +939,29 @@ static u32 g_host_zip_badcmp;
 static u32 g_host_zip_badlen;   /* 非 0 = 发布这个字数（>1024 ⇒ badlen 边界） */
 static u32 g_host_zip_len0;     /* 1 = 发布 len=0（另一条 badlen 边界） */
 static u32 g_host_zip_ops;      /* 固件**读** idx26..33 的次数（"一次也不多读"判据） */
+
+/* --- v3.4（W4）：假 deep_mem（idx65..70）-----------------------------------
+ * 只建模**寄存器可见的效果**（与真 RTL 的"可见效果"逐条对齐，见 docs §12.2）：
+ *   · 写 DEEP_PRE/POST ⇒ 影子，读回就是它（固件用它做"位流有没有 W4"的探针）；
+ *   · 写 DEEP_CTL.bit0(arm) ⇒ 锁存 depth=pre+post、armed=1、done=0；
+ *     bit1(force) ⇒ done=1（真 RTL 要等收满 post 个样本，host 上没有采样器自己
+ *     跑，所以立刻冻结 —— 固件 deep_capture() 的"边排边等"在真的板上才有意义）；
+ *     bit2(abort) ⇒ 清 done/armed/depth；
+ *   · 读 DEEP_CTL ⇒ {done, armed, cfg_err}；读 DEEP_ST ⇒ {trig_ptr, depth}；
+ *   · 写 DEEP_ADDR = k ⇒ 锁存 data = ((k*7)&0xFFF)<<4（左对齐 16 位，与 fifo_drain
+ *     的口径一致）。这个图案让 host 能逐点核对"发出去的帧体确实来自 idx68/69"。 */
+static u32 g_host_deep_pre;
+static u32 g_host_deep_post;
+static u32 g_host_deep_addr;
+static u32 g_host_deep_data;
+static u32 g_host_deep_armed;
+static u32 g_host_deep_done;
+static u32 g_host_deep_cfg_err;
+static u32 g_host_deep_depth;
+static u32 g_host_deep_trig;
+/* 1 = 位流有 W4 寄存器面（缺省）；0 = 模拟老位流（idx65..70 写丢弃、读回 0），
+ * 固件必须据此回 501 not_impl，而不是拿 0 当数据发。 */
+static u32 g_host_deep_present = 1U;
 
 /* 冻结 + 假软核跑一趟（第 1024 个**被弹出**的样本落盘那一拍调用，见上面的注释）。
  * 调用点已经清掉 g_host_tap_arm（= RTL 的 tap_arm<=0），这里只负责换半区 + 发布。 */
@@ -1031,8 +1071,10 @@ static void host_fifo_push(u32 code)
     u32 raw = (code & SCOPE_ADC_MASK) << SCOPE_ADC_SHIFT;
     u32 was_empty = (host_level() == 0U) ? 1U : 0U;
 
-    /* v2.4：把这一帧的码值记成"当前输入波形"（回放用，见上面的状态注释） */
-    if ((g_host_src_quiet == 0U) && (g_host_src_n < HOST_FIFO_DEPTH)) {
+    /* v2.4：把这一帧的码值记成"当前输入波形"（回放用，见上面的状态注释）
+     * ★ v3.4：上限从 FIFO 深度改成 HOST_SRC_MAX（2048）—— 波形记录与 FIFO 深度
+     *   无关，它就是"上游会继续给的样本序列"。 */
+    if ((g_host_src_quiet == 0U) && (g_host_src_n < HOST_SRC_MAX)) {
         g_host_src[g_host_src_n++] = code & SCOPE_ADC_MASK;
     }
     g_mm[IDX_ADC_CNT]  = g_mm[IDX_ADC_CNT] + 1U;
@@ -1054,15 +1096,21 @@ static void host_fifo_push(u32 code)
     host_st_refresh();
 }
 
-/* 把"当前输入波形"按原值再 push 一遍（= 排空之后采样器续上的那一帧）。
- * quiet 保证回放不会改变波形本身（否则第二帧会越回放越长）。 */
-static void host_src_replay(void)
+/* 把"当前输入波形"按原值再 push 一遍（= 排空之后采样器续上的那一段）。
+ * ★ v3.4：**分块**续 —— 每次只填满 FIFO 的空位，arm 一直有效到 g_host_src 放完。
+ *   这样 frame_grab(2n) 能拿到 2048 个**连续的**样本（第一块 1024 弹走之后，
+ *   下一次"level==0 的 ADC_ST 读"续上第二块）。quiet 保证回放不改变波形本身。 */
+static void host_src_replay_chunk(void)
 {
     u32 i, quiet = g_host_src_quiet;
+    u32 room = HOST_FIFO_DEPTH - host_level();
 
     g_host_src_quiet = 1U;
-    for (i = 0U; i < g_host_src_n; i++) { host_fifo_push(g_host_src[i]); }
+    for (i = 0U; (i < room) && (g_host_replay_pos < g_host_src_n); i++) {
+        host_fifo_push(g_host_src[g_host_replay_pos++]);
+    }
     g_host_src_quiet = quiet;
+    if (g_host_replay_pos >= g_host_src_n) { g_host_arm = 0U; }
 }
 
 static void host_adc_convert(void)
@@ -1137,10 +1185,11 @@ static inline u32 mmio_rd(u32 idx)
         u32 v = g_mm[IDX_ADC_ST];
 
         if ((g_host_arm != 0U) && ((v & ADC_ST_LEVEL) == 0U)) {
-            g_host_arm = 0U;
             /* v3.2：run=0 ⇒ 采样器不写 FIFO，"续帧"永远不来。见 g_host_run
-             * 的注释：这条闸门就是自测能复现"STOP 之后 503"的地方。 */
-            if (g_host_run != 0U) { host_src_replay(); }
+             * 的注释：这条闸门就是自测能复现"STOP 之后 503"的地方。
+             * ★ v3.4：分块续 —— 一次只填 FIFO 空位，arm 保持到 src 放完，
+             *   所以 frame_grab(2048) 能真拿到 2048 个连续样本。 */
+            if (g_host_run != 0U) { host_src_replay_chunk(); }
         }
         return v;
     }
@@ -1155,13 +1204,13 @@ static inline u32 mmio_rd(u32 idx)
         if ((g_host_ch0 == XADC_DRP_CFG41) || (g_host_ch0 == XADC_DRP_CFG49)) {
             g_mm[IDX_ADC_CNT] += 2U;
         }
-        return g_mm[idx & 63U];
+        return g_mm[idx & 127U];
     }
     if (idx == IDX_ADC_LAST) {
         if ((g_host_ch0 == XADC_DRP_CFG41) || (g_host_ch0 == XADC_DRP_CFG49)) {
             return g_host_cfg[g_host_ch0 & 0x3FU];
         }
-        return g_mm[idx & 63U];
+        return g_mm[idx & 127U];
     }
     /* v2.5：idx22 的读回（rec_mmio.sv 的 `6'd22`，core_e1 起）。
      * 语义逐位照 RTL：{duty, offset, amp, div, 1'b0, en, shape} —— bit3 是空洞，
@@ -1203,7 +1252,20 @@ static inline u32 mmio_rd(u32 idx)
             break;
         }
     }
-    return g_mm[idx & 63U];
+    /* v3.4（W4）：假 deep_mem 的读口（DEEP_PRE/POST/ADDR 走通用 g_mm 影子） */
+    if ((idx >= IDX_DEEP_CTL) && (idx <= IDX_DEEP_ST) && (g_host_deep_present == 0U)) {
+        return 0U;                     /* 老位流：未译码的 idx 读回 0 */
+    }
+    if (idx == IDX_DEEP_CTL) {
+        return (g_host_deep_done    ? DEEP_RD_DONE   : 0U)
+             | (g_host_deep_armed   ? DEEP_RD_ARMED  : 0U)
+             | (g_host_deep_cfg_err ? DEEP_RD_CFGERR : 0U);
+    }
+    if (idx == IDX_DEEP_ST) {
+        return ((g_host_deep_trig & 0xFFFFU) << 16) | (g_host_deep_depth & 0xFFFFU);
+    }
+    if (idx == IDX_DEEP_DATA) { return g_host_deep_data; }
+    return g_mm[idx & 127U];
 }
 
 static inline void mmio_wr(u32 idx, u32 v)
@@ -1310,7 +1372,42 @@ static inline void mmio_wr(u32 idx, u32 v)
         /* idx27（只读）/ idx33（只读）：写忽略 */
         return;
     }
-    g_mm[idx & 63U] = v;
+    /* v3.4（W4）：假 deep_mem 的写口。三个动作位都是**一拍脉冲**（写 1 就动作，
+     * 不要求先写 0）—— 与 RTL 一致，也是"第二次采集还能 arm"的前提。 */
+    if ((idx >= IDX_DEEP_CTL) && (idx <= IDX_DEEP_ST)) {
+        if (g_host_deep_present == 0U) { return; }   /* 老位流：写被丢弃 */
+        if (idx == IDX_DEEP_CTL) {
+            if ((v & DEEP_CTL_ARM) != 0U) {
+                g_host_deep_depth   = (g_host_deep_pre + g_host_deep_post) & 0x1FFFFU;
+                g_host_deep_armed   = 1U;
+                g_host_deep_done    = 0U;
+                g_host_deep_cfg_err = 0U;
+                g_host_deep_trig    = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+            }
+            if ((v & DEEP_CTL_FORCE) != 0U) {
+                g_host_deep_trig  = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+                g_host_deep_armed = 0U;
+                g_host_deep_done  = 1U;
+            }
+            if ((v & DEEP_CTL_ABORT) != 0U) {
+                g_host_deep_done    = 0U;
+                g_host_deep_armed   = 0U;
+                g_host_deep_depth   = 0U;
+                g_host_deep_cfg_err = 0U;
+            }
+            return;                        /* CTL 写没有"写什么读什么" */
+        }
+        if (idx == IDX_DEEP_PRE)  { g_host_deep_pre  = v & 0x1FFFFU; }
+        if (idx == IDX_DEEP_POST) { g_host_deep_post = v & 0x1FFFFU; }
+        if (idx == IDX_DEEP_ADDR) {
+            g_host_deep_addr = v & 0x1FFFFU;
+            /* 左对齐 16 位（12 位码在 [15:4]），与 fifo_drain()/FMT 1 同一口径 */
+            g_host_deep_data = ((g_host_deep_addr * 7U) & 0xFFFU) << SCOPE_ADC_SHIFT;
+        }
+        g_mm[idx & 127U] = v;
+        return;
+    }
+    g_mm[idx & 127U] = v;
     if (idx == IDX_ADC_CTL) {
         if ((v & ADC_CTL_CLR_OVF) != 0U) { g_mm[IDX_ADC_ST] &= ~ADC_ST_OVF; }
         if ((v & ADC_CTL_POP) != 0U) {
@@ -1430,13 +1527,14 @@ static void host_src_fill(u32 code, u32 n)
 {
     u32 i;
 
-    if (n > HOST_FIFO_DEPTH) { n = HOST_FIFO_DEPTH; }
+    if (n > HOST_SRC_MAX) { n = HOST_SRC_MAX; }
     for (i = 0U; i < n; i++) { g_host_src[i] = code & SCOPE_ADC_MASK; }
     g_host_src_n = n;
 }
 
-/* 测试驱动（v2.4）：frame_grab() 排空完陈旧样本后调它，告诉假模型"该续帧了"。 */
-static void host_frame_arm(void) { g_host_arm = 1U; }
+/* 测试驱动（v2.4）：frame_grab() 排空完陈旧样本后调它，告诉假模型"该续帧了"。
+ * ★ v3.4：从 g_host_src[0] 重新开始，并按 FIFO 空位分块续（见 host_src_replay_chunk）。 */
+static void host_frame_arm(void) { g_host_arm = 1U; g_host_replay_pos = 0U; }
 
 static void host_out(char c)
 {
@@ -2274,14 +2372,17 @@ static int fs_meas_bad(void)
     if ((g_fs_bad != 0U) || (g_fshw_meas == 0U)) { return 1; }
 
     if ((g_fclk_meas != 0U) && (g_cyc_per_smp != 0U)) {
-        u32 want = (u32)(SCOPE_FS_DEN * 100ULL);   /* 31200 = 312.00 拍/转换 */
+        /* v3.4（W3）：每样本拍数的**期望值**跟着 idx64 走（31200 / 10400）。
+         * 判据形状不变：比值形式，与窗口/时基误差无关。 */
+        u32 per  = (g_period != 0U) ? g_period : SCOPE_PERIOD_DEF;
+        u32 want = (u32)(per * 100ULL);
         u64 d = (g_cyc_per_smp > want) ? (u64)(g_cyc_per_smp - want)
                                        : (u64)(want - g_cyc_per_smp);
         return ((d * 100ULL) > ((u64)want * (u64)SCOPE_FS_TOL_PCT)) ? 1 : 0;
     }
 
     /* 老位流：没有 idx42，只能比绝对速率（同样不乘 rate，理由同上） */
-    th = (u32)SCOPE_FS_HW;
+    th = (u32)((g_period != 0U) ? (SCOPE_FCLK_HZ / g_period) : SCOPE_FS_HW);
     if (th == 0U) { return 1; }
     diff = (u64)((g_fshw_meas > th) ? (g_fshw_meas - th) : (th - g_fshw_meas));
     return ((diff * 100ULL) > ((u64)th * (u64)SCOPE_FS_TOL_PCT)) ? 1 : 0;
@@ -3264,7 +3365,7 @@ static int frame_send(int trig_only)
         env_build(g_samp, n);
         if (g_fmt != 0U) { g_fmt_eff = 1U; frame_bin_env(SCOPE_ENV_PAIRS, flags); }
         else             { g_fmt_eff = 0U; frame_csv_env(SCOPE_ENV_PAIRS); }
-    } else if (g_fmt >= 2U) {
+    } else if ((g_fmt >= 2U) && (g_fmt != SCOPE_FMT_DEEP)) {
         /* v3.3（W1）：新两档。FMT 3 的**唯一**条件 = 这一帧 rvz=ok（软核压出来的流
          * 已经与 ARM 手里的 g_samp 逐点比对过）+ len 非 0 + ns 正好 1024（规格 §3.2
          * 的前提）。任一不成立就回落到 FMT 2 —— 老位流 / 软核没载 zip 镜像 / 短帧 /
@@ -3280,7 +3381,10 @@ static int frame_send(int trig_only)
             g_fmt_eff = 2U;
             frame_bin_pack12(n, flags);
         }
-    } else if (g_fmt == 1U) {
+    } else if ((g_fmt == 1U) || (g_fmt == SCOPE_FMT_DEEP)) {
+        /* ★ v3.4（W4）：FMT 4（深存储记录）只对 `CAP` 有意义；PRE/PROD 这类"连续
+         * 出帧"走到 frame_send 时按 FMT 1 的二进制 LE16 发（g_fmt_eff=1，STAT 里
+         * 看得见这次回落），**绝不**把 4 当成"更大的打包档"落进 FMT 2 分支。 */
         g_fmt_eff = 1U;
         frame_bin_samples(n, flags);
     } else {
@@ -3324,13 +3428,16 @@ static u32 awg_fs_conv(void)
     return (fs != 0U) ? fs : 1U;
 }
 
-/* 帧内有效采样率（FFT/BODE 用）：fs_frame = fclk/(312×rate)。与 fn_fft 的 fs=
- * 完全同一式子（抽点后每帧收的样本率）。 */
+/* 帧内有效采样率（FFT/BODE 用）：fs_frame = fclk/(period×rate)。
+ * ★ v3.4（W3）：分母从编译期 SCOPE_FS_DEN(312) 换成**运行时** g_period（idx64）。
+ *   period=104（单通道 3× 节拍）时 fs 是 312 那档的 3 倍；STAT 的 fs= 与
+ *   RATE 回包的 fs= 都走这**同一个**式子，免得两条命令对同一个量给出两个数。 */
 static u32 frame_fs_hz(void)
 {
     u32 fclk = (g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ;
+    u32 per  = (g_period != 0U) ? g_period : SCOPE_PERIOD_DEF;
 
-    return fclk / (SCOPE_FS_DEN * (u32)g_rate);
+    return fclk / (per * (u32)g_rate);
 }
 
 /* 最近的粗调分频：div = round(fs/(2·hz))，钳到 1..15（RTL 的 div 是 4 位）。 */
@@ -3726,7 +3833,7 @@ static const struct cmd CMDS[] = {
     { "STAT",  0, "all status in one line",                   fn_stat },
     { "PLCHK", 0, "PL alive: SYS_ID/SYS_VER + ADC chain",     fn_plchk },
     { "PLCLK", -1, "FCLK0/SLCR clk/act/div/sel [+ TICK <ms>]", fn_plclk },
-    { "RATE",  1, "<1..256> sample-rate divider",             fn_rate },
+    { "RATE", -1, "<1..256> [104|312] divider + sample period", fn_rate },
     { "NS",    1, "<16..1024> samples per frame",             fn_ns   },
     { "ENV",   1, "<0|1> preview envelope (256 MIN-MAX)",     fn_env  },
     { "CH",    1, "<0|1|2> input channel",                    fn_ch   },
@@ -3901,9 +4008,13 @@ static int fn_stat(int argc, char **argv)
     uart_puts(" fshw=");
     uart_put_u32(g_fshw_meas);         /* ★ 实测（0 = 还没测到/不可信） */
     uart_puts(" fs=");
-    /* fs 理论值也按**同一个实测 fclk** 算，别一半实测一半常量 */
+    /* fs 理论值也按**同一个实测 fclk** 算，别一半实测一半常量。
+     * ★ v3.4（W3）：分母 = **period × rate**（period 来自 idx64，运行时可改）。
+     *   period=104 时 fs 是 312 那档的 3 倍；`fshw=` 是实测的转换率，会自己
+     *   跟着 period 走，两条是**独立证据**（理论/实测应当相等）。 */
     uart_put_u32(((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ)
-                 / (SCOPE_FS_DEN * (u32)g_rate));
+                 / (((g_period != 0U) ? g_period : SCOPE_PERIOD_DEF)
+                    * (u32)g_rate));
     uart_puts(" rate=");
     uart_put_u32(g_rate);
     uart_puts(" ns=");
@@ -4013,6 +4124,12 @@ static int fn_stat(int argc, char **argv)
 #else
     p = fmt_str(p, " rvz=none rvzn=0 rvzc=00000000 rvzf=0 rvzs=00000000");
 #endif
+    /* ★ v3.4（W3）尾字段（**只追加在整行最后**，前面所有字段名/顺序一个都不动）：
+     *   period= 当前采样节拍（idx64）：312 = 三通道 / 104 = 单通道 3× 速率。
+     *   与 `fs=` 的分母同源（fs = fclk/period/rate）；`fshw=` 是**实测**值，
+     *   period 改了它会自己跟着变 —— 两者相等才是"节拍真的生效"的证据。 */
+    p = fmt_str(p, " period=");
+    p = fmt_num(p, (g_period != 0U) ? g_period : SCOPE_PERIOD_DEF);
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -4020,29 +4137,69 @@ static int fn_stat(int argc, char **argv)
 }
 
 /* -------------------------------- 11.4 RATE / NS ------------------------- */
+/* v3.4（W3）：序列器形态的唯一施加点（定义在 §11.6 的 DRP 通道之后，这里先声明）。
+ * ch / period 的合法值由调用者保证；返回 0 = 三笔 DRP 写都收到 done。 */
+static int xadc_seq_apply(u32 ch, u32 period);
+
+/* `RATE <div> [period]`（v3.4 / W3 扩参，**旧形式 `RATE <div>` 逐字节不变**）
+ *   RATE <1..256>              只改抽点比；period **回到缺省 312**（= 三通道）
+ *   RATE <1..256> 104          抽点 + 单通道节拍（fs = fclk/104/div ≈ 347 k @div 1）
+ *   RATE <1..256> 312          抽点 + 三通道节拍（显式写回 312，与缺省等价）
+ * period 只认 104/312，别的值 400（不含 200/208 这些"看起来像"的数 —— 312/104
+ * 是 XADC 序列器两个真实形态的拍数，中间的拍数只会得到交织帧）。
+ * ★ 为什么改 period 要**同时**动序列器（DRP 0x41/0x48/0x49）：
+ *   period 只数拍、不认通道。104 拍 = 4×1×26 是**单通道**的算式；如果序列器还
+ *   轮着三路，帧里就是三个通道交织，看上去"采样快了 3 倍"其实是三路各 1/3。
+ *   period=104 时按 g_ch 选单通道掩码（AD11/AD10/AD2），period=312 时写回三通道
+ *   0x0C04（= v3.0 的现有行为）。写不进去（老位流没有 DRP 通道）只影响节拍：
+ *   RATE 本身仍然回 OK —— 判"DRP 真有"是 CH 的活（它回 rb41/rb49）。
+ * ★ 这里**不**写 GCTL.RESET：节拍/序列器和 FIFO 指针无关（docs §11.3），
+ *   改的那一刻攒下的过渡样本由下一次 frame_grab 的 fifo_flush_stale() 丢掉。 */
 static int fn_rate(int argc, char **argv)
 {
-    u32 v;
+    u32 v, period;
 
-    if ((argc < 2) || (parse_u32(argv[1], &v) != 0)) {
+    if (argc < 2) {
+        err_reply(ERR_ARITY, "usage: RATE <1..256> [104|312]");
+        return ERR_ARITY;
+    }
+    if ((parse_u32(argv[1], &v) != 0) || (v < SCOPE_RATE_MIN) || (v > SCOPE_RATE_MAX)) {
         err_reply(ERR_BAD_ARG, "bad_arg (want 1..256)");
         return ERR_BAD_ARG;
     }
-    if ((v < SCOPE_RATE_MIN) || (v > SCOPE_RATE_MAX)) {
-        err_reply(ERR_BAD_ARG, "rate_out_of_range (1..256)");
+    if (argc > 3) {
+        err_reply(ERR_BAD_ARG, "usage: RATE <1..256> [104|312]");
         return ERR_BAD_ARG;
     }
-    g_rate = v;
+    period = SCOPE_PERIOD_DEF;
+    if (argc == 3) {
+        if ((parse_u32(argv[2], &period) != 0)
+            || ((period != SCOPE_PERIOD_ONE) && (period != SCOPE_PERIOD_TRI))) {
+            err_reply(ERR_BAD_ARG, "bad_arg (period 104|312)");
+            return ERR_BAD_ARG;
+        }
+    }
+
+    g_rate   = v;
+    g_period = period;
     mmio_wr(IDX_RATE_DIV, v);          /* B 段寄存器；PL 没实现就只是被忽略 */
+    mmio_wr(IDX_SAMPLE_PERIOD, period);/* W3：idx64 采样节拍（钳位由 RTL 做） */
+    /* 单通道节拍必须同时改序列器（见上面注释）。返回值故意忽略：
+     * 老位流上 idx23/24/25 没译码 ⇒ done 永远不来，这里只会多花 ≤15 ms，
+     * RATE 的语义（改抽点/节拍）照样成立。 */
+    (void)xadc_seq_apply(g_ch, period);
+
     ok_begin();
     uart_puts("RATE ");
     uart_put_u32(v);
     uart_puts(" fs=");
-    /* 与 STAT 的 fs= 同源：有实测 fclk 就用实测（fclk/312/rate），
-     * 没有（老位流）才退回 SCOPE_FS_OF 那个兜底常量 —— 免得两条命令
+    /* 与 STAT 的 fs= 同源：有实测 fclk 就用实测（fclk/period/rate），
+     * 没有（老位流）才退回 SCOPE_FCLK_HZ 那个兜底常量 —— 免得两条命令
      * 对同一个量给出两个不同的数。 */
     uart_put_u32(((g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ)
-                 / (SCOPE_FS_DEN * v));
+                 / (period * v));
+    uart_puts(" period=");
+    uart_put_u32(period);
     uart_nl();
     return 0;
 }
@@ -4066,9 +4223,7 @@ static int fn_ns(int argc, char **argv)
     uart_put_u32(v);
     uart_nl();
     return 0;
-}
-
-/* -------------------------------- 11.5 ENV / FMT ------------------------- */
+}/* -------------------------------- 11.5 ENV / FMT ------------------------- */
 /* FMT <0..3> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
  * 仍是 21 条 + 3 别名 —— 见 docs/协议_v1.md §2.4）。
  * ★ v3.3（W1）：FMT 的参数域从 0|1 扩到 0..3，**0/1 的语义一个字都没变**：
@@ -4086,7 +4241,7 @@ static int fn_env(int argc, char **argv)
 
     vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 1U;
     if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > vmax)) {
-        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..3)" : "bad_arg (ENV 0|1)");
+        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..4)" : "bad_arg (ENV 0|1)");
         return ERR_BAD_ARG;
     }
 
@@ -4176,6 +4331,37 @@ static int xadc_cfg_read(u32 addr, u32 *out)
     return -1;
 }
 
+/* v3.4（W3）：period=104（单通道节拍）时 INIT_49 该是哪一路。
+ * 0x49 的 bit n = VAUXn 使能（bit11=VAUX11/AD11、bit10=VAUX10/AD10、bit2=VAUX2/AD2）。
+ * CH 0/1/2 一一对应 AD11/AD10/AD2（fn_ch 的 xadc_addr 表）。 */
+static u32 xadc_cfg49_one(u32 ch)
+{
+    if (ch == 1U) { return XADC_CFG49_AD10; }
+    if (ch == 2U) { return XADC_CFG49_AD2; }
+    return XADC_CFG49_AD11;
+}
+
+/* 按 period/ch 把 XADC 序列器钉成对应形态（只写，不读回、不排空 FIFO）。
+ *   period=312：INIT_49=0x0C04（三通道，v3.0 的现有行为）
+ *   period=104：INIT_49=单通道掩码、INIT_48=0x0000（VP_VN 关）、
+ *               INIT_41=0x21A0（连续序列 —— 单通道也要用连续序列才持续转换）
+ * ★ 为什么 104 还要写 0x48：104 拍 = 4×1×26 的算式只对"序列里恰好一路"成立；
+ *   0x48 是片内通道（温度/VP_VN）的使能，留着会把温度插进序列 ⇒ 帧里混进
+ *   温度通道。IP 生成的 INIT_48 本来就是 0，这里写一遍是为了不依赖复位值。
+ * 返回 0 = 每一笔都收到 CFG_GO.done；<0 = 至少一笔超时（调用者自己决定怎么办）。 */
+static int xadc_seq_apply(u32 ch, u32 period)
+{
+    u32 mask49 = (period == SCOPE_PERIOD_ONE) ? xadc_cfg49_one(ch) : XADC_CFG49_TRI;
+    int rc = 0;
+
+    if (xadc_cfg_write(XADC_DRP_CFG49, mask49) != 0) { rc = -1; }
+    if (period == SCOPE_PERIOD_ONE) {
+        if (xadc_cfg_write(XADC_DRP_CFG48, 0x0000U) != 0) { rc = -1; }
+    }
+    if (xadc_cfg_write(XADC_DRP_CFG41, XADC_CFG41_SEQ2) != 0) { rc = -1; }
+    return rc;
+}
+
 #ifndef SCOPE_CH_DBG
 #define SCOPE_CH_DBG 0     /* 0 = 交付固件；1 = 只给 -DSCOPE_CH_DBG=1 的诊断 ELF */
 #endif
@@ -4220,7 +4406,7 @@ static void ch_dbg_probe(const char *tag)
 static int fn_ch(int argc, char **argv)
 {
     static const u32 xadc_addr[3] = { XADC_CH_AD11, XADC_CH_AD10, XADC_CH_AD2 };
-    u32 v, rb41, rb49;
+    u32 v, rb41, rb49, mask49;
     int rd41, rd49;
     char msg[80];
     char *p;
@@ -4230,10 +4416,18 @@ static int fn_ch(int argc, char **argv)
         return ERR_BAD_ARG;
     }
 
-    /* CH 0 = AD11：不依赖任何重配（旧位流的 INIT_40 就是 0x1B，新位流的序列里也有
-     * VAUX11）。ch1_en 关掉 ⇒ 采样器只轮询 ch0 一路；三路由序列器在硬件里轮，
-     * FIFO 里永远是同一个通道的样本 —— 帧/测量语义与 v1 逐字一致。 */
-    if (v == 0U) {
+    /* v3.4（W3）：0x49 的目标值由 **period + 通道** 共同决定：
+     *   period=312（三通道节拍）⇒ 0x0C04（现有行为）
+     *   period=104（单通道节拍）⇒ 只使能这一路（AD11/AD10/AD2）
+     * 0x49 的 bit n = VAUXn（见 scope_v1.h §XADC_DRP_CFG49 的注释）。 */
+    mask49 = (g_period == SCOPE_PERIOD_ONE) ? xadc_cfg49_one(v) : XADC_CFG49_TRI;
+
+    /* CH 0 = AD11：**三通道节拍**下不依赖任何重配（旧位流的 INIT_40 就是 0x1B，
+     * 新位流的序列里也有 VAUX11）。ch1_en 关掉 ⇒ 采样器只轮询 ch0 一路；三路由
+     * 序列器在硬件里轮，FIFO 里永远是同一个通道的样本 —— 帧/测量语义与 v1 逐字一致。
+     * ★ 单通道节拍（104）**不能**走这条快路：那一刻 0x49 可能只使能着上一路的
+     *   通道（例如刚从 CH 2 切过来），必须真的把掩码改成 AD11，否则帧里是 AD2。 */
+    if ((v == 0U) && (g_period != SCOPE_PERIOD_ONE)) {
         g_ch = 0U;
         mmio_wr(IDX_ADC_CH, xadc_addr[0]);
         ok_begin();
@@ -4242,13 +4436,14 @@ static int fn_ch(int argc, char **argv)
         return 0;
     }
 
-    /* CH 1/2：先把序列器钉成"连续序列 + 三通道使能"，再读回自证。
-     * ★ VAUX 的使能在 **0x49**（bit n = VAUXn），0x48 是片内通道 —— 见 scope_v1.h 的注释。 */
+    /* 先把序列器钉成"连续序列 + 正确的通道使能"，再读回自证。
+     * ★ VAUX 的使能在 **0x49**（bit n = VAUXn），0x48 是片内通道 —— 见 scope_v1.h 的注释。
+     * ★ v3.4：period=104 时 xadc_seq_apply() 先写 0x49=单通道掩码、再写 0x48=0
+     *   （VP_VN 关），最后写 0x41=0x21A0；period=312 只写 0x49/0x41（现有行为）。 */
 #if SCOPE_CH_DBG
     ch_dbg_probe("pre");
 #endif
-    if ((xadc_cfg_write(XADC_DRP_CFG49, XADC_CFG49_TRI) != 0)
-        || (xadc_cfg_write(XADC_DRP_CFG41, XADC_CFG41_SEQ2) != 0)) {
+    if (xadc_seq_apply(v, g_period) != 0) {
         rb41 = 0U;
         rb49 = 0U;
         goto fallback;
@@ -4275,7 +4470,7 @@ static int fn_ch(int argc, char **argv)
     if (rd41 && ((rb41 & XADC_SEQ_MASK) != (XADC_CFG41_SEQ2 & XADC_SEQ_MASK))) {
         goto fallback;
     }
-    if (rd49 && ((rb49 & XADC_CFG49_TRI) != XADC_CFG49_TRI)) {
+    if (rd49 && ((rb49 & mask49) != mask49)) {
         goto fallback;
     }
 
@@ -4451,6 +4646,148 @@ static int fn_trg(int argc, char **argv)
 }
 
 /* -------------------------------- 11.7 CAP / PRE / PROD ----------------- */
+/* =============================================================================
+ * 11.7b ★ v3.4（W4）：`FMT 4` + `CAP` = 深存储记录（idx65..70）
+ * -----------------------------------------------------------------------------
+ * RTL 已在位流里（board/deep_mem.sv，离线自检 54 pass），但到这里之前固件
+ * **一个字节都碰不到**它。这一段的用法面最小但完整：
+ *   语法   FMT 4 → PRE <1..8> → CAP
+ *   成功   先发 k = (pre+post)/1024 个 **FMT 1 二进制帧**（seq 递增），
+ *          最后一行 `# DEEP n=<samples> frames=<k>`
+ *   失败   # ERR 501 not_impl (DEEP_PRE/POST not decoded)   ← 老位流
+ *          # ERR 500 hw_fail (adc regs unreadable / deep cfg_err / depth mismatch)
+ *          # ERR 503 deep_timeout (done 500 ms 没来)
+ *
+ * 参数：pre = 1024×PRE_n（PRE 1..8 ⇒ 1024..8192），post = 1024（老的一帧），
+ *       记录长度 n = pre+post（≤ 9216 « 131072，所以**不可能**触发钳位/cfg_err）。
+ *
+ * ★★ 三条上板语义，写在这里免得下次重新踩（docs/寄存器表_v1.md §12.4）★★
+ *   ① 深存储的写使能接的是采样器的 `fifo_wr`（含 `!full` 闸门）⇒ **FIFO 满的时候
+ *      深存储也停写**。所以要真的录到 pre+post 个点，固件必须在命令里持续排空
+ *      FIFO：排空 pre 个（变成触发前历史）→ arm+force → 再排空直到 done。
+ *      不排空的话 1024 点之后深存储就冻在原地，done 永远不来（= 503）。
+ *   ② `trig_fired` 是粘滞位、deep_mem 取它的**上升沿** ⇒ 命令开头先写
+ *      TRIG_CTL.clear（bit1 单拍）把 fired 清掉，否则 arm 之后没有新上升沿。
+ *   ③ 用 **force**（DEEP_CTL bit1）立即冻结，而不是等外部触发：`CAP` 是一次性
+ *      命令，"等触发"会把超时/触发条件耦合进来。要真实触发就先 `TRG 1`，
+ *      此时 force 等价于"马上冻结"，行为可预期（本命令只保证"记录 + 回读"闭环）。
+ *
+ * 回读：写 idx68 = 相对记录区起点的偏移（0..n-1），读 idx69 = 那个 16 位字。
+ *   深存储抽的是 FIFO 的**写入字**（左对齐 16 位、12 位码在 [15:4]），所以这里
+ *   右移 SCOPE_ADC_SHIFT 再发 —— 与 fifo_drain()/FMT 1 帧的口径逐位一致，PC 侧
+ *   的 protocol.decode_frame 不需要任何改动。
+ * ★ 帧体永远是 FMT 1 的二进制 LE16（不是 CSV/FMT2/FMT3）：深存储是"记录模式"，
+ *   与帧编码正交；`g_fmt_eff` 记 1，所以 STAT 的 fmt= 会如实报"这次实际发的是 1"。
+ * ========================================================================== */
+static int deep_capture(void)
+{
+    u32 pre, post, n, frames, f, j, k, w, depth, t0, st;
+
+    if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
+        || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
+        err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
+        return ERR_HW;
+    }
+    blk_off();                       /* 一次性记录：退出块模式 */
+
+    pre    = SCOPE_NS_MAX * ((g_pre != 0U) ? g_pre : 1U);   /* 1024..8192 */
+    post   = SCOPE_NS_MAX;                                  /* 1024 */
+    n      = pre + post;
+    frames = n / SCOPE_NS_MAX;
+
+    /* ---- 1. 探"这颗位流有没有 W4 寄存器面"：写进去再读回来 ----
+     * 老位流上 idx65..70 没译码 ⇒ 读回 0 ⇒ 501（不是 500：命令本身没错，硬件没有）。
+     * 同时读回也顺手判了"写真的落地"（与 CH 的 DRP 自证同一种纪律）。 */
+    mmio_wr(IDX_DEEP_PRE, pre);
+    mmio_wr(IDX_DEEP_POST, post);
+    if ((mmio_rd(IDX_DEEP_PRE) != pre) || (mmio_rd(IDX_DEEP_POST) != post)) {
+        err_reply(ERR_NOT_IMPL, "not_impl (DEEP_PRE/DEEP_POST not decoded)");
+        return ERR_NOT_IMPL;
+    }
+
+    /* ---- 2. 清 fired + 确保采集引擎在跑（深存储靠 fifo_wr 供数据）---- */
+    mmio_wr(IDX_GCTL, GCTL_RUN);
+    g_run = 1U;
+    adc_prepare();
+    mmio_wr(IDX_TRIG_CTL, TRIG_CLR | ((g_trg_en != 0U) ? TRIG_EN : 0U)
+            | (((u32)g_trg_edge & 0x3U) << 2));
+
+    /* ---- 3. 触发前历史：先丢陈旧样本，再"边排边丢" pre 个新样本 ----
+     * fifo_drain() 是边到边弹（等一个、弹一个），排空的每一个样本同时也被
+     * 深存储按 wr_en 录进了环里 ⇒ 排空 pre 个就真的有了 pre 个历史。
+     * 跟不上（短帧）就停：**不假装**有 pre 个历史。 */
+    fifo_flush_stale();
+    {
+        u32 left = pre;
+
+        while (left != 0U) {
+            u32 chunk = (left > SCOPE_NS_MAX) ? (u32)SCOPE_NS_MAX : left;
+            u32 got   = fifo_drain(chunk, g_samp);
+
+            left -= got;
+            if (got < chunk) { break; }
+        }
+    }
+
+    /* ---- 4. arm（锁存 pre/post、base=wptr）→ force（trig_ptr=wptr）---- */
+    mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM);
+    mmio_wr(IDX_DEEP_CTL, DEEP_CTL_FORCE);
+
+    /* ---- 5. 等 done：期间必须持续排空 FIFO（否则 !full 把深存储也挡死）---- */
+    t0 = g_ms;
+    for (;;) {
+        u32 guard = 0U;
+
+        st = mmio_rd(IDX_DEEP_CTL);
+        if ((st & DEEP_RD_DONE) != 0U) { break; }
+        while (((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) != 0U) && (guard < 4096U)) {
+            (void)mmio_rd(IDX_ADC_DATA);
+            mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));
+            guard++;
+        }
+        if (elapsed_ms(t0) > SCOPE_DEEP_TIMEOUT_MS) {
+            mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+            err_reply(ERR_TIMEOUT, "deep_timeout (no done in 500 ms)");
+            return ERR_TIMEOUT;
+        }
+        wdt_feed();
+        tick_poll();
+    }
+    if ((st & DEEP_RD_CFGERR) != 0U) {
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        err_reply(ERR_HW, "hw_fail (deep cfg_err: pre+post > 131072)");
+        return ERR_HW;
+    }
+    /* depth 是 17 位字段；本命令 n ≤ 9216，低 16 位就该等于 n（满环 131072 才回绕成 0）。
+     * 不一致说明 pre/post 没按预期锁存或记录区坏了 ⇒ 不拿它当数据发。 */
+    depth = mmio_rd(IDX_DEEP_ST) & 0xFFFFU;
+    if (depth != (n & 0xFFFFU)) {
+        err_reply(ERR_HW, "hw_fail (deep depth mismatch)");
+        return ERR_HW;
+    }
+
+    /* ---- 6. 回读 + 发帧：k 帧 × 1024 点，帧体 = FMT 1 的二进制 LE16 ---- */
+    g_fmt_eff = 1U;
+    for (f = 0U; f < frames; f++) {
+        for (j = 0U; j < SCOPE_NS_MAX; j++) {
+            k = (f * SCOPE_NS_MAX) + j;
+            mmio_wr(IDX_DEEP_ADDR, k);          /* 写地址那一拍 mem[k] 进读寄存器 */
+            w = mmio_rd(IDX_DEEP_DATA);
+            g_samp[j] = (u16)((w >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
+        }
+        wdt_feed();                             /* 一帧 ~180 ms，长发送期间喂狗 */
+        tick_poll();
+        frame_bin_samples(SCOPE_NS_MAX, 0U);
+        g_seq++;
+    }
+    uart_puts("# DEEP n=");
+    uart_put_u32(n);
+    uart_puts(" frames=");
+    uart_put_u32(frames);
+    uart_nl();
+    return 0;
+}
+
 static int fn_cap(int argc, char **argv)
 {
     int rc;
@@ -4458,6 +4795,11 @@ static int fn_cap(int argc, char **argv)
     (void)argc;
     (void)argv;
     blk_off();                    /* 一次性取帧：退出块模式（见 blk_off 注释） */
+    /* ★ v3.4（W4）：FMT 4 是"深存储记录"，走 idx65..70 的回读路径；
+     * 其它档位仍是原来的一帧 frame_send（逐字节不变）。 */
+    if (g_fmt == SCOPE_FMT_DEEP) {
+        return deep_capture();
+    }
     rc = frame_send(0);
     if (rc < 0) {
         err_reply(-rc, (-rc == (int)ERR_TIMEOUT) ? "fifo_timeout" : "hw_error");
@@ -4475,6 +4817,9 @@ static int fn_pre(int argc, char **argv)
         err_reply(ERR_BAD_ARG, "bad_arg (PRE 1..8)");
         return ERR_BAD_ARG;
     }
+    /* ★ v3.4（W4）：记住 n —— `FMT 4` + `CAP` 的深存储预触发点数 = 1024×n
+     * （一帧 = 1024 点，所以 n=1 ⇒ pre=1024、n=8 ⇒ pre=8192）。 */
+    g_pre = n;
     blk_off();                    /* 一次性连发：退出块模式 */
     for (i = 0U; i < n; i++) {
         rc = frame_send((g_trg_en != 0U) ? 1 : 0);
@@ -5029,8 +5374,11 @@ static int fn_meas(int argc, char **argv)
  *       低频段（f < 500 Hz）不被 1 Hz 量化吃掉 0.1% 判据。
  *   `bin=` 仍是 argmax（与估计器的谱峰是同一个峰），老判据照旧可读。
  *   snr = 1000·P[k*] / (ΣP − P[k*])（‰；EST_SNR_MIN=400 是"有主频"门限）。
- *   fp  = 相位差法（`est_phase_freq`，两帧、Δt = n/fs）：**必须再取一帧**，
- *         第二帧用 frame_grab(n) 拿；取不到整帧或估计器返回 1/2 ⇒ `fp=n/a`。
+ *   fp  = 相位差法（`est_phase_freq`，两帧、Δt = n/fs）：★ v3.4（W3）**一次
+ *         `frame_grab(2n)`** 拿 2048 点、劈成两半（y1=g_samp[0..n)、y2=g_samp[n..2n)），
+ *         两帧真的相邻。旧写法"两次 frame_grab(n)"中间夹着 W7 的 rvz 校验
+ *         （~1.6 ms ≈ 186 样本），真板 AWG 1 kHz 实测 fp=1053（偏 5.3%）——
+ *         已修。取不到 2n 点（短帧/溢出）或估计器返回 1/2 ⇒ `fp=n/a`。
  *         适用条件（estim.h §2）：两帧内频率漂移 < fs/(2n)、k* ≥ 3、
  *         离 Nyquist ≥ 4 bin、两帧幅度比 ∈ [1/2, 2]。不满足就报 n/a，不瞎给数。
  *   无主频（`est_fft_peak` 返回 1）⇒ `f=none snr=none`（整行仍可解析），
@@ -5285,10 +5633,9 @@ static u64 fft_pow2(u32 k)
 /* 去中点 + Hann 窗（Q15）：src[0..n) → g_fft_re/im。
  * ★ v2.1：从 fn_fft 里**原样**抽出来给 BODE 复用 —— 频谱的数学只有这一份
  *   （去中点口径、Hann 表、Q15 移位全在这里），BODE 不许再抄一遍。
- * ★ v2.6：多一个显式源指针。为什么需要：`FFT` 为了相位差法要连取两帧，第二帧
- *   会覆盖 g_samp，所以第一帧另存 g_fft_prev —— dc/thd 仍必须算在**第一帧**上
- *   （"这一条命令量的是先取到的那一帧"），于是 fft_prepare_from(g_fft_prev, n)。
- *   `fft_prepare(n)` 保留原语义（= 从 g_samp 取），BODE 一个字符都不用改。 */
+ * ★ v2.6：多一个显式源指针（BODE 会传自己的帧；FFT 传 g_samp 的前 n 点）。
+ * ★ v3.4（W3）：`FFT` 的两帧现在**一起**躺在 g_samp 里（frame_grab(2n)），所以
+ *   dc/thd/f= 一律用 `fft_prepare_from(g_samp, n)`（= 第一帧），不再有 g_fft_prev。 */
 static void fft_prepare_from(const u16 *src, u32 n)
 {
     u32 i;
@@ -5309,7 +5656,7 @@ static void fft_prepare(u32 n)
 
 static int fn_fft(int argc, char **argv)
 {
-    u32 n, nc, nc2, i, k, bin, mag, mag_old, dc, thd, fs_hz, f_hz;
+    u32 n, nc, k, bin, mag, mag_old, dc, thd, fs_hz, f_hz;
     u32 f_mhz = 0U, est_mag = 0U, snr = 0U, fp_hz = 0U;
     u64 best, sum2;
     u64 t0 = 0ULL;
@@ -5343,31 +5690,29 @@ static int fn_fft(int argc, char **argv)
     }
     blk_off();                      /* 一次性频谱：退出块模式 */
 
-    nc = frame_grab(n);
+    nc = frame_grab(n * 2U);
     if (nc < n) {
         err_reply(ERR_TIMEOUT, "fifo_timeout");
         return ERR_TIMEOUT;
     }
-    /* 帧内有效采样率：与 STAT fs= 同源（fclk/(312×rate)），估计器也要它 */
+    /* 帧内有效采样率：与 STAT fs= 同源（fclk/(period×rate)），估计器也要它 */
     fs_hz = frame_fs_hz();
 
-    /* ---- 2. 相位差法（fp=）要**两帧**：第一帧先留一份，第二帧**紧接着**取 ----
-     * 为什么顺序必须是"拷完立刻取"：estim.h §2 的前提是 y1[t] = x[t0+t]、
-     * y2[t] = x[t0+n+t]（Δt 严格 = n/fs）。frame_grab() 每次都会先 fifo_flush_stale()
-     * 把 FIFO 里躺着的样本全丢掉，所以两次取帧之间**不能**有任何耗时计算 ——
-     * 8 ms 的 FFT 会攒下 ~900 个样本被当"陈旧样本"排掉，两帧就不再相邻，
-     * 相位差直接错支。所以：拷 2 KB（~µs 级）→ 立刻再取一帧 → 之后才做全部计算。
-     * ★ 拷贝本身也要花几微秒：真板上第二帧与第一帧之间仍可能夹 0..1 个样本，
-     *   fp 的附加不确定度 ≈ fp×(夹带样本数/n)（1 个样本 = 0.1%）。协议文档
-     *   docs/协议_v1.md 的 fp= 口径里写明了这条，别拿 fp 当计量基准。
-     * ★ 失败（短帧）不算命令失败：后面 fp=n/a，其余字段照打（取数语义与
-     *   MEAS 一致：会更新 pst/alm/cnt64，真板上多花一帧时间）。 */
-    for (i = 0U; i < n; i++) { g_fft_prev[i] = g_samp[i]; }
-    nc2 = frame_grab(n);
-
-    /* ---- 3. 去中点 + Hann 窗（Q15）：算在**第一帧**上（g_fft_prev），与 BODE
-     * 共用同一份数学（fft_prepare_from）---- */
-    fft_prepare_from(g_fft_prev, n);
+    /* ---- 2. 相位差法（fp=）要**两帧**：一次取 2n 个，劈成两半 -----------------
+     * ★★ v3.4（W3）：这里原来是**两次** frame_grab(n)。两次之间夹着 W7 的 rvz
+     *   校验（拉流 + 解压 + 逐点比对，真板实测约 1.6 ms ≈ 186 个样本 @115.7 kSa/s），
+     *   而 estim.h §2 的前提是 y1[t] = x[t0+t]、y2[t] = x[t0+n+t]（Δt 严格 = n/fs）。
+     *   两帧被推开 186 点 ⇒ 相位差多转了 186/n 圈的一部分，真板 AWG 1 kHz 三角
+     *   实测 `FFT 1024` 的 fp=1053（偏 5.3%），而 f=/fz= 都是 998（对）。
+     *   修法：**一次 frame_grab(2n)**，FIFO 是"边到边弹"（等一个、弹一个），所以
+     *   2048 个样本在时间上真的连续（相邻、中间没有别的 MMIO 动作）：
+     *       y1 = g_samp[0..n)      y2 = g_samp[n..2n)
+     *   ★ 唯一例外是 FIFO 溢出丢样本（那本来就会让这一帧不可信）与短帧：
+     *     `nc != 2n` ⇒ 不猜，fp=n/a（f=/fz= 仍用前 n 点，只要 nc ≥ n）。
+     * ★ W7 的 tap 只在 "want == 1024" 时武装（规格 §3.2），所以这一条 2n 的取数
+     *   会把 rvz 记成 skip（STAT rvz=skip）—— 正确语义：这一帧没走软核压缩。
+     *   FFT 本来也不需要压缩流，省掉的是每帧一次的压缩校验时间。 */
+    fft_prepare_from(g_samp, n);
 
     /* ---- 4. FFT（计时：只用 Global Timer，host 上没有时基 ⇒ 不打）----
      * ★ fftus= 的口径**不变**：只量下面这一次 fft_run（老 FFT 核心），
@@ -5412,7 +5757,7 @@ static int fn_fft(int argc, char **argv)
      *   单边谱再 1/2 ⇒ 正弦峰值 A 码时 ≈ A·N/4）；唯一差别是估计器按**样本均值**
      *   去直流、老代码按固定中点 2048 —— 对交流主导的信号差 < 1 LSB。
      * snr 口径：1000·P[k*] / (ΣP − P[k*])（‰），EST_SNR_MIN=400 是"有主频"的门限。 */
-    have_f = (est_fft_peak_mhz(g_fft_prev, n, fs_hz, &f_mhz, &est_mag, &snr) == 0) ? 1 : 0;
+    have_f = (est_fft_peak_mhz(g_samp, n, fs_hz, &f_mhz, &est_mag, &snr) == 0) ? 1 : 0;
     if (have_f != 0) {
         f_hz = (f_mhz + 500U) / 1000U;      /* mHz → Hz，四舍五入 */
         mag  = est_mag;
@@ -5423,12 +5768,15 @@ static int fn_fft(int argc, char **argv)
         snr  = 0U;
     }
 
-    /* ---- 8. fp= 相位差法（第二帧已经在第 2 步取好，见那里的顺序说明）----
+    /* ---- 8. fp= 相位差法（两帧已经在第 2 步**一起**取到，真的相邻）----
+     * 条件：这一帧拿到了完整的 2n 点（nc == 2n），且 FFT 报出了主频。
      * 估计器报 1（无主频 / 太靠 Nyquist：n−2k* < 8）或 2（两帧幅度比越界 =
-     * 触发错帧/幅度突变）⇒ 打 `fp=n/a`，**绝不瞎给数**。 */
+     * 触发错帧/幅度突变）⇒ 打 `fp=n/a`，**绝不瞎给数**。
+     * ★ v3.4：nc != 2n（短帧/溢出丢样本）时同样 n/a —— 两帧不再严格相邻，
+     *   相位差法会给出系统性偏差，宁可不报。 */
     have_fp = 0;
-    if ((have_f != 0) && (nc2 == n)) {
-        if (est_phase_freq(g_fft_prev, g_samp, n, fs_hz, &fp_hz) == 0) {
+    if ((have_f != 0) && (nc == (n * 2U))) {
+        if (est_phase_freq(g_samp, g_samp + n, n, fs_hz, &fp_hz) == 0) {
             have_fp = 1;
         }
     }
@@ -6071,6 +6419,8 @@ int scope_exec_line(char *line)
 static void state_defaults(void)
 {
     g_rate   = 1U;
+    g_period = SCOPE_PERIOD_DEF;   /* v3.4（W3）：idx64 复位值 312 = 三通道 */
+    g_pre    = 1U;                 /* FMT 4 的缺省预触发 = 1024 点（一帧） */
     g_ns     = SCOPE_NS_MAX;
     g_ch     = 0U;
     g_lvl    = 2048U;
@@ -6548,6 +6898,22 @@ static int hfield(const char *key, u32 *out)
     return 0;
 }
 
+/* 在**整段** g_out[0..g_out_len) 里找一段文本。
+ * ★ 为什么不能用 strstr：`FMT 4` 的回复里前面是二进制帧，payload 里必然有 0x00，
+ *   strstr 会在第一个 0x00 停住 —— 收尾那行 `# DEEP ...` 就永远找不到。
+ *   （这不是"输出没发"，是"测试用错了搜索函数"。） */
+static int hout_has(const char *needle)
+{
+    u32 n = (u32)strlen(needle);
+    u32 i;
+
+    if ((n == 0U) || (g_out_len < n)) { return 0; }
+    for (i = 0U; (i + n) <= g_out_len; i++) {
+        if (memcmp(&g_out[i], needle, n) == 0) { return 1; }
+    }
+    return 0;
+}
+
 /* host 自测专用：把字节写进假 OCM 的脚本窗口（假内存是字数组，这里做字节合并）。 */
 static void hscript_write(u32 off, const char *bytes, u32 n)
 {
@@ -6675,6 +7041,47 @@ int main(void)
     bad += hcheck("CH back to 1 (restore state)", g_ch == 1U);
     hsend("CH 3");
     bad += hcheck("CH range err", g_last_rc == (u32)ERR_BAD_ARG);
+
+    /* =========================================================================
+     * v3.4（W3）：`RATE <div> [period]` —— 单通道节拍必须**同时**改 DRP 序列器
+     *   period=104 ⇒ fs = fclk/104/rate（≈347 k）、0x49 = 单通道掩码、0x48=0；
+     *   period=312 ⇒ 恢复三通道 0x0C04；period 只认 104/312，别的值 400。
+     * 此时 g_ch = 1（上一段刚测完 CH），所以 period=104 的目标掩码是 AD10(0x0400)。
+     * ====================================================================== */
+    hsend("RATE 1 104");
+    bad += hcheck("W3 RATE 1 104 ok: fs≈347k, period=104",
+                  (strstr(g_out, "# OK RATE 1 fs=347222 period=104") != NULL));
+    bad += hcheck("W3 idx64 written with 104", g_mm[IDX_SAMPLE_PERIOD] == 104U);
+    bad += hcheck("W3 period=104 + CH 1 -> single-channel mask AD10 (0x0400)",
+                  g_host_cfg[XADC_DRP_CFG49 & 0x3FU] == XADC_CFG49_AD10);
+    bad += hcheck("W3 period=104 writes INIT_48=0 (VP_VN off)",
+                  g_host_cfg[XADC_DRP_CFG48 & 0x3FU] == 0U);
+    bad += hcheck("W3 period=104 keeps INIT_41 = continuous sequence 0x21A0",
+                  g_host_cfg[XADC_DRP_CFG41 & 0x3FU] == XADC_CFG41_SEQ2);
+    hsend("STAT");
+    bad += hcheck("W3 STAT reports period=104 and fs=347222",
+                  (strstr(g_out, " period=104") != NULL)
+                  && (strstr(g_out, " fs=347222 ") != NULL));
+    /* CH 0 在单通道节拍下必须把掩码真的改回 AD11（不能走"三通道快路"） */
+    hsend("CH 0");
+    bad += hcheck("W3 CH 0 under period=104 rewrites the mask to AD11 (0x0800)",
+                  (g_last_rc == 0U) && (g_ch == 0U)
+                  && (g_host_cfg[XADC_DRP_CFG49 & 0x3FU] == XADC_CFG49_AD11));
+    hsend("RATE 1");
+    bad += hcheck("W3 RATE 1 restores period=312 and fs=115740",
+                  (strstr(g_out, "# OK RATE 1 fs=115740 period=312") != NULL)
+                  && (g_mm[IDX_SAMPLE_PERIOD] == SCOPE_PERIOD_TRI));
+    hsend("STAT");
+    bad += hcheck("W3 STAT back to period=312",
+                  (g_period == SCOPE_PERIOD_TRI)
+                  && (strstr(g_out, " period=312") != NULL)
+                  && (strstr(g_out, " fs=115740 ") != NULL));
+    hsend("RATE 1 200");
+    bad += hcheck("W3 RATE 1 200 -> 400 (period domain is 104|312)",
+                  g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("RATE 1 104 7");
+    bad += hcheck("W3 RATE with a 4th arg -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("CH 1");                       /* 还原 g_ch=1（下一段沿用） */
     hsend("LVL 3000");
     bad += hcheck("LVL ok", strstr(g_out, "# OK LVL 3000") != NULL);
     hsend("TRG 1 F");
@@ -6725,7 +7132,7 @@ int main(void)
      *   ② flags.bit3(PACK12)=1、bit4(RVZ)=0、ns 字段仍是 1024（不是字节数）；
      *   ③ payload 按 LSB-first 解回来逐点等于刚发出去的 g_samp；
      *   ④ CRC16 仍覆盖 ver..payload 末尾（帧尾两字节自洽）。
-     * 另外两条钉参数域：FMT 4 / ENV 2 都必须 400（FMT 扩到 0..3，ENV 仍 0|1）。
+     * 另外两条钉参数域：FMT 5 / ENV 2 都必须 400（FMT 扩到 0..4，ENV 仍 0|1）。
      * ====================================================================== */
     hsend("NS 1024");
     hsend("ENV 0");
@@ -6768,8 +7175,8 @@ int main(void)
         bad += hcheck("W1 STAT fmt= reports the format actually sent (2)",
                       hfield(" fmt=", &fv) == 0 && fv == 2U);
     }
-    hsend("FMT 4");
-    bad += hcheck("W1 FMT 4 rejected (domain is 0..3)", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("FMT 5");
+    bad += hcheck("W1 FMT 5 rejected (domain is 0..4)", g_last_rc == (u32)ERR_BAD_ARG);
     hsend("ENV 2");
     bad += hcheck("W1 ENV 2 still rejected (domain stays 0|1)",
                   g_last_rc == (u32)ERR_BAD_ARG);
@@ -7653,7 +8060,9 @@ int main(void)
             double true_hz;
 
             host_fifo_fill(0U);
-            for (i = 0; i < 1024; i++) {
+            /* ★ v3.4（W3）：灌 **2048** 点 —— `FFT` 现在一次 frame_grab(2n) 取两帧，
+             * 假模型的续帧也按 2048 分块回放；只灌 1024 点的话 fp= 必然 n/a（短帧）。 */
+            for (i = 0; i < 2048; i++) {
                 double s = 1000.0 * sin((2.0 * pi * 64.0 * (double)i) / 1024.0);
 
                 host_fifo_push((u32)(2048 + (int)s));
@@ -7692,25 +8101,32 @@ int main(void)
                               (fp > true_hz * 0.999) && (fp < true_hz * 1.001));
             }
 
-            /* ---- v2.6（W2）②：**亚 bin** 精度（这条才是"从 ±1 bin 到 ~2 Hz"）----
+            /* ---- v2.6（W2）② + v3.4（W3）：**亚 bin** 精度 + 双帧**相邻** ----
              * 44.25 bin（= 5001.46 Hz @fs=115740）不是整数 bin：旧的
              * f = ceil(44×fs/N) = 4974（差 27.5 Hz = 0.55%），新的插值必须落在
              * 真值 ±0.1% 内。判据同时钉住"旧值确实不合格"，防止有人把插值退回
-             * 取整：old_ceil 与真值差 > 0.3%，所以 0.1% 的窗口只可能由插值满足。 */
+             * 取整：old_ceil 与真值差 > 0.3%，所以 0.1% 的窗口只可能由插值满足。
+             * ★ v3.4：灌 **2048** 点 = 两帧。`fp=` 现在由真的相邻的两帧算，
+             *   同样必须 <0.1%。修前 host 上第二帧是**同一帧重放** ⇒ 相位差恒 0
+             *   ⇒ fp 偏 0.25 bin（≈28 Hz = 0.56%）；真板则因为两次取帧之间夹着
+             *   rvz 校验（≈186 样本）实测 fp=1053（偏 5.3%）。下面两条判据分别
+             *   钉住"修后合格"和"修前的那种行为一定不合格"（证明判据是承重的）。 */
             host_fifo_fill(0U);
-            for (i = 0; i < 1024; i++) {
+            for (i = 0; i < 2048; i++) {
                 double s = 1000.0 * sin((2.0 * pi * 44.25 * (double)i) / 1024.0);
 
                 host_fifo_push((u32)(2048 + (int)s));
             }
             hsend("FFT 1024");
             {
-                u32 bn2 = 0U, f2 = 0U, fsv2 = 0U, old_ceil;
+                u32 bn2 = 0U, f2 = 0U, fsv2 = 0U, old_ceil, fp2 = 0U, old_fp = 0U;
                 double true2;
+                int old_ok;
 
                 (void)hfield(" bin=", &bn2);
                 (void)hfield(" f=", &f2);
                 (void)hfield(" fs=", &fsv2);
+                (void)hfield(" fp=", &fp2);
                 true2   = (44.25 * (double)fsv2) / 1024.0;
                 old_ceil = (u32)((((u64)bn2 * (u64)fsv2) + 1023ULL) / 1024ULL);
                 bad += hcheck("FFT sub-bin f within 0.1% on a 44.25-bin sine",
@@ -7719,11 +8135,21 @@ int main(void)
                               ((double)old_ceil > true2 * 1.003)
                               || ((double)old_ceil < true2 * 0.997));
                 bad += hcheck("FFT bin= still argmax 44 on a 44.25-bin sine", bn2 == 44U);
-                /* ★ 这一档**不判** fp=：假模型的"续帧"是把同一帧原样回放
-                 * （host_src_replay），等价于两帧相位差 = 0；而真板上下一个 1024
-                 * 点窗口的相位会推进 0.25 圈 ⇒ 这里 fp 会偏 0.25 bin（≈28 Hz，
-                 * 实测 4973 vs 5003）。整数 bin 没有这个歧义，所以 fp 的精度判据
-                 * 只钉上面那一档（bin 64）。真板上的 fp 见 docs/协议_v1.md 的口径。 */
+                /* ★ v3.4（W3）核心判据：两帧相邻 ⇒ fp 与真值 <0.1%。 */
+                bad += hcheck("FFT fp= within 0.1% on a 44.25-bin sine (frames adjacent)",
+                              (fp2 > true2 * 0.999) && (fp2 < true2 * 1.001));
+                /* fp 与 f 同量级（任务书口径 ±0.5%）：两条腿互相独立复核。 */
+                bad += hcheck("FFT fp= agrees with f= within 0.5%",
+                              (f2 != 0U)
+                              && (fp2 > ((double)f2 * 0.995))
+                              && (fp2 < ((double)f2 * 1.005)));
+                /* 反向判据：把**同一帧**喂给相位差法（= 修前 host 上的第二帧）
+                 * 一定落在 0.1% 之外 —— 否则上面那条判据其实没在测"相邻"。 */
+                old_ok = (est_phase_freq(g_samp, g_samp, 1024U, frame_fs_hz(), &old_fp) == 0);
+                bad += hcheck("FFT fp= fix is load-bearing (same-frame pair misses 0.1%)",
+                              (old_ok != 0)
+                              && (((double)old_fp < true2 * 0.999)
+                                  || ((double)old_fp > true2 * 1.001)));
             }
 
             /* ---- v2.6（W2）③：`f=none` 路径（平线：估计器返回 1）----
@@ -8569,6 +8995,69 @@ int main(void)
         hsend("RVLOAD");                 /* 还原内置载入镜像（留给 housekeeping） */
     }
 #endif /* SCOPE_RVZIP_EN */
+
+    /* =========================================================================
+     * v3.4（W4）：`FMT 4` + `CAP` = 深存储记录（idx65..70）
+     * 假 deep_mem 见 §3a：arm 锁存 pre/post、force 立刻 done、回读图案
+     * ((addr*7)&0xFFF)<<4。锁四件事：
+     *   ① FMT 域扩到 0..4（FMT 5 仍 400），FMT 4 被接受；
+     *   ② `PRE 2` ⇒ pre=2048、post=1024 ⇒ n=3072 = **3 帧**，逐帧 2061 B（FMT 1 帧型）；
+     *   ③ 帧体逐点等于 idx68/69 的回读值（证明走的是深存储通道，不是 g_samp 残留）；
+     *   ④ 收尾行 `# DEEP n=3072 frames=3`；老位流（无 W4 寄存器面）⇒ 501。
+     * ====================================================================== */
+    {
+        u32 f, j, k, okpay = 1U, tx_want, s0, s1, sq0;
+        const u32 fsz = SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U);   /* 2061 */
+
+        hsend("TRG 0");
+        hsend("NS 1024");
+        hsend("ENV 0");
+        hsend("FMT 4");
+        bad += hcheck("W4 FMT 4 accepted (deep record mode)",
+                      (g_last_rc == 0U) && (strstr(g_out, "# OK FMT 4") != NULL));
+        hsend("FMT 5");
+        bad += hcheck("W4 FMT 5 rejected (FMT domain 0..4)",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+        host_fifo_fill(1024U);
+        hsend("PRE 2");
+        bad += hcheck("W4 PRE 2 remembers the 2-frame pre-trigger depth", g_pre == 2U);
+        hsend("FMT 4");
+        host_fifo_fill(1024U);
+        sq0 = g_seq;
+        hsend("CAP");
+        tx_want = 3U * fsz;
+        bad += hcheck("W4 CAP+FMT4 ends with '# DEEP n=3072 frames=3'",
+                      hout_has("# DEEP n=3072 frames=3") != 0);
+        bad += hcheck("W4 CAP+FMT4 sends (pre+post)/1024 = 3 packets of FMT1 size",
+                      (g_tx_bytes >= tx_want) && (g_tx_bytes <= (tx_want + 40U)));
+        /* 帧体逐点：payload 起点 = 帧基址 + 11（13 B 头尾里的 11 B 头） */
+        for (f = 0U; (f < 3U) && (okpay != 0U); f++) {
+            for (j = 0U; j < SCOPE_NS_MAX; j++) {
+                u32 off = (f * fsz) + 11U + (2U * j);
+                u32 code = (u32)(u8)g_out[off] | ((u32)(u8)g_out[off + 1U] << 8);
+
+                k = (f * SCOPE_NS_MAX) + j;
+                if (code != ((k * 7U) & 0xFFFU)) { okpay = 0U; break; }
+            }
+        }
+        bad += hcheck("W4 deep frames carry mem[addr] verbatim (idx68/69 readback)",
+                      okpay != 0U);
+        s0 =  (u32)(u8)g_out[3] | ((u32)(u8)g_out[4] << 8)
+            | ((u32)(u8)g_out[5] << 16) | ((u32)(u8)g_out[6] << 24);
+        s1 =  (u32)(u8)g_out[fsz + 3U] | ((u32)(u8)g_out[fsz + 4U] << 8)
+            | ((u32)(u8)g_out[fsz + 5U] << 16) | ((u32)(u8)g_out[fsz + 6U] << 24);
+        bad += hcheck("W4 deep frames increment seq (frame0 = old seq, frame1 = +1)",
+                      (s0 == sq0) && (s1 == (sq0 + 1U)));
+        /* 老位流：idx65..70 没译码 ⇒ 探针读回 0 ⇒ 必须 501，而不是发垃圾帧 */
+        g_host_deep_present = 0U;
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        bad += hcheck("W4 CAP+FMT4 without the W4 register file -> 501 not_impl",
+                      g_last_rc == (u32)ERR_NOT_IMPL);
+        g_host_deep_present = 1U;
+        hsend("FMT 1");                  /* 还原，后面的 housekeeping 用 */
+        hsend("PRE 1");
+    }
 
     housekeeping();
 

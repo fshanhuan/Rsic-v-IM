@@ -154,6 +154,7 @@ module tb_awg;
         .en (awg_en), .shape (awg_shape), .div (awg_div),
         .amp (awg_amp), .offset (awg_offset), .duty (awg_duty),
         .tuning (dds_tuning),
+        .phase_off (32'd0),   // W5A: ETS phase offset, 0 = baseline
         .sample_tick (adc_sample_stb),      // ★ 板级接法：DDS 踩在采样节拍上
         .code (awg_code), .valid (awg_valid)
     );

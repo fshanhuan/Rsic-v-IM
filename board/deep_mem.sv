@@ -67,27 +67,27 @@ module deep_mem #(
      * 再小则"深存储"没意义。参数留着只是为了 TB 可以按同一个算式核对。 */
     parameter int AW = 17
 ) (
-    input  logic        clk,
-    input  logic        rst,
+    input  wire         clk,
+    input  wire         rst,
 
     /* ---- 写侧：采样器的 FIFO **写**抽头（xadc_sampler 的 fifo_wr / fifo_wdata）----
      * 不是 `pop`（W7 的 tap 抽的是弹出），两者互不冲突：一个是"进队列"，
      * 一个是"出队列"。深存储记的是进队列的那个样本。 */
-    input  logic        wr_en,
-    input  logic [15:0] wr_data,
+    input  wire         wr_en,
+    input  wire  [15:0] wr_data,
 
     /* ---- 控制（rec_mmio idx65 / idx66 / idx67）---- */
-    input  logic        arm,            // 电平，**上升沿**：清 done、armed=1、base=wptr
-    input  logic        abort,          // 电平，**单拍**：清 done/armed/depth（不碰 mem/wptr）
-    input  logic        trig,           // 电平，**上升沿**：trig_ptr = wptr（顶层 fired | 强制）
-    input  logic [16:0] pre,            // idx66 DEEP_PRE：触发前点数 [16:0]
-    input  logic [16:0] post,           // idx67 DEEP_POST：触发后点数 [16:0]
+    input  wire         arm,            // 电平，**上升沿**：清 done、armed=1、base=wptr
+    input  wire         abort,          // 电平，**单拍**：清 done/armed/depth（不碰 mem/wptr）
+    input  wire         trig,           // 电平，**上升沿**：trig_ptr = wptr（顶层 fired | 强制）
+    input  wire  [16:0] pre,            // idx66 DEEP_PRE：触发前点数 [16:0]
+    input  wire  [16:0] post,           // idx67 DEEP_POST：触发后点数 [16:0]
 
     /* ---- 回读窗口（rec_mmio idx68 / idx69）----
      * rd_addr 是相对**记录区起点**（= trig_ptr - pre）的偏移；rd_en 单拍；
      * rd_data 在 rd_en 之后**下一拍**有效（与 sync_mem_dp 的读契约一致）。 */
-    input  logic [16:0] rd_addr,
-    input  logic        rd_en,
+    input  wire  [16:0] rd_addr,
+    input  wire         rd_en,
     output logic [15:0] rd_data,
 
     /* ---- 状态（rec_mmio idx65 读 / idx70 DEEP_ST）---- */

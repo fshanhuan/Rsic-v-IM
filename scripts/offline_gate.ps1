@@ -8,7 +8,7 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the nine testbenches;
+#   * compile + run of the ten testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC).
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
@@ -444,6 +444,29 @@ Invoke-Sim -Name 'tb_deep_mem' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_deep_mem.sv', 'board\deep_mem.sv')
 
+# --- W5A: ETS phase offset (2026-12-01) ---------------------------------------
+# awg_dds gets a 32-bit output phase offset (idx71 ETS_PHASE).  The phase
+# accumulator keeps free-running; only the TABLE-lookup phase becomes
+# ph + phase_off.  That one line is the whole W5A idea ("phase offset == time
+# shift"), and every way it can go wrong is SILENT:
+#   * the offset leaking into the accumulator => the frequency drifts and the
+#     256-step ETS grid stops being evenly spaced (the reconstruction just looks
+#     smeared, nothing reports an error);
+#   * the offset truncated to 8 bits => only whole 1/256-period steps survive,
+#     which is exactly the sub-step resolution ETS is bought for;
+#   * an offset that walks the table index out of range => on the FPGA that
+#     reads whatever BRAM is next door (wrong values, no error at all).
+# The bench pins: phase_off=0 against a HARDCODED 256-point sine table (bit
+# exact, three configs incl. a non-grid tuning and amp/offset != 1), 2^32/4 ==
+# a 64-sample delay (and it MEASURES that by scanning all 256 candidate shifts,
+# so the number in the report is not assumed), 8 equally spaced offsets == 8
+# samples of one period at two different ph, ph increment == inc over 600 ticks
+# x 3 offsets plus a 256-tick zero-crossing period, and phase_off=0xFFFFFFFF
+# (-1 LSB, the borrow wraps) with no X/Z and no out-of-range read.
+Invoke-Sim -Name 'tb_ets_phase' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_ets_phase.sv', 'board\awg_dds.sv')
+
 # --- W7: soft-core offload (2026-12-01) ---------------------------------------
 # rv_zip is the pair of windows the RISC-V core reads a whole frame through
 # (tap, 2048x16 double buffered) and writes its compressed stream into (result
@@ -473,6 +496,16 @@ $zipProgSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
 Invoke-Sim -Name 'tb_rv_zip_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources $zipProgSources
+
+# --- the trap that has now cost two bitstreams -------------------------------
+# `input logic` inside a file that declares `default_nettype none` is legal for
+# iverilog and 35 x [Synth 8-6735] for Vivado, so it passes this very gate and
+# then kills synthesis eight minutes into a thirty-five minute build (rv_zip and
+# deep_mem both did it on 2026-12-01).  Two seconds of grep now beats that.
+Invoke-Check -Name 'check_nettype' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\check_nettype.py') `
+    -Expect 'check_nettype: PASS' `
+    -ExpectWhat 'no `input logic` under default_nettype none'
 
 # --- ARM firmware syntax -----------------------------------------------------
 Invoke-Check -Name 'arm fw syntax' -Exe $armGcc.Path -SkipReason $armSkip `

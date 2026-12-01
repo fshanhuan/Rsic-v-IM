@@ -181,6 +181,35 @@ typedef signed long long   s64;
 #define IDX_IROM_W2      62
 #define IDX_IROM_W3      63
 
+/* ---- v3.4（W3/W4）：第二页 idx64..70（docs/寄存器表_v1.md §11/§12）-------------
+ * 索引空间从 6 位扩到 7 位（PS/AXI 侧能访问 0..127），**0..63 逐位不变**。
+ *   64 SAMPLE_PERIOD RW [15:0] 采样节拍拍数（钳 8..4095，复位 312）
+ *   65 DEEP_CTL      RW 写 bit0=arm(单拍) bit1=force trig(单拍) bit2=abort(单拍)；
+ *                      读 bit2=done bit1=armed bit0=cfg_err
+ *   66 DEEP_PRE      RW [16:0] 预触发点数（arm 时锁存）
+ *   67 DEEP_POST     RW [16:0] 触发后点数（复位 1024，arm 时锁存）
+ *   68 DEEP_ADDR     RW [16:0] 相对记录区起点的偏移；**写它同一拍**把 mem[addr]
+ *                      打进读寄存器（不动写指针）
+ *   69 DEEP_DATA     R  {16'h0, 上一个 idx68 写操作锁存的那个 16 位字}
+ *   70 DEEP_ST       R  {trig_ptr[15:0], depth[15:0]}（诊断）
+ * ★ 软核（CPU）数据口只到 0..63，第二页只有 PS 能访问 —— 这正是固件的通道。 */
+#define IDX_SAMPLE_PERIOD 64
+#define IDX_DEEP_CTL      65
+#define IDX_DEEP_PRE      66
+#define IDX_DEEP_POST     67
+#define IDX_DEEP_ADDR     68
+#define IDX_DEEP_DATA     69
+#define IDX_DEEP_ST       70
+
+/* v3.4（W3）：SAMPLE_PERIOD 的两个已标定取值（docs §11.2）。
+ *   312 = 4(DCLK→ADCCLK) × 3(序列通道) × 26(ADCCLK/conv) ⇒ fs = fclk/312
+ *   104 = 4 × 1 × 26                                  ⇒ fs = fclk/104（3×）
+ * ★ 312 → 104 **必须同时**把序列器改成单通道（见 XADC_CFG49_*），否则节拍快了
+ *   3 倍、ADC 还在轮三路 ⇒ 帧里是三个通道交织，不是 3 倍单通道数据。 */
+#define SCOPE_PERIOD_TRI  312U
+#define SCOPE_PERIOD_ONE  104U
+#define SCOPE_PERIOD_DEF  SCOPE_PERIOD_TRI
+
 /* ---- v2.3 Tier2：软核桥（board/rv_bridge.sv）---------------------------------
  * 这些 idx 的**读**由 rv_bridge 译码、写由 rv_bridge 的安全门把关：
  *   55 FEATVER  R  软核特征版本（载入镜像 0x46540001 / 固化镜像 0x46540000）
@@ -300,11 +329,28 @@ typedef signed long long   s64;
  *   0x48 = 片内通道使能（温度/电压/VP_VN），本板**不写**（IP 生成 INIT_48=0x0000，
  *        因为 CHANNEL_ENABLE_VP_VN=false，序列正好 3 路：VAUX2→VAUX10→VAUX11）。 */
 #define XADC_DRP_CFG41    0x41U
+#define XADC_DRP_CFG48    0x48U
 #define XADC_DRP_CFG49    0x49U
 #define XADC_CFG41_SEQ3   0x31A0U   /* 单通道（旧位流/复位后自证用） */
 #define XADC_CFG41_SEQ2   0x21A0U   /* 连续序列（v3.0 位流的 INIT_41 值） */
 #define XADC_CFG49_TRI    0x0C04U   /* AD11 | AD10 | AD2 */
+#define XADC_CFG49_AD11   0x0800U   /* VAUX11 单通道（period=104 + CH 0） */
+#define XADC_CFG49_AD10   0x0400U   /* VAUX10 单通道（period=104 + CH 1） */
+#define XADC_CFG49_AD2    0x0004U   /* VAUX2  单通道（period=104 + CH 2） */
 #define XADC_SEQ_MASK     0xF000U   /* 0x41 的 [15:12] = 序列器模式 */
+
+/* v3.4（W4）：DEEP_CTL(idx65) 的位（docs/寄存器表_v1.md §12.2）。
+ * 写侧三个动作位都是**一拍脉冲**（写 1 就产生一次动作，不需要先写 0 —— 电平
+ * 语义下第二次写 1 没有边沿，表现是"第二次采集永远不 arm"）。
+ *   读侧：bit2=done bit1=armed bit0=cfg_err（打的是**同一个** idx65）。 */
+#define DEEP_CTL_ARM      0x1U
+#define DEEP_CTL_FORCE    0x2U
+#define DEEP_CTL_ABORT    0x4U
+#define DEEP_RD_CFGERR    0x1U
+#define DEEP_RD_ARMED     0x2U
+#define DEEP_RD_DONE      0x4U
+#define SCOPE_DEEP_TIMEOUT_MS 500U   /* 等 done 的上限（任务书 W4） */
+#define SCOPE_DEEP_FRAME  SCOPE_NS_MAX  /* 一帧 1024 点（沿用 FMT 1 帧型） */
 
 /* 三个通道的 DRP 结果寄存器地址（VAUXn 地址 = 0x10 + n；与 idx39 的 ch0 同口径） */
 #define XADC_CH_AD11      0x1BU    /* VAUX11 = J5-9/10  = A18/A19 */
@@ -553,6 +599,16 @@ typedef signed long long   s64;
  * -------------------------------------------------------------------------- */
 #define SCOPE_NS_MIN      16U
 #define SCOPE_NS_MAX      1024U
+/* ★ v3.4（W3）：g_samp 的**容量**（不是帧长上限！）。
+ * 为什么是 2×：`FFT` 的 fp= 用双帧相位差法，要求 y1[t]=x[t0+t]、y2[t]=x[t0+n+t]
+ * 两帧**严格相邻**。2026-12-01 之前 fn_fft 连调两次 frame_grab(n)，两次之间的
+ * rvz 校验（~1.6 ms ≈ 186 个样本 @115.7 kSa/s）把两帧推开了，真板 AWG 1 kHz
+ * 实测 fp=1053（偏 5.3%）。现在改成**一次 frame_grab(2n)**、把 g_samp 的前 n 个
+ * 当第一帧、后 n 个当第二帧 —— 唯一的连续取数入口 FIFO 是"边到边弹"，2048 个
+ * 样本在时间上真的相邻。
+ * ★ 帧长上限仍是 SCOPE_NS_MAX（NS 命令域 16..1024、包头 ns 字段、SCOPE_PKT_MAX
+ *   全部按它算）；只有这一块缓冲变大。 */
+#define SCOPE_SAMP_MAX    (SCOPE_NS_MAX * 2U)   /* 2048 */
 #define SCOPE_ENV_PAIRS   128U      /* 预览包络的**对数**（= ns/2；见 §6 的取舍） */
 #define SCOPE_ENV_VALS    (SCOPE_ENV_PAIRS * 2U)  /* 帧头 ns 字段 = 256 个 u16 */
 #define SCOPE_RATE_MIN    1U
@@ -616,8 +672,11 @@ typedef signed long long   s64;
 #define SCOPE_FLAG_PACK12 0x08U     /* bit3 12 bit 打包（FMT 2） */
 #define SCOPE_FLAG_RVZ    0x10U     /* bit4 RVZ-v1 压缩流（FMT 3） */
 
-/* FMT 的合法档位：0=CSV，1=二进制 LE16（老档），2=二进制 12 bit 打包，3=RVZ 压缩。 */
-#define SCOPE_FMT_MAX     3U
+/* FMT 的合法档位：0=CSV，1=二进制 LE16（老档），2=二进制 12 bit 打包，3=RVZ 压缩，
+ * 4=深存储记录（v3.4 / W4：只对 `CAP` 有意义 —— 它把 idx65..70 的 131072 点环形
+ * 记录按 1024 点一帧连续发出来，帧体仍是 FMT 1 的二进制 LE16）。 */
+#define SCOPE_FMT_MAX     4U
+#define SCOPE_FMT_DEEP    4U
 
 /* CRC16/CCITT-FALSE 参数（不要改成反射版，PC 侧按这个校） */
 #define SCOPE_CRC_INIT    0xFFFFU
