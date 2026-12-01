@@ -185,3 +185,25 @@ end
 不门控 `ph`。这一步做完之后，"改 `phase_off` ⇒ 亚采样相位移动"才真的能在 DAC 输出上看见。
 **这也解释了为什么 §6.3 里"AWG 波形平滑 312 倍"这句话要打折**：真正平滑多少取决于写 DAC 的那一档
 （4.54 MHz ⇒ 每采样 39 级），不是 312 级。
+
+### 6.5 试过一遍，量出了**改动的真实爆炸半径**（2026-12-01 夜，已回退）
+
+按 §6.4 的写法在 `board/awg_dds.sv` + `sw/ps/scope_v1.c` 上真改了一版（相位每 fclk、
+`code`/`valid` 每 8 fclk、`awg_fs_conv()` 返回 fclk），编译与门禁都过，但**测试层红了**：
+
+| 层 | 红了什么 | 为什么会红 |
+|---|---|---|
+| host 自测 | **9 条**：`AWG fs_conv = fclk/312`、`AWG 1000 reply`、`AWG 1000 idx51 = fine inc`、`AWG 19290 coarse reply`、`AWG coarse writes idx51 = 0`、`AWG coarse keeps en=1 div=3`、`AWG fs/2 -> 400`、`AWG > fs/2 -> 400`、`AWG 0 clears en, keeps div/amp` | 它们钉的是"DDS 节拍 = fclk/period"这套口径下的 `inc` 数值与粗调分支；节拍一换，期望值全变，而且**粗调档（tuning=0）失去意义**（`2^32/(2div)` 变成 18 MHz 级） |
+| RTL 自检 | `tb_awg` 的 **T1a/T1b/T1c**（正弦/三角/方波 8 采样/周期） | 台子是**按 `sample_tick` 驱动**并期望"每 tick 出一个码"的；现在每 8 个 clk 才出一个码，序列整体错位 |
+
+所以这一项的真实工作量是：**RTL（已知）+ `tb_awg` 驱动模型重写 + 9 条 host 期望值更新 + 一颗新位流
++ 一轮 AWG 频率标定**。我按"宁可留着绿树"的原则**把改动完整回退了**（工作树 = HEAD，
+`build_fw -Host` PASS、门禁 33 PASS），没有留下半成品。
+
+**下一轮照这个顺序做**（顺序不能反，否则中间态全是红的）：
+1. 先改 `tb_awg`：把"每 tick 一码"换成"每 8 clk 一码"，T1a/T1b/T1c 的期望序列按新节拍重算
+   （或者让台子显式驱动 8 个 clk = 一个码，这样期望序列几乎不用改）；
+2. 再改 RTL 与 `awg_fs_conv()`；
+3. 再改那 9 条 host 期望（其中"粗调"那 4 条建议直接改成"粗调已退役 ⇒ 只验 400/clamp"）；
+4. 最后起位流、上板：`AWG 1000` 用 `MEAS fz=` 验仍是 1 kHz → `BODE 4` 幅度比仍平 →
+   `live_capture`（出 `.bin`）跑 `FMT 5 + CAP` → 解 payload 看台阶数与 `period_bins`。
