@@ -3819,6 +3819,76 @@ static int ets_next_index(u32 *out)
     return -1;
 }
 
+/* =============================================================================
+ * ★★ v3.9（W5A 收尾，第三步）：把每帧的起点**对齐到同一个 residue**
+ * -----------------------------------------------------------------------------
+ * 为什么光有 `off_k = k·step − (idxk − idx0)·inc` 还不够：
+ *   补偿项 `(idxk − idx0)·inc` 只有在它是 **2^32 的整数倍**时才**恒等于 0**；
+ *   否则它会把相位挪一个"量化的台阶"。而
+ *       (idxk − idx0)·inc ≡ 0 (mod 2^32)  ⟺  (idxk − idx0) ≡ 0 (mod P)
+ *   其中 **P = 2^32 / gcd(inc, 2^32) = 2^(32 − v2(inc))**。
+ *   粗调档 inc = 2^31/div ⇒ v2 = 31−log2(div)，本板 div=2 ⇒ **inc = 2^30 ⇒ P = 4**：
+ *   推进量 mod 4 一旦不为 0，补偿量就是 ±2^30 = **±1/4 周期 = ±256 个 bin** 的跳变
+ *   （真板两次上板 dN=266220 vs 266221 就差这 1 个采样，重建周期从 1024 变 512）。
+ *   **1 个采样的序号误差 = 1/4 个周期的台阶**，不是小误差 —— 这就是那个"不稳"的来源。
+ *
+ * 修法（不依赖"序号测得准不准"）：每帧排空之后，如果"下一个样本序号 ≡ idx0 (mod P)"
+ * 不成立，就**再丢 1..P−1 个样本**，把这一帧的起点挪到与第 0 帧同一个 residue 上。
+ * 于是 (idxk − idx0) 恒为 P 的倍数 ⇒ 补偿项恒 0 ⇒ 网格只由 `k·step` 决定，
+ * 序号测不准也不会歪（测错只影响我们丢几个样本，不影响 residue 关系）。
+ *
+ * 什么时候不做：
+ *   · inc 是奇数（v2=0 ⇒ P = 2^32）：residue 对齐等于要求"推进量正好 0"，
+ *     不可能做到 ⇒ 直接返回 0，退回"靠 idx 精确"的老路（细调档就属于这一类，
+ *     那时 P 很大，本来也不可能对齐）；
+ *   · P > ETS_ALIGN_PMAX（64）：丢样本来回等太贵，且细调档的 P 通常极大。
+ * ========================================================================== */
+#define ETS_ALIGN_PMAX 64U
+
+/* P = 2^(32 − v2(inc))；`inc = 2^30` ⇒ **4**，`inc = 2^31` ⇒ 2，`inc = 2^29` ⇒ 8。
+ * P > ETS_ALIGN_PMAX（细调档 inc 通常带奇数因子 ⇒ P 巨大）时返回 1 = **不对齐**，
+ * 退回"靠 idx 精确"的老路。★ 不要用"饱和到 PMAX"的写法：那会变成按 64 对齐、
+ * 每帧白丢最多 63 个样本（真板实测 dN 266220 → 277440），虽然结果也对，
+ * 但帧间开销涨 0.55 ms/帧，没有理由付这个代价。 */
+static u32 ets_align_period(u32 inc)
+{
+    u32 v = 0U;
+
+    if (inc == 0U) { return 1U; }
+    while (((inc & 1U) == 0U) && (v < 32U)) {
+        inc >>= 1;
+        v++;
+    }
+    if ((v < 27U) || (v > 31U)) { return 1U; }   /* P ≥ 128（含 inc==0 之后的情形） */
+    return (1UL << (32U - v));                   /* v=27..31 ⇒ P = 32..2 */
+}
+
+/* 把"下一个样本序号"挪到与 idx0 同 residue。0 = 成功（或不需要对齐）；-1 = 超时。
+ * 每轮：取一次 next（FIFO 已空）→ residue 对了就走；不对就等一个样本并把它丢掉。
+ * 最多丢 P−1 个（P ≤ 64），加 ETS_IDX_TRIES 的重试预算，坏位流下必定退出。 */
+static int ets_align_start(u32 idx0, u32 p)
+{
+    u32 tries;
+
+    if (p <= 1U) { return 0; }
+    for (tries = 0U; tries < (ETS_ALIGN_PMAX + ETS_IDX_TRIES); tries++) {
+        u32 nx = 0U;
+
+        if (ets_next_index(&nx) != 0) { return -1; }
+        if (((nx - idx0) % p) == 0U) { return 0; }
+        /* 还没对齐：等来一个样本，弹掉它（等价于把起点往前挪一格） */
+        {
+            u32 guard = 0U;
+
+            while ((ets_fifo_level() == 0U) && (guard < SCOPE_FIFO_GUARD)) { guard++; }
+            if (guard >= SCOPE_FIFO_GUARD) { return -1; }
+            (void)mmio_rd(IDX_ADC_DATA);
+            mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));
+        }
+    }
+    return -1;
+}
+
 /* 反解：相位值 → 第几步（host 假硬件用；0xFFFFFFFF = 这不是任何一步）。
  * 有了 delta，`phase / step` 不再等于 k，只能按"哪一步会写出这个值"搜一遍。
  * 256 次比较，host 自测里总共也就几万次，无关性能。
@@ -5236,7 +5306,7 @@ static u32 isqrt_u64(u64 v);       /* 定义在 §11.11 的 FFT 段；这里先�
 static int ets_capture(void)
 {
     u32 k, i, n, phases, t0, rms, zc, period_bins, mn, mx, mid, ok, step, delta;
-    u32 inc, idx0, idxk, dN;
+    u32 inc, idx0, idxk, dN, align_p;
     u64 sum2;
     u8  flags = (u8)SCOPE_FLAG_ETS;
 
@@ -5261,6 +5331,7 @@ static int ets_capture(void)
     step  = ets_step_for_awg();
     delta = ets_delta_for_awg();          /* v3.9：只作标称值打给收尾行 */
     inc   = ets_eff_inc();                /* 一个采样间隔的相位增量（0 = 没有 AWG） */
+    align_p = ets_align_period(inc);      /* v3.9：帧起点 residue 对齐周期 */
     mmio_wr(IDX_ETS_PHASE, step);
     if (mmio_rd(IDX_ETS_PHASE) != step) {
         mmio_wr(IDX_ETS_PHASE, 0U);
@@ -5296,9 +5367,12 @@ static int ets_capture(void)
         u32 off;
 
         if (k > 0U) {
-            /* 上一帧刚取完 ⇒ 这一帧的起点必须重新量（每帧正好 1024 个不成立） */
-            if (ets_fifo_empty() != 0)      { ok = 0U; break; }
-            if (ets_next_index(&idxk) != 0) { ok = 0U; break; }
+            /* 上一帧刚取完 ⇒ 这一帧的起点必须重新量（每帧正好 1024 个不成立），
+             * 然后**对齐 residue** —— 见 ets_align_start 的头注释：推进量不是 P 的
+             * 倍数时补偿量会变成 ±1/P 个周期的台阶（本板 P=4 ⇒ ±256 bin）。 */
+            if (ets_fifo_empty() != 0)                 { ok = 0U; break; }
+            if (ets_align_start(idx0, align_p) != 0)   { ok = 0U; break; }
+            if (ets_next_index(&idxk) != 0)            { ok = 0U; break; }
         } else {
             idxk = idx0;              /* 第 0 帧就是原点：off_0 = 0 */
         }
@@ -5404,6 +5478,11 @@ static int ets_capture(void)
      * 差值就是这 255 个帧边界上被 FIFO 满丢掉的样本数（丢的样本照样计进 ADC_CNT）。
      * 诊断口径：dN < 261120 说明帧起点退化了（排空/读序号有问题）；dN 远大于 261120
      * 说明丢样本很多（帧间开销太长 / FIFO 太小），而对齐本身仍然是对的。 */
+    /* ★ v3.9：`p=` = 本档的 residue 对齐周期（`2^(32−v2(inc))`，`inc=2^30` 时是 4）。
+     * 对齐之后 (idxk−idx0) 恒为 p 的倍数 ⇒ 补偿项恒 0 ⇒ 网格只由 `k·step` 决定。
+     * `p=1` 表示这一档不需要（或做不到）对齐（inc 是奇数 / p 超过 64）。 */
+    uart_puts(" p=");
+    uart_put_u32(align_p);
     uart_puts(" dN=");
     uart_put_u32(dN);
     /* ★ 诊断字段（W5A 定位用）：最后一帧 frame_grab() 到底给了多少个样本。
