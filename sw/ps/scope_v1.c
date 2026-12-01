@@ -3325,7 +3325,23 @@ static u32 frame_grab(u32 want)
 
     st0 = mmio_rd(IDX_ADC_ST);
     adc_prepare();
+    /* ★ v3.8（W5A 修对齐，2026-12-01）：ETS 相位扫描期间**不排空**。
+     * 推导（离线模型 + 真板）：ETS 的网格要求"每帧第一个样本落在同一个采样边界"。
+     *   · 相位步 = 1/256 周期；信号 4 采样/周期 ⇒ 每步 = 1/64 个采样间隔；
+     *     256 步合计正好 4 个采样间隔 = 1 个周期 = 1024 个 bin ⇒ 网格是自洽的；
+     *   · 但 frame_grab 每帧都 fifo_flush_stale() 丢掉"帧间开销期间攒下的样本"，
+     *     丢几个不确定（0..N）⇒ 每个 bin 被叠加一个随机相位 ⇒ 重建抹平
+     *     （真板实测 period_bins=205/341，期望 1024）。
+     * 修法：扫描期间不排空（每次 frame_grab 严格接上一帧的 1024 个连续样本），
+     *   帧起点等间隔，剩余偏移是**常量**（只让整幅视图旋转）。
+     * ★ host 假模型没有时间基、按帧重填，所以 SCOPE_HOST_TEST 下保持原语义。 */
+#ifdef SCOPE_HOST_TEST
     fifo_flush_stale();                  /* v2.4：先丢掉改配置前攒下的旧样本 */
+#else
+    if (g_ets_busy == 0U) {
+        fifo_flush_stale();
+    }
+#endif
 #if SCOPE_RVZIP_EN
     /* ★ W7（规格 §2.1/§3.2）：**排空之后**才武装 tap —— 顺序是硬要求，别挪：
      *   · 早了（放在 fifo_flush_stale() 之前 / 甚至 adc_prepare 之前）：排空弹出的
