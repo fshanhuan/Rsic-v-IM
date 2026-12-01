@@ -5102,6 +5102,11 @@ static int ets_capture(void)
     uart_put_u32(zc);
     uart_puts(" awg=");
     uart_put_u32((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) ? 1U : 0U);
+    /* ★ 诊断字段（W5A 定位用）：最后一帧 frame_grab() 到底给了多少个样本。
+     *   =1024 ⇒ 帧是满的，问题在别处（比如 idx71 没落到 DDS）；
+     *   <1024 ⇒ 帧起点相隔 1024±j，ETS 的 bin 映射必错（fifo_drain 空转超时）。 */
+    uart_puts(" nlast=");
+    uart_put_u32(n);
     uart_nl();
     return 0;
 }
