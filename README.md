@@ -219,11 +219,14 @@ PL 软核帧压缩 + 上位机可调参，在三通道与两条串口上都有�
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_w5ai/.../impl_1/soc_min_wrapper.bit`（含 W3+W4+W5A+W7），
-  **WNS 0.854 / WHS 0.013 / 0 failing，DRC 0 Error**
+- 位流 `artifacts/core_v1/.../impl_1/soc_min_wrapper.bit`（v1.0.0 交付：R4/R10/R11/R7/R1，含
+  W3+W4+W5A+W7），**WNS 0.596 / WHS 0.018 / 0 failing，DRC 0 Error**；表里的 WNS/WHS 已扣掉
+  我们加的 UU（0.300/0.100），**真实余量 setup 0.896 / hold 0.118 ns**。时序门定稿为
+  **`WNS ≥ 0.30` 且 `WHS ≥ 0.00`**（= 真实 hold ≥0.10 ns，即"保留 100 ps 之后不许负"）。
+  上一颗 `core_w5ai`（WNS 0.854 / WHS 0.013，没有 UU，值不可直接比）留作历史对照
 - 固件 **v1.0.0 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
   host 自测 **354 ok / 0 FAIL**、ARM **0 warning**
-- 门禁 `scripts\offline_gate.ps1` **33 项**、`diag/test_raw_replay.py` 32 项、
+- 门禁 `scripts\offline_gate.ps1` **34 项**、`diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项、
   `tools/protocol.py`（自测，含 FMT 5 + 三条坏帧禁令）与
   `tools/plot_capture.py --selftest`（**17 项**）
@@ -262,7 +265,7 @@ PL 软核帧压缩 + 上位机可调参，在三通道与两条串口上都有�
 | # | 限制 | 量/后果 | 规避 |
 |---|---|---|---|
 | 1 | **没有抗混叠低通** | Nyquist 只到 **58.2 kHz**（312 档）/ **175 kHz**（`RATE 1 104` 档），>Nyquist 的信号会**混叠**到低频；`RATE` 是纯抽取（无 FIR） | 输入先外部低通；或把 `RATE` 降到信号 ≤fs/2 的档；看包络用 `ENV 1` |
-| 2 | **ETS 只对 AWG 自产信号成立**，且**只有 spp=4.000** 时"一屏一周期" | 外部信号相位不可编程 ⇒ `awg=0`，图只能当预览；`spp≠4` 时 `period_bins≈1024×spp/4` | 用 `AWG 29106`（312 档，spp=4.000）/ `AWG 87318`（104 档，spp=4.000） |
+| 2 | **ETS 只对 AWG 自产信号成立**，且**只有 spp=4.000** 时"一屏一周期" | 外部信号相位不可编程 ⇒ `awg=0`，图只能当预览；`spp≠4` 时 `period_bins≈1024×spp/4`；且 `p=4` 只当 `hz == fshw/(2*div)` 为整数时成立（不变式） | 用 `AWG 29107`（312 档，= `STAT` 里 `fshw/4` 的整数部分）；104 档同理取该档 `fshw/4` 的整数部分，**别写死**（写死 `AWG 29106` 会落到 fine 档：`p=1`、`period_bins=512`） |
 | 3 | **三路是轮询，不是同时采样** | 相邻通道时偏 **≈2.86 µs**、每路刷新 **≈8.59 µs** | 跨通道比相位要先扣 2.86 µs；要同时性只能上多 ADC（不在本板） |
 | 4 | **`FMT 3` 可能比 `FMT 2` 更大** | 白噪声 1621 B > 1549 B；过渡帧 1704 B | 固件已按 min 选档（v1.0.0）；上位机别假设"`flags.bit4=1` 一定更短" |
 | 5 | **速率/时基五小条** | ①`period` 下限 **104**（<104 读到重复样本）②`fsbad` 只比"每样本拍数"比值，**检不出整体时钟偏慢** ③`cnt` 回绕 **10.25 h**（312 档）/ **3.42 h**（`RATE 1 104`）④`ovf=` 是上电起粘滞位，开机很快即 1 属正常 ⑤`gap=` 在 `PRE` 连发期间不可信 | 每 <3.4 h 读一次 `STAT`；判溢出前先 `GCTL.RESET`；判时基用 `PLCLK fclk_m=` |

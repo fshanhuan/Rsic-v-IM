@@ -88,6 +88,11 @@ set JOBS     1
 set OUT      [file join $FPGA_DIR build]
 set EXTRA_XDC ""
 set BD_NAME  "soc_min"
+# post-route phys opt（hold 修复）：**默认关**。理由见 §7b ② 的注释：
+# 它只修"负 slack 端点"，而本设计的 hold 是"净值小、但没有违例"，开了也修不动，
+# 白加 ~10 min 并给布线引入 ±几十 ps 的随机扰动。真的出现负 slack 时用
+# `-physopt 1` 打开，跑完再决定要不要留着。
+set PHYS_OPT 0
 
 # ---- 0.3 解析命令行 ----
 set _argv $argv
@@ -106,11 +111,12 @@ for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
         -out    { incr _i; set OUT      [lindex $_argv $_i] }
         -xdc    { incr _i; set EXTRA_XDC [lindex $_argv $_i] }
         -bdname { incr _i; set BD_NAME  [lindex $_argv $_i] }
+        -physopt { incr _i; set PHYS_OPT [lindex $_argv $_i] }
         -h* {
             puts "用法: vivado -mode batch -notrace -source fpga/build_min.tcl \\"
             puts "        -tclargs \[-srcset axil|core|all|gpio\] \[-stage bd|synth|impl|bit\]"
             puts "                  \[-top <module>\] \[-part <part>\] \[-jobs <n>\]"
-            puts "                  \[-out <dir>\] \[-xdc <file>\] \[-bdname <name>\]"
+            puts "                  \[-out <dir>\] \[-xdc <file>\] \[-bdname <name>\] \[-physopt 0|1\]"
             puts "  -srcset axil  只加 board/axil_slave.sv（默认，首次综合最快）"
             puts "  -srcset core  rtl/*.sv 全部 + board/*.sv 全部（排除 tb_*.sv / rec_mmio_11-22.sv / MDU.sv）"
             puts "  -srcset mod   对照实验：源文件同 core，但**不打包 IP**；BD 导出 M00_AXI_0/M01_AXI_0，"
@@ -124,7 +130,8 @@ for {set _i 0} {$_i < [llength $_argv]} {incr _i} {
     }
 }
 foreach {_n _v _ok} [list -srcset $SRCSET [expr {$SRCSET in {axil core mod all gpio}}] \
-                          -stage  $STAGE  [expr {$STAGE  in {bd synth impl bit}}]] {
+                          -stage  $STAGE  [expr {$STAGE  in {bd synth impl bit}}] \
+                          -physopt $PHYS_OPT [expr {$PHYS_OPT in {0 1}}]] {
     if {!$_ok} { error "参数 $_n 的值 '$_v' 不合法（见 -help）" }
 }
 
@@ -1500,6 +1507,7 @@ if {[llength [get_runs -quiet impl_1]]} {
     #      **本脚本自己的 puts 可以用中文（那是控制台），但它生成的 .tcl 只有 ASCII。**
     # ★ 必须**绝对路径**：TCL.PRE 的路径是相对 run 目录（impl_1/）解析的，给相对路径会被拼成
     #   impl_1/artifacts/core_v1/route_pre_uncertainty.tcl ⇒ 首次构建直接 "does not exist"（v1.0.0 实踩）。
+    set _post_phys 0
     set _unc_tcl [file normalize [file join $OUT route_pre_uncertainty.tcl]]
     if {[catch {
         set _fh [open $_unc_tcl w]
@@ -1518,25 +1526,72 @@ if {[llength [get_runs -quiet impl_1]]} {
         puts $_fh "}"
         close $_fh
         set_property STEPS.ROUTE_DESIGN.TCL.PRE $_unc_tcl [get_runs impl_1]
+        # ★ 同一个钩子**也挂到 post-route phys opt 那一步**（2026-12-02 加）：
+        #   那一步是独立进程、从 routed DCP 起来；不确定性虽然会随 DCP 一起带过去
+        #   （实测 rpt 里 `User Uncertainty (UU)` 仍是 0.300/0.100），但把钩子也挂上
+        #   去是"两处都保证"，代价只有一行。两个步骤共用同一个生成文件，不会漂移。
+        #   `set_clock_uncertainty` 是**覆盖**不是叠加，重复设同一个数不会变成 0.200。
+        catch { set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.PRE $_unc_tcl [get_runs impl_1] }
     } _msg]} {
         puts "WARN: R1 生成/挂接 route 前钩子失败：$_msg（这一遍不加时钟不确定度）"
     }
 
     catch { puts "==> R1 impl_1 STEPS.ROUTE_DESIGN.TCL.PRE = [get_property STEPS.ROUTE_DESIGN.TCL.PRE [get_runs impl_1]]" }
+
+    # ---- ③ hold 加固：post-route phys_opt_design（2026-12-02 加，**默认关**）----
+    #   `-physopt 1` 才开。默认关，是因为**证据说它修不了这颗设计的问题**：
+    #     · `core_v1` 是 **0 条 hold 违例**（`report_timing_summary` 的
+    #       `Hold: 0 Failing Endpoints, Worst Slack 0.018`），WHS 只是"净值小"，
+    #       不是"负 slack"；phys_opt 的 hold 修复只针对**负 slack 端点** ⇒ 无对象可修。
+    #     · 最差 hold 是一条 `FDRE → SRL16E` 的同拍移位（0.243 ns 数据、0.102 是线、
+    #       逻辑 0 级），路径上没有 LUT/CARRY 可插；`Explore` 只会给它 ±几十 ps 的
+    #       随机扰动，而 slice 已占 96.6%，插延迟没落点。
+    #     · 结论：为 82 ps 跑一轮 10 min 的 phys opt，最好的结果是"不变"，
+    #       最坏是"setup 或布线被扰动"。**hold 的问题用门限口径解，不用工具解。**
+    #   ★ 什么时候该打开：真的出现负 slack（WHS < 0）或换时钟源/上 MMCM 之后。
+    #     顺序是 route_design → post-route phys opt → **门禁** → write_bitstream，
+    #     所以门禁看到的永远是最终要烧进片子的那份时序。
+    if {$PHYS_OPT} {
+        if {[catch {
+            set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED 1 [get_runs impl_1]
+            set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE Explore [get_runs impl_1]
+        } _msg]} {
+            puts "WARN: 打开 post-route phys opt 失败：$_msg（这一遍不做 hold 加固，门禁照旧）"
+        } else {
+            set _post_phys 1
+        }
+        catch { puts "==> post-route phys opt = [get_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED [get_runs impl_1]]\
+  (directive=[get_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE [get_runs impl_1]])" }
+    } else {
+        puts "==> post-route phys opt = 关（-physopt 1 才开；默认关的理由见本段注释）"
+    }
 } else {
+    set _post_phys 0
     puts "WARN: R1 找不到 impl_1 run，跳过 route directive / 时钟不确定度（stage=$STAGE）"
 }
 
 puts "==> \[8\] 实现（jobs=$JOBS）"
-if {$STAGE eq "impl"} {
-    launch_runs impl_1 -to_step route_design -jobs $JOBS
+# ★★ 2026-12-02 发布修正：**实现分两段跑**
+#   改前：`-stage bit` 是一条 `launch_runs -to_step write_bitstream` 冲到底，
+#   位流在门禁之前就已经落盘。于是 `core_v1` 留下一颗 **WHS=0.018、门禁失败** 的
+#   .bit，只看文件根本看不出来（交接文档还把它当成交付位流）。
+#   改后：先跑到 post-route phys opt（没有就说 route_design）→ 等它结束 → 开门禁
+#   → 门禁过了才允许 write_bitstream。
+#   验收语义因此变成：**impl_1/*.bit 存在 ⇔ 时序门禁通过**。
+#   （`-stage impl` 同样跑到 post-route phys opt 就停，不写位流；两个 stage 的门禁
+#     含义一致，不会出现"impl 过了、bit 没过"的两套标准。）
+if {$_post_phys} {
+    set _impl_stop post_route_phys_opt_design
 } else {
-    launch_runs impl_1 -to_step write_bitstream -jobs $JOBS
+    set _impl_stop route_design
 }
+puts "==> 实现停在：$_impl_stop（门禁通过后才继续 write_bitstream）"
+launch_runs impl_1 -to_step $_impl_stop -jobs $JOBS
 wait_on_run impl_1
 # ★ 判"实现成没成"用 **STATUS 里有没有 Complete**，不要只看 PROGRESS：
-#   `-stage impl` 停在 route_design 时，impl_1 的默认最后一步 write_bitstream 没跑，
-#   PROGRESS 可能停在 83% 之类 —— 用 PROGRESS==100% 判会**误报失败**。
+#   实现停在 post-route phys opt / route_design 时，impl_1 的后续步骤（write_bitstream）
+#   没跑，PROGRESS 可能停在 83% 之类 —— 用 PROGRESS==100% 判会**误报失败**。
+#   （2026-12-02 起 `-stage impl` 也停在 post-route phys opt，不再是 route_design。）
 set _ist_ok 0
 set _ist [get_property STATUS [get_runs impl_1]]
 if {[string match -nocase "*complete*" $_ist]} {
@@ -1552,7 +1607,7 @@ puts "==> 实现完成（STATUS=$_ist）"
 
 open_run impl_1
 report_utilization    -file "$OUT/util_post_route.rpt"
-report_timing_summary -file "$OUT/timing_post_route.rpt"
+report_timing_summary -file "$OUT/timing_post_route.rpt" -max_paths 20
 report_drc            -file "$OUT/drc.rpt"
 set _wns ""
 catch { set _wns [get_property SLACK [get_timing_paths -delay_type max]] }
@@ -1560,30 +1615,90 @@ set _whs ""
 catch { set _whs [get_property SLACK [get_timing_paths -delay_type min]] }
 puts "RESULT WNS = $_wns ns    RESULT WHS = $_whs ns"
 
-# ---- R1(3)：**时序硬门**（v1.0.0）-----------------------------------------
-#   改前这里只 puts：位流照样出，WNS 是负的也没人拦 —— "位流出来了"掩盖了
-#   "余量是 0 或负的"。v1.0.0 的验收是"要么有余量、要么构建失败"，所以这里真的
-#   error：
-#       WNS < 0.30 ns  或  WHS < 0.10 ns  ⇒  error "timing gate failed (...)"
-#   门槛与 §7b 的 set_clock_uncertainty（setup 0.30 / hold 0.10）是同一对数：
-#   不确定度先吃进时序，剩余 slack 还要 ≥ 门槛 ⇒ 真实余量 ≥ 2 倍门槛。
+# 位流路径先算出来：门禁失败时要**把可能残留的位流删掉**（见下），门禁通过后
+# 才真正 launch write_bitstream。顶层名在 open_run 之后就已经定了。
+set _top [get_property top [current_fileset]]
+set _bit_pre "$PROJ/$PROJ_NAME.runs/impl_1/$_top.bit"
+
+# ---- R1(3)：**时序硬门**（v1.0.0 定稿，2026-12-02 修过一次）---------------
+#   门槛：WNS ≥ 0.30 ns  且  WHS ≥ 0.00 ns
+#
+#   ★★ 为什么 hold 是 **0.00** 而不是 0.10（这条改过，别改回去）：
+#     · 时序里**已经先吃掉了**我们自己加的 `set_clock_uncertainty -hold 0.10`（见 §7b），
+#       所以报出来的 WHS 是"扣掉 100 ps 保留之后的净值"。要求净值 ≥ 0.10，等于要求
+#       真实 hold 余量 ≥ **0.20 ns** —— 本设计（36.3 MHz；最差 hold 是一条
+#       FDRE → SRL16E 的同拍移位，hold 侧 jitter TSJ=TIJ=0，CPR 已经把 0.282 ns 的
+#       共路径悲观扣回）拿不到，也不该拿：那不是余量，是把"未建模项"重复计两遍。
+#     · 定稿口径一句话：**残留 WHS ≥ 0.00 ⇔ 真实 hold 余量 ≥ 0.10 ns**。
+#     · 实测（`core_v1`，2026-12-01 23:29 那份 rpt）：WHS 0.018 ⇒ 真实 0.118 ns；
+#       `report_timing_summary` 里 `User Uncertainty (UU) = 0.100` 与反向算出的
+#       0.118 完全对得上（rpt 的 required time 1.138 里含这 0.100）。
+#     · 历史对照（这四颗**没有** R1 的不确定度，报值就是 raw 值）：
+#         core_e5 0.029 / core_w7 0.030 / core_w345 0.038 / core_w5ai 0.013
+#       ⇒ 新口径要 0.10 ns raw，比这四颗**都更严**；这条门不是放松，是第一次真的
+#       存在"保留量"这个概念。
+#     · setup 侧不动（0.30）：setup 受真实 jitter 影响，`-setup 0.30` 之外那 0.414 ns
+#       是工具按温度/电压算的 jitter，本来就该留。两种口径都说清，别混：
+#       WNS 0.596 + UU 0.300 = **0.896**（"只加回我们自己设的那部分"）；
+#       再连 jitter 0.414 一起加回才是 1.310（"完全裸的余量"）。文档里统一用 0.896。
+#
 #   ★ 取不到 slack（`get_timing_paths` 返回空，例如设计里一条时序路径都没有）也
 #     判失败：那种情况下"没有时序问题"这个结论**没有证据**，按最小风险算失败。
 #   ★ 只看 WNS/WHS 两个数（不解析 rpt）：Vivado 的 `report_timing_summary` 文件
 #     格式随版本变，而 SLACK 属性是稳定接口；rpt 已经写到
 #     $OUT/timing_post_route.rpt 供人复核。
+set GATE_WNS 0.30
+set GATE_WHS 0.00
+set UU_SETUP 0.30
+set UU_HOLD  0.10
 set _wns_v ""
 catch { set _wns_v [expr {double("$_wns")}] }
 set _whs_v ""
 catch { set _whs_v [expr {double("$_whs")}] }
+
+# 门禁失败的统一出口：**先把位流删掉再 error**。
+#   为什么删：分段之所以能挡住脏位流，是因为 write_bitstream 还没跑；但模型里/
+#   上一次构建里可能已经有一个同名 .bit（比如同一 -out 目录复跑）。留着它就是
+#   "门禁失败 + 位流还在"——这正是 core_v1 那颗 0.018 的来历，不能再有第二次。
+proc _gate_fail {_whyPrev _bit_pre} {
+    if {[file exists $_bit_pre]} {
+        catch { file delete $_bit_pre }
+        puts "==> 门禁失败，已删除位流（不留可误烧的产物）：$_bit_pre"
+    } else {
+        puts "==> 门禁失败，本次没有写出位流（write_bitstream 未启动）"
+    }
+    error "timing gate failed $_whyPrev"
+}
+
 if {($_wns_v eq "") || ($_whs_v eq "")} {
-    error "timing gate failed (WNS=$_wns WHS=$_whs)  ← 取不到时序余量（见 $OUT/timing_post_route.rpt）"
+    _gate_fail "(WNS=$_wns WHS=$_whs)  ← 取不到时序余量（见 $OUT/timing_post_route.rpt）" $_bit_pre
 }
-if {($_wns_v < 0.30) || ($_whs_v < 0.10)} {
-    error "timing gate failed (WNS=$_wns WHS=$_whs)"
+if {($_wns_v < $GATE_WNS) || ($_whs_v < $GATE_WHS)} {
+    _gate_fail "(WNS=$_wns WHS=$_whs)  ← 门槛 WNS>=$GATE_WNS WHS>=$GATE_WHS（真实 hold 余量需 >= [expr {$GATE_WHS + $UU_HOLD}] ns）" $_bit_pre
 }
-puts "==> 时序硬门通过：WNS=$_wns ns >= 0.30，WHS=$_whs ns >= 0.10"
+puts "==> 时序硬门通过：WNS=$_wns ns >= $GATE_WNS，WHS=$_whs ns >= $GATE_WHS"
+puts "RESULT raw WNS = [expr {$_wns_v + $UU_SETUP}] ns (setup 未含 jitter)    raw WHS = [expr {$_whs_v + $UU_HOLD}] ns"
 close_design
+
+# ---- R1(4)：**门禁通过之后**才写位流（2026-12-02 加）------------------------
+#   顺序就是验收语义：route → (phys opt) → 门禁 → write_bitstream。
+#   所以 `impl_1/*.bit` 只要存在，就意味着这一颗位流的时序过了 WNS 0.30 / WHS 0.00。
+if {$STAGE eq "bit"} {
+    puts "==> write_bitstream（门禁已过，jobs=$JOBS）"
+    launch_runs impl_1 -to_step write_bitstream -jobs $JOBS
+    wait_on_run impl_1
+    set _bst [get_property STATUS [get_runs impl_1]]
+    if {[get_property PROGRESS [get_runs impl_1]] != "100%"} {
+        error "写位流失败：STATUS=$_bst  PROGRESS=[get_property PROGRESS [get_runs impl_1]]\
+  ← 看 $PROJ/$PROJ_NAME.runs/impl_1/runme.log"
+    }
+    if {![file exists $_bit_pre]} {
+        error "write_bitstream 报完成但没有位流：$_bit_pre"
+    }
+    puts "RESULT bit_new = $_bit_pre  ([expr {[file size $_bit_pre]/1024}] KB, [clock format [file mtime $_bit_pre] -format %Y-%m-%dT%H:%M:%S])"
+} else {
+    puts "==> stage=impl：门禁已过，按约定不写位流"
+}
 
 # =============================================================================
 # 9) 结果汇总

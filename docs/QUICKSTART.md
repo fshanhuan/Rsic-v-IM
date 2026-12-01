@@ -40,9 +40,11 @@ cd ees331_scope2
 ```powershell
 # 先看它会做什么（不碰板子、不写文件）
 python tools\board_flash.py --dry
-# 真下载：位流 + ELF + ps7_init 一条龙（默认 core_c4；做 ETS/FMT 5 要显式给 core_w5ai）
-python tools\board_flash.py
+# 真下载：位流 + ELF + ps7_init 一条龙（v1.0.0 的交付位流是 core_v1，显式给路径）
+python tools\board_flash.py --bit artifacts\core_v1\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit
 # 或者用 capture.py 一条命令：flash + 预置命令 + 抓串口
+#   ★ capture.py **没有默认位流**：不给 --bit 只列出现有位流并 exit 2；
+#     --elf / --ps7 也都要给，少一个就会静默烧错东西
 python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
 ```
 
@@ -55,7 +57,7 @@ python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
 
 ```powershell
 python tools\jtag_shell.py --cmd "VER" --from-banner COM13
-#   期望： # VER fw=1.0.0 bit=core_w5ai xdc=v1
+#   期望： # VER fw=1.0.0 bit=core_v1 xdc=v1
 python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 JTAG 邮箱）
 ```
 
@@ -63,8 +65,9 @@ python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 J
 
 1. `# VER` 有回 → 命令通道通（JTAG 邮箱在线）。**上电 ≥1 s 再发命令**；首条 `STAT`
    若 `fshw=0` 或 `fsbad=1` **属正常**（500 ms 测量窗口还没滚完），第二次再看。
-2. `STAT` 里 `fclk=36324338 fshw=116424` → 时基对（`fshw` 实测 110,138 那种是
-   **FCLK0/ps7_init 配错**，不是"开机早期不稳"，等也不会好）。
+2. `STAT` 里 `fclk≈36,326,6xx fshw≈116,43x`（文档常量是 `36,324,338 / 116,424`，
+   差 +0.006% 属测量窗口噪声，别当故障）→ 时基对；`fshw` 掉到 **110,138 那种**
+   才是 **FCLK0/ps7_init 配错**，不是"开机早期不稳"，等也不会好。
 3. `PLCHK ok=1` → PL/采集链活着；`lvl` 恒 0、`cnt` 不涨才是"PL 活着但没采"。
 
 ---
@@ -73,7 +76,7 @@ python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 J
 
 ```powershell
 powershell -NoProfile -File scripts\offline_gate.ps1
-#   期望最后：33 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
+#   期望最后：34 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
 ```
 
 单件自测（都无 Qt、无硬件依赖）：

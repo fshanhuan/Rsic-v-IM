@@ -113,3 +113,6 @@ sim/build/
 *.exe
 *.pdb
 *.ilk
+
+# release packages (built by scripts/release.ps1; published as Release assets, not in git)
+dist/

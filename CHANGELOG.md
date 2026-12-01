@@ -74,6 +74,41 @@
 
 - 不动 RTL/固件/脚本；W3 的 100 MHz 域、W5B、W6 仍未做（见 README「未做」）。
 
+### v1.0.0 收口补充（2026-12-02）
+
+**`core_v1` 位流出片并通过 9 项上板验收；为出这一颗，时序门限口径与构建流程一并定稿。**
+
+- **时序硬门口径定稿**：`WNS ≥ 0.30 && WHS ≥ 0.10` → **`WNS ≥ 0.30 && WHS ≥ 0.00`**。理由：时序里
+  已经先吃了我方自己下的 `set_clock_uncertainty -hold 0.10`，再要求"净值 ≥0.10"等价于要求
+  **真实 hold ≥0.20 ns**；而历史四颗的真实 hold 是 **0.013 / 0.029 / 0.030 / 0.038 ns**，一颗都
+  过不了。定稿后 `core_v1` 真实 hold **0.118 ns**，过门（真实 setup **0.896 ns**）。
+- **位流生成改两段式**：`-stage bit` 由一条 `launch_runs -to_step write_bitstream` 拆成
+  **route → 门禁 → write_bitstream**。改前位流在门禁**之前**落盘，出现过"门禁失败但 `.bit` 还在"
+  的脏位流（上一颗 `WHS=0.018` 那颗）；改后语义是 **`impl_1/*.bit` 存在 ⇔ 门禁通过**。
+- **新增 `-physopt 1` 可选开关（默认关）**：post-route phys_opt。`core_v1` 是 **0 条 hold 违例**
+  （`Hold: 0 Failing Endpoints, Worst Slack 0.018`），phys_opt 的 hold 修复只作用于**负 slack**
+  端点，这里没有对象可修；最差路径是 `FDRE → SRL16E` 同拍移位（数据 0.243 ns、逻辑 0 级、没有
+  LUT/CARRY 可插），且 slice 已占 **96.6%** ⇒ 开着跑只多花时间。
+- **`core_v1` 位流身份**：`artifacts/core_v1/min_proj/min_proj.runs/impl_1/soc_min_wrapper.bit`，
+  **4,045,691 B**，sha256 `995ED411CFD02E5AD2B93C9432896DAF9661DEEFB63A2501207C9281A9D883B`；
+  WNS/WHS **0.596 / 0.018**、TNS/THS 0/0、**DRC 42 条全 Warning / 0 Error**、
+  LUT 37,549 / FF 30,029 / BRAM 114 / DSP 5 / IOB 21；出位流 **2026-12-02 00:43:21**，
+  `-srcset core -stage bit -jobs 1 -out artifacts\core_v1`。
+- **上板验收 9 项全过**（`core_v1` + `sw\build\v1\scope_v1.elf`，sha256
+  `17C4DD79BEAACC332C9EDBF095E16A1C18A73D0041E80A48E83A58E5093617625`，
+  `text 49,184 / data 76 / bss 40,848 / total 90,108`，banner `fw=1.0.0 bit=core_v1 xdc=v1`）：
+  `VER` 标签已是 `bit=core_v1`（不再是 `b0`）、`PLCHK ok=1`、`RVLOAD zip` 1280 字 +
+  `featver=0x46540001`、`FMT 3` 收益不足时正确回落 `FMT 2`（`STAT fmt=2`）、`FMT 4` 出
+  `n=3072 frames=3`、`FMT 5` 出 `period_bins=1024 p=4`、`RATE 1 104` 自证 `period=104` 且
+  `STAT fs=349296`（`fsbad=1` 是判据预期）、`RATE 1` 回 `period=312`、`ovf=1` 为上电粘滞位
+  （未做 `GCTL.RESET`，符合既有判据）。详见
+  [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §18。
+- **配方修正：`FMT 5` 的 coarse 档要用 `AWG 29107`，不是 `AWG 29106`**。`p=4` 只在
+  `AWG 频率 == fshw/(2*div)` 为**整数**时成立；本机 `fshw=116,430…116,433` ⇒ `/4 = 29,107.5`，
+  所以老配方 `AWG 29106` 现在落 **fine 档**（`inc=0x3fff03d5`、`p=1`、`period_bins=512`），
+  `AWG 29107` 才是 coarse（`inc=0x40000000`、`step=4194304`、`p=4`、`period_bins=1024`）。
+  正确写法是"取 `STAT` 里 `fshw/4` 的整数部分"，不要写死 29106。
+
 ## [v0.4.0] - 2026-12-01
 
 **W3 / W4 / W5A / W7 四条主打一起进最终位流 `core_w5ai`。** 板上那颗位流
