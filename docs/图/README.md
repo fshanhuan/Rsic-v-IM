@@ -41,15 +41,19 @@
 | 抓包头 | `bytes=6127 secs=17.231 tbin=12.032 com=COM13` |
 | 命令序列 | `AWG 29106 200 128 tri` → `FMT 5` → `CAP` → `FMT 5` → `CAP` → `FMT 5` → `CAP` → `MEAS` → `STAT` |
 | 帧 | 3 帧，`ns=1024` `ch=0` `flags=0x28`（PACK12\|ETS）`encoding=pack12` `payload=1536 B`，CRC 全过，文件内偏移 575 / 2278 / 3981 |
-| 平台 | 位流 `artifacts/core_w5ai` + 固件 v3.9（见 `docs\上板记录_v1.md` §17.5） |
+| 平台 | 位流 `artifacts/core_w5ai` + **固件 v3.9**（见 `docs\上板记录_v1.md` §17.5） |
 
-三帧的 `# ETS` 收尾行原文（顺序 = 帧顺序）：
+三帧的 `# ETS` 收尾行原文（顺序 = 帧顺序；**这组是 v3.9 的读数**：`dN=267240`、`rms=22…24`、**没有** `drop=`）：
 
 ```
 # ETS phases=256 span=4 samples period_bins=1024 rms=23 zero=2 awg=1 step=4194304 delta=4194304 p=4 dN=267240 nlast=1024
 # ETS phases=256 span=4 samples period_bins=1024 rms=24 zero=2 awg=1 step=4194304 delta=4194304 p=4 dN=267240 nlast=1024
 # ETS phases=256 span=4 samples period_bins=1024 rms=22 zero=2 awg=1 step=4194304 delta=4194304 p=4 dN=267240 nlast=1024
 ```
+
+> **版本归属（别混）**：上面三行 = **v3.9**（`dN=267240` / `rms=22…24`）；
+> **v3.10** 的同一测试是 `dN=266220 drop=5100 rms=18…19`（见 `docs\上板记录_v1.md` §17.8）。
+> 两张 PNG 是用 v3.9 那次抓包画的；v3.10 的读数只差 `drop`/`rms`/`dN` 三个字段，图形状不变（§17.7 的形状偏差两版都在）。
 
 ## 3. 怎么复现（一行）
 
@@ -63,7 +67,8 @@ cd D:\work\ees331_scope2; C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\d
   仍照原样工作；没有 ETS 帧的抓包会回落成原来的"按样本序号"画法）。
 - `--ets` 只挑 `flags` bit5 的帧；`--ets-frame all` 让 `--out` 也画全部帧。
 - 离线自检：`python tools\plot_capture.py --selftest` → 最后一行
-  `== RESULT: 16 pass / 0 fail ==`（含 FMT 5 的 bit5 识别、`# ETS` 行解析、相邻差分 rms）。
+  `== RESULT: 17 pass / 0 fail ==`（含 FMT 5 的 bit5 识别、`# ETS` 行解析（含 `drop=`）、
+  相邻差分 rms）。
 
 ## 4. 图上 `# ETS` 那几个字段的含义
 
@@ -72,7 +77,7 @@ cd D:\work\ees331_scope2; C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\d
 | 字段 | 三帧实测 | 含义 |
 |---|---|---|
 | `period_bins` | **1024** / 1024 / 1024 | 离线用"鲁棒过零"算出的周期长度，单位 bin。1024 bin = 4 个采样间隔 = 1 个周期（4.000 采样/周期 @ 29106 Hz），误差 **0%** ⇒ 横轴 0..1023 正好铺满**一个完整周期** |
-| `rms` | **23** / 24 / 22 | 固件算的**相邻 bin 差分 rms**（12 位码值）。vpp≈2074 ⇒ **1.1%**（W5 判据 < 2%）；图上 `rms_adj` 是离线复算，与它逐帧一致（23.1 / 24.1 / 22.7，取整就是 23/24/22） |
+| `rms` | **23** / 24 / 22 | 固件算的**相邻 bin 差分 rms**（12 位码值）。vpp≈2074 ⇒ **1.1%**（W5 判据 < 2%）；图上 `rms_adj` 是离线复算，与它逐帧一致（23.1 / 24.1 / 22.7，取整就是 23/24/22）。★ **它只量"相邻 bin 跳多大"，不含与理想三角的偏差**（那个是 ≈15%，见 §6 与上板记录 §17.7） |
 | `zero` | **2** / 2 / 2 | 一个周期里轨迹穿过"中点"的次数，中点 = (min+max)/2（**不是**常数 2048）。2 次 = 恰好一个周期（`period_bins = 2×1024/zero`） |
 | `awg` | **1** / 1 / 1 | AWG 使能。0 时没有相位可言，`step=`/`delta=` 也就没有意义 |
 
@@ -80,6 +85,7 @@ cd D:\work\ees331_scope2; C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\d
 `p=4`：帧起点 residue 对齐周期（v3.9 的 `ets_align_start()`）；
 `step=4194304`（= 2²² = inc/256，每步 1/256 个**采样间隔**）、`dN=267240`、`nlast=1024` 见
 `docs\协议_v1.md` §3.8 与 `docs\上板记录_v1.md` §17.4/§17.5。
+★ `dN=267240` 是 **v3.9** 的值；**v3.10** 是 `dN=266220 drop=5100`（§17.8）。
 
 ## 5. 图看起来应该是什么样（一眼判据）
 

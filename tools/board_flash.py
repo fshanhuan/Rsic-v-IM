@@ -31,7 +31,10 @@ import time
 TOOL_NAME = "board_flash.py"
 TOOL_VER = "0.1.0"
 
-DEFAULT_XSDB = r"D:\vivado\2025.2\Vivado\bin\xsdb.bat"
+# 环境变量 XSDB 优先；下面这条是开发机的路径，只作最后回退（P3）。
+# 别的机器没这个路径时，--dry/--selftest 仍然可跑，真正调用 xsdb 前会报
+# 明确的 "找不到 xsdb：... / hint: 设置 XSDB" 提示。
+DEFAULT_XSDB = os.environ.get("XSDB") or r"D:\vivado\2025.2\Vivado\bin\xsdb.bat"
 DEFAULT_BANNER = r"READY|SCOPE|HELLO"
 
 # 四步序列（顺序即契约；selftest 就按这张表断言）
@@ -400,6 +403,8 @@ def run_flash(args):
                               timeout=args.xsdb_timeout)
     except FileNotFoundError:
         print("[错误] 找不到 xsdb：%s" % args.xsdb)
+        print("[提示] 设环境变量 XSDB=<Vivado>/bin/xsdb.bat（或 --xsdb 指定）；"
+              "这台机器上的默认路径只是最后回退")
         if reader:
             reader.close()
         return 2

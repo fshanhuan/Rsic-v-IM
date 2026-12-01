@@ -1,14 +1,29 @@
 # THIRD_PARTY —— 第三方组件与参考来源清单
 
-> **结论先说：当前未 vendor 任何第三方代码。**
-> 本仓库不含任何外部项目的源码拷贝、git submodule、`.c/.h` 头文件副本或
-> 二进制库。下表列出的项目只被**阅读、参考**（协议格式、寄存器划分、交互
-> 设计），没有被复制进本仓库。若将来要引入真实代码，必须同时更新本表、
-> 在文件头加 SPDX 标识、并按下文「GPL 影响」一节评估许可兼容性。
+> **结论先说：本仓库 vendor 了 4 处第三方代码（见 §0），其余项目只被"阅读、参考"。**
+> 4 处 vendored 代码逐文件保留了上游版权头/许可声明；它们的许可都在 Apache-2.0 兼容范围内
+> （MIT 两处、Xilinx MIT 一处、EEMBC CoreMark 一处 —— 后者带**商标与"不得改结果"条款**，
+> 见 §0 第 1 行）。若再引入真实代码，必须同时更新本表、在文件头加 SPDX 标识、并按下文
+> 「GPL 影响」一节评估许可兼容性。
 
-- 更新日期：2026-11-28
+- 更新日期：2026-12-01（v1.0.0：补 vendored 表，推翻旧的"未 vendor 任何代码"）
 - 仓库基线：11-22 快照重建（v0.1.0-rebuild）
 - 许可分层：`rtl/ board/ fpga/ sw/` = Apache-2.0，`tools/ diag/ scripts/` = MIT，`docs/` = CC BY 4.0
+
+---
+
+## 0. **vendored 代码**（真的把源码放进了本仓库）
+
+| 目录 | 上游项目 | 许可 | 声明/义务 |
+|---|---|---|---|
+| `sw/coremark/` | [EEMBC CoreMark](https://github.com/eembc/coremark) | **EEMBC CoreMark License**（类 BSD，含**商标条款**） | 保留上游版权头；**不得改 CoreMark 源码/编译参数后仍报 "CoreMark 分数"**；使用 "CoreMark" 名称/分数需遵守 EEMBC 的商标与报告规则（本仓库只把它当 CPU 基准**内部**跑，不对外发布分数）。详见目录内 `README.md`/文件头 |
+| `sw/freertos/` | [FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel) | **MIT**（`sw/freertos/VERSION.txt` 记版本） | 保留 MIT 版权与许可声明；`kernel/`、`include/`、`port/`、`memmang/` 为上游原样拷贝 |
+| `sw/ps/sdps/` | [Xilinx embeddedsw](https://github.com/Xilinx/embeddedsw)（`XilinxProcessorIPLib/drivers/sdps`） | **MIT**（Xilinx 版，文件头为 Xilinx MIT 声明） | 保留 Xilinx 版权头；仅为 SD 卡驱动留档（v1 不走 SD 启动，见 `docs/决策_启动路径.md`） |
+| `sim/wavedrom/vendor/` | [WaveDrom](https://github.com/wavedrom/wavedrom)（`gui/`、`plugin/`） | **MIT** | 保留 MIT 版权声明；只用于离线画时序图，不参与 RTL/固件构建 |
+
+> 维护规则：这 4 个目录**不许**被 `tools/sync_trees.py` 之类的脚本改写或删除；
+> 升级上游版本时同步改本表（版本号写进 `VERSION.txt` 或文件头）。
+> 除此之外的 `sw/`、`rtl/`、`board/` 源码都是本项目原创（Apache-2.0）。
 
 ---
 
@@ -16,7 +31,7 @@
 
 | 组件名 | 来源 URL | 许可 | 是否 vendored 代码 |
 |---|---|---|---|
-| Xilinx embeddedsw（standalone BSP / 驱动） | https://github.com/Xilinx/embeddedsw | MIT（仓库内另有少量 Apache-2.0/BSD 文件，逐文件见其 `LICENSE.md`） | **否**。仅查阅 UART/GPIO/OCM 的寄存器操作顺序与初始化次序，未拷贝任何源文件或头文件。 |
+| Xilinx embeddedsw（standalone BSP / 驱动，**除 `sdps` 外的部分**） | https://github.com/Xilinx/embeddedsw | MIT（仓库内另有少量 Apache-2.0/BSD 文件，逐文件见其 `LICENSE.md`） | **否**（`sdps` 那一份**是**，见 §0）。仅查阅 UART/GPIO/OCM 的寄存器操作顺序与初始化次序，未拷贝其他源文件或头文件。 |
 | letter-shell（嵌入式命令行） | https://github.com/mocisrc/letter-shell | MIT | **否**。仅参考「命令表 = {名字, 参数个数, 帮助, 回调} + 单行解析」的组织方式；本仓库的命令表为自己写的 `struct` 表，未复制其代码或命令字符串。 |
 | Serial Studio（串口上位机） | https://github.com/Serial-Studio/Serial-Studio | GPL-3.0（上游另提供商业授权，双许可） | **否**。仅参考 CSV/帧的字段顺序与「串口 → 绘图」的交互流程。本项目只输出文本/CSV/二进制帧，不链接、不包含其任何代码。 |
 | Scopy（Analog Devices 仪器上位机） | https://github.com/analogdevicesinc/scopy | GPL-3.0 | **否**。仅参考示波器面板的布局与控件取舍（时基、触发、通道、测量项分区），未使用其代码、图标或 Qt 资源。 |
@@ -50,9 +65,9 @@
 
 ## 4. GPL 影响分析（为什么「仅参考」是安全的）
 
-1. **未复制、未链接、未合并**。GPL-3.0 的义务在「分发受版权保护的代码或其
-   衍生作品」时触发。本仓库与上表中的 GPL 项目之间不存在代码级派生关系，
-   因此不需要整体 GPL 化。
+1. **未复制、未链接、未合并**（§0 那 4 处 vendored 代码除外，它们全是 MIT/EEMBC，
+   与 GPL 无关）。GPL-3.0 的义务在「分发受版权保护的代码或其衍生作品」时触发。
+   本仓库与上表中的 GPL 项目之间不存在代码级派生关系，因此不需要整体 GPL 化。
 2. **协议格式/交互设计不是代码**。CSV 字段顺序、命令语义、面板分区属于
    功能与接口层面，各项目之间长期互相参考，不构成侵权。
 3. **进程/链路边界清晰**。即使 PC 端将来同时运行 Serial Studio 与本项目的

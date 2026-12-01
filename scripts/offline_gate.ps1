@@ -9,7 +9,10 @@
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
 #   * compile + run of the ten testbenches;
-#   * a syntax-only compile of the ARM firmware (ARM_GCC).
+#   * a syntax-only compile of the ARM firmware (ARM_GCC);
+#   * the committed generated files (prog.hex, sw/ps/rv_prog.h,
+#     sw/ps/rv_zip_prog.h, sim/prog_zip.hex, sim/zip_ref.hex) still match what
+#     their generators produce today -- "generated AND committed, but no drift".
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
 # The last line is the real last non-empty line of that tool, so a failure keeps
@@ -25,8 +28,10 @@
 #   1 = at least one check FAILed.
 #
 # Tool overrides (environment variables):
-#   PYTHON, IVERILOG, VVP, ARM_GCC
-# A missing tool turns its checks into SKIP with the reason instead of crashing.
+#   DSH_PYTHON (or PYTHON), IVERILOG, VVP, ARM_GCC
+# The FIRST one that is set wins; unset -> the built-in path of this machine ->
+# the command name on PATH.  A missing tool turns its checks into SKIP whose
+# reason names the variable to set, instead of crashing or silently passing.
 #
 # Pure ASCII on purpose: Windows PowerShell 5.1 parses .ps1 files as ANSI, so a
 # non-ASCII byte in here would break parsing on a non-UTF-8 code page.
@@ -36,7 +41,12 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 
-# --- default tool locations (same as the bring-up scripts) -------------------
+# --- default tool locations (LAST-RESORT fallback only, P3) ------------------
+# Every tool is looked up in this order: environment variable(s) -> the absolute
+# path below -> the command name on PATH.  The absolute paths are this development
+# machine's installs and exist only so `powershell -File scripts\offline_gate.ps1`
+# still works here without exporting anything; a machine without them gets a SKIP
+# whose reason names the variable to set (never a crash, never a silent pass).
 $defaultPython = 'C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
 $defaultIverilog = 'D:\eda_tools\iverilog\bin\iverilog.exe'
 $defaultVvp = 'D:\eda_tools\iverilog\bin\vvp.exe'
@@ -50,18 +60,23 @@ $script:tempFiles = New-Object System.Collections.ArrayList
 
 function Resolve-Tool {
     param(
-        [string] $EnvName,
+        [string[]] $EnvNames,
         [string] $DefaultPath,
         [string] $CommandName
     )
-    $fromEnv = [Environment]::GetEnvironmentVariable($EnvName)
-    if ($fromEnv) {
-        if (Test-Path -LiteralPath $fromEnv -PathType Leaf) {
-            return @{ Path = $fromEnv; Reason = '' }
-        }
-        return @{
-            Path = $null
-            Reason = ('environment ' + $EnvName + ' points at a missing file: ' + $fromEnv)
+    # Environment first: the FIRST variable that is set wins, so DSH_PYTHON
+    # overrides the older PYTHON alias, and either overrides the built-in path.
+    foreach ($envName in $EnvNames) {
+        $fromEnv = [Environment]::GetEnvironmentVariable($envName)
+        if ($fromEnv) {
+            if (Test-Path -LiteralPath $fromEnv -PathType Leaf) {
+                return @{ Path = $fromEnv; Reason = '' }
+            }
+            return @{
+                Path = $null
+                Reason = ('environment ' + $envName + ' points at a missing file: ' +
+                          $fromEnv + '; fix it or unset ' + $envName)
+            }
         }
     }
     if ($DefaultPath -and (Test-Path -LiteralPath $DefaultPath -PathType Leaf)) {
@@ -73,7 +88,9 @@ function Resolve-Tool {
     }
     return @{
         Path = $null
-        Reason = ('not found (looked for ' + $DefaultPath + ' and ' + $CommandName + ' on PATH)')
+        Reason = ('not found: set ' + ($EnvNames -join ' (or ') + ') to the ' +
+                  $CommandName + ' executable, or put it on PATH (looked for ' +
+                  $DefaultPath + ')')
     }
 }
 
@@ -190,10 +207,10 @@ function Invoke-Sim {
 }
 
 # --- resolve the toolchain once ----------------------------------------------
-$python = Resolve-Tool -EnvName 'PYTHON' -DefaultPath $defaultPython -CommandName 'python.exe'
-$iverilog = Resolve-Tool -EnvName 'IVERILOG' -DefaultPath $defaultIverilog -CommandName 'iverilog.exe'
-$vvp = Resolve-Tool -EnvName 'VVP' -DefaultPath $defaultVvp -CommandName 'vvp.exe'
-$armGcc = Resolve-Tool -EnvName 'ARM_GCC' -DefaultPath $defaultArmGcc -CommandName 'arm-none-eabi-gcc.exe'
+$python = Resolve-Tool -EnvNames @('DSH_PYTHON', 'PYTHON') -DefaultPath $defaultPython -CommandName 'python.exe'
+$iverilog = Resolve-Tool -EnvNames @('IVERILOG') -DefaultPath $defaultIverilog -CommandName 'iverilog.exe'
+$vvp = Resolve-Tool -EnvNames @('VVP') -DefaultPath $defaultVvp -CommandName 'vvp.exe'
+$armGcc = Resolve-Tool -EnvNames @('ARM_GCC') -DefaultPath $defaultArmGcc -CommandName 'arm-none-eabi-gcc.exe'
 
 $pythonSkip = 'python: ' + $python.Reason
 $iverilogSkip = 'iverilog: ' + $iverilog.Reason
@@ -512,6 +529,101 @@ Invoke-Check -Name 'arm fw syntax' -Exe $armGcc.Path -SkipReason $armSkip `
     -Arguments @('-fsyntax-only', '-std=c99', '-Wall', '-Wextra', '-Wshadow',
                  '-mcpu=cortex-a9', '-mfloat-abi=soft',
                  '-Isw\ps', '-Isw\ps\port', 'sw\ps\scope_v1.c')
+
+# --- P6: committed generated files must not drift from their generators ------
+# prog.hex, sw\ps\rv_prog.h, sw\ps\rv_zip_prog.h, sim\prog_zip.hex and
+# sim\zip_ref.hex are generated AND committed (a fresh clone and CI must be able
+# to elaborate the RTL without python).  That is only honest while re-running the
+# generator is a no-op, so regenerate into a throwaway tree and compare bytes.
+# gen_rv_prog.py has no "write to <path>" switch, so the generator itself is
+# copied into $env:TEMP\...\sim\ (its repo root is derived from its own path);
+# the generators are NOT modified and nothing under sim\ is written.
+function Compare-GeneratedFile {
+    param([string] $Label, [string] $Generated, [string] $Committed)
+    if (-not (Test-Path -LiteralPath $Generated -PathType Leaf)) {
+        return @{ Ok = $false; Text = ($Label + ': generator did not write ' + $Generated) }
+    }
+    if (-not (Test-Path -LiteralPath $Committed -PathType Leaf)) {
+        return @{ Ok = $false; Text = ($Label + ': committed file is missing: ' + $Committed) }
+    }
+    $new = [System.IO.File]::ReadAllBytes($Generated)
+    $old = [System.IO.File]::ReadAllBytes($Committed)
+    if ($new.Length -ne $old.Length) {
+        return @{ Ok = $false; Text = ($Label + ': regenerated size ' + $new.Length +
+                  ' != committed ' + $old.Length + ' -- regenerate and commit') }
+    }
+    for ($i = 0; $i -lt $new.Length; $i++) {
+        if ($new[$i] -ne $old[$i]) {
+            return @{ Ok = $false; Text = ($Label + ': first byte difference at offset ' +
+                      $i + ' -- regenerate and commit') }
+        }
+    }
+    return @{ Ok = $true; Text = $Label }
+}
+
+if (-not $python.Path) {
+    Add-Skip -Name 'gen_drift' -Reason $pythonSkip
+} else {
+    $driftRoot = Join-Path $env:TEMP ('offline_gate_drift_' + [guid]::NewGuid().ToString('N'))
+    $driftOk = $true
+    $driftProblems = New-Object System.Collections.ArrayList
+    try {
+        $driftSim = Join-Path $driftRoot 'sim'
+        $driftPs = Join-Path $driftRoot 'sw\ps'
+        New-Item -ItemType Directory -Force -Path $driftSim | Out-Null
+        New-Item -ItemType Directory -Force -Path $driftPs | Out-Null
+        Copy-Item -LiteralPath 'sim\gen_rv_prog.py' -Destination $driftSim
+        Copy-Item -LiteralPath 'sim\gen_rv_zip.py' -Destination $driftSim
+
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_prog.py') 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_prog.py rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_zip.py') 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_zip.py rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+        $driftHdr = Join-Path $driftPs 'rv_zip_prog.h'
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_zip.py') '--header' $driftHdr 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_zip.py --header rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+
+        $driftPairs = @(
+            @('prog.hex',            (Join-Path $driftRoot 'prog.hex'),          (Join-Path $root 'prog.hex')),
+            @('sw/ps/rv_prog.h',     (Join-Path $driftPs 'rv_prog.h'),           (Join-Path $root 'sw\ps\rv_prog.h')),
+            @('sw/ps/rv_zip_prog.h', (Join-Path $driftPs 'rv_zip_prog.h'),       (Join-Path $root 'sw\ps\rv_zip_prog.h')),
+            @('sim/prog_zip.hex',    (Join-Path $driftSim 'prog_zip.hex'),       (Join-Path $root 'sim\prog_zip.hex')),
+            @('sim/zip_ref.hex',     (Join-Path $driftSim 'zip_ref.hex'),        (Join-Path $root 'sim\zip_ref.hex'))
+        )
+        foreach ($pair in $driftPairs) {
+            $cmp = Compare-GeneratedFile -Label $pair[0] -Generated $pair[1] -Committed $pair[2]
+            if (-not $cmp.Ok) {
+                $driftOk = $false
+                [void]$driftProblems.Add($cmp.Text)
+            }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $driftRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($driftOk) {
+        Add-Pass -Name 'gen_drift' -Last '5 generated files match their generators byte for byte'
+    }
+    else {
+        $last = [string]$driftProblems[0]
+        if ($driftProblems.Count -gt 1) {
+            $last += ' (+' + ($driftProblems.Count - 1) + ' more)'
+        }
+        Add-Fail -Name 'gen_drift' -Rc '1' -Last $last
+    }
+}
 
 # --- cleanup -----------------------------------------------------------------
 foreach ($tempFile in $script:tempFiles) {

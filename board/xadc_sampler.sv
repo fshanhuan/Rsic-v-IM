@@ -1,4 +1,5 @@
 `timescale 1ns / 1ps
+`default_nettype none
 
 /* =============================================================================
  * xadc_sampler.sv — XADC 采样器（DRP 读 + 双通道交替 + FIFO）
@@ -137,6 +138,30 @@
  *   ★ `CFG_EN=0`（默认）把 `cfg_req` 换成常数 0（并用 case-equality 防 z）⇒
  *     不接这几根线的老 TB（tb_acq_engine / tb_awg / tb_recorder / tb_trig_gate /
  *     tb_xadc_sampler）逐拍行为与改前完全一致。
+ *
+ * ★★ R4（v1.0.0）：溢出位 `ovf` 的语义 —— **一次溢出只置一次**
+ * -----------------------------------------------------------------------------
+ *   置位：`wr_ovf && !overflow`（粘滞）。`wr_ovf` = "本拍本该写 FIFO、但 FIFO 满 ⇒
+ *        这个样本被丢了"，所以 `ovf` 的含义是"**自上次清以来丢过样本**"，
+ *        不是"现在满"。粘滞位只在"从没溢出过"的那一拍翻 1，之后一直保持。
+ *   三条清法（都在本文件里，别只记一条）：
+ *     1) `clr_ovf`     —— PS 写 ADC_CTL.bit1（rec_mmio idx2），**单拍**；
+ *     2) `GCTL.RESET`  —— `acq_reset` 单拍：清 FIFO 指针/level/ovf/ADC_CNT/帧计数；
+ *     3) `blk` 的**上升沿**（`blk_rise`）—— 块采集的新块起点，顺手清掉上一块的溢出。
+ *   另外复位（`rst`）也清。三条清法的优先级都高于本拍置位（它们是整个 always 块的
+ *   外层分支，见下面 FIFO 那个 always_ff）。
+ *
+ *   ★★ 一条必读的现象（**不是 bug，别去"修"**）：
+ *      **FIFO 在没人排空时会故意一直保持满**。写侧 `!full` 是硬闸门（满了就不写、
+ *      而且每一拍"想写但满"都成立 ⇒ `wr_ovf` 恒成立）。
+ *      ⇒ 上电后最多 1024 个样本（1024 × 312 拍 ≈ 8.8 ms @36 MHz）FIFO 就满了，
+ *        `ovf` 立刻 = 1。这是**正常现象**。而且清掉 ovf 之后，只要 FIFO 还满着，
+ *        下一个采样节拍（period=312 ⇒ ≤8.6 µs @36 MHz）就会再次真的溢出 ⇒ ovf
+ *        又被置起来。"ovf 清了马上又回来"说明的是"FIFO 还是满的、还在丢样本"，
+ *        不是粘滞位没清干净。
+ *      ⇒ **判"是否真的溢出"之前先 `GCTL.RESET`**（让 FIFO 从空开始，最好再
+ *        `RUN=0` 停下来），否则读到的 ovf 只说明"上电以来丢过样本"，在 PS 还没
+ *        开始排空的阶段永远为真。
  * ============================================================================= */
 module xadc_sampler #(
     /* ★ W3：这两个参数**不再是节拍本身**，只用来算"老 TB 不接 period 时的默认值"
@@ -151,39 +176,39 @@ module xadc_sampler #(
     parameter bit BLK_EN    = 1'b0,     // 0 = 忽略 blk（兼容老 TB）；1 = v2 块门控生效
     parameter bit CFG_EN    = 1'b0      // 0 = 忽略 cfg_*（兼容老 TB）；1 = v3 DRP 写通道
 ) (
-    input  logic        clk,
-    input  logic        rst,
+    input  wire         clk,
+    input  wire         rst,
 
-    input  logic        en,
+    input  wire         en,
     /* ---- W3（2026-12-01）：采样节拍 = "每个采样节拍多少拍"（idx64 SAMPLE_PERIOD）----
      * 板级接 rec_mmio 的 idx64 影子（复位 312，RW，钳 8..4095）。
      * 312 = 三通道 / 104 = 单通道（见文件头「W3 运行时 period」）。
      * ★ 悬空（z/x）⇒ 退回 PERIOD_DEF（= CLK_HZ/POLL_HZ），老 TB 逐拍不变。 */
-    input  logic [15:0] period,
-    input  logic [6:0]  ch0,
-    input  logic [6:0]  ch1,
-    input  logic        ch1_en,
+    input  wire  [15:0] period,
+    input  wire  [6:0]  ch0,
+    input  wire  [6:0]  ch1,
+    input  wire         ch1_en,
 
     /* ---- XADC DRP ---- */
     output logic [6:0]  daddr,
     output logic        den,
     output logic        dwe,
     output logic [15:0] di,
-    input  logic [15:0] do_,
-    input  logic        drdy,
+    input  wire  [15:0] do_,
+    input  wire         drdy,
 
     /* ---- v3.0 配置写通道（DRP 低优先级写；CFG_EN=0 时整组被忽略）----
      * 用途：运行时把 XADC 序列器从 single-channel 改成连续序列 + 三通道使能，
      * 见文件头「v3.0 配置写通道」。仲裁规则：读优先、写只用空闲拍。 */
-    input  logic [6:0]  cfg_addr,       // DRP 地址（rec_mmio idx23）
-    input  logic [15:0] cfg_data,       // DRP 写数据（rec_mmio idx24）
-    input  logic        cfg_req,        // 单拍：请求一次 DRP 写（rec_mmio idx25.bit0）
+    input  wire  [6:0]  cfg_addr,       // DRP 地址（rec_mmio idx23）
+    input  wire  [15:0] cfg_data,       // DRP 写数据（rec_mmio idx24）
+    input  wire         cfg_req,        // 单拍：请求一次 DRP 写（rec_mmio idx25.bit0）
     output logic        cfg_busy,       // 1 = 已受理、还没完成（含排队）
     output logic        cfg_done,       // 单拍：DRDY 收到 = 写真的落地了
 
     /* ---- FIFO 读出侧 ---- */
-    input  logic        rd_en,
-    input  logic        clr_ovf,
+    input  wire         rd_en,
+    input  wire         clr_ovf,
     output logic [15:0] rd_data,
     output logic [FIFO_AW:0] level,
     output logic        full,
@@ -213,15 +238,15 @@ module xadc_sampler #(
      * 控制全部来自 rec_mmio 的 idx47..50；抽点/写闸门/帧边界都做在这颗模块里，
      * 因为 FIFO 就在这里 —— 把 FIFO 搬出去反而多一层握手，还容易踩"一个寄存器
      * 两个 always 抢着赋值"的老坑。 */
-    input  logic        run,            // GCTL.RUN：0 = 停止写 FIFO（转换不停）
-    input  logic [8:0]  rate_div,       // idx48 RATE_DIV：1..256，写 0 当 1
-    input  logic [10:0] frame_ns,       // idx49 FRAME_NS：16..1024（这里再钳一次）
-    input  logic        acq_reset,      // GCTL.RESET 单拍：清 FIFO/计数/帧状态
+    input  wire         run,            // GCTL.RUN：0 = 停止写 FIFO（转换不停）
+    input  wire  [8:0]  rate_div,       // idx48 RATE_DIV：1..256，写 0 当 1
+    input  wire  [10:0] frame_ns,       // idx49 FRAME_NS：16..1024（这里再钳一次）
+    input  wire         acq_reset,      // GCTL.RESET 单拍：清 FIFO/计数/帧状态
     /* ---- v1 触发闸门（TRIG_GATE=1 时才生效，见文件头）---- */
-    input  logic        trig_en,        // idx44 TRIG_CTL.bit0
-    input  logic        trig_fired,     // trigger_unit.fired（粘滞，等 clear）
+    input  wire         trig_en,        // idx44 TRIG_CTL.bit0
+    input  wire         trig_fired,     // trigger_unit.fired（粘滞，等 clear）
     /* ---- v2 块门控（BLK_EN=1 时才生效，见文件头）---- */
-    input  logic        blk,            // idx38.bit3：1 = 只填一块 frame_ns 就停写
+    input  wire         blk,            // idx38.bit3：1 = 只填一块 frame_ns 就停写
     output logic        frame_stb,      // 每收满 NS 个入队样本打一拍（块模式下 = 块完成）
     output logic [15:0] frame_cnt,      // 已完成的帧数（16 位回绕）
     output logic [10:0] frame_pos       // 当前帧已收样本数（0..NS-1）
@@ -597,9 +622,17 @@ module xadc_sampler #(
                 default: ;
             endcase
 
-            if (wr_ovf)                     overflow <= 1'b1;
+            /* ★ R4（v1.0.0）：**一次溢出只置一次**（粘滞位）。
+             *   带 `&& !overflow` ⇒ 只在"当前不是 1"时翻 1，之后保持到被清；
+             *   清法三条（优先级都高于这里）：clr_ovf（ADC_CTL.bit1 单拍）/
+             *   GCTL.RESET（上面的 acq_rst 分支）/ blk_rise（上面的块起点分支）。
+             *   ★ 清完 FIFO 还满 ⇒ 下一个采样节拍会**真的**再次溢出、又置 1 ——
+             *     那是正确的，见文件头「R4：溢出位的语义」。 */
+            if (wr_ovf && !overflow)         overflow <= 1'b1;
             if (clr_ovf)                    overflow <= 1'b0;
         end
     end
 
 endmodule
+
+`default_nettype wire

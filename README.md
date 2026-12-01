@@ -1,13 +1,15 @@
-# EES331 示波器 / 记录仪（v0.3.2）
+# EES331 示波器 / 记录仪（v1.0.0）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
 **JTAG / 串口下载**（`rst -system` → `fpga -file` → `dow` → `con`），
 不做 SD / QSPI / PCAP 自启动。
 
-- `fs = fclk/312`。**实测** `fclk ≈ 36,324,900 Hz`、`fs = fshw = 116,434 Sa/s`
-  （`PLCLK fps100=31199` 证明 312.00 拍/次转换）；`36,111,110 / 115,740` 是丢失项目的
+- `fs = fclk/312`。**实测** `fclk ≈ 36,324,338 Hz`、`fs = fshw = 116,424 Sa/s`
+  （`PLCLK fps100=31200` 证明 312.00 拍/次转换）；`36,111,110 / 115,740` 是丢失项目的
   名义值，只作固件兜底，见 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §7.3
+- **`RATE 1 104` 时是 349.3 kSa/s**（单通道 3×，`fs=349,272`）—— 这个数**只在 `RATE 1 104`
+  下成立**，`RATE 1` 就回到 116.4 kSa/s（见 [`docs/协议_v1.md`](docs/协议_v1.md) §2.5-5）
 - 一帧 ≤1024 点。**实测**控制台吞吐 `11.16 KB/s`（115200 8N1 上限 11.25 KB/s）：
   整帧 1024 点 / 2060 B 线上数据 ≈ 5.6 fps，`ENV 1` 包络档 512 B ≈ 22 fps
 - **三通道**：XADC 上电即 3 路连续序列（`{AD11, AD10, AD2}`），`CH 0|1|2` 在运行时切换
@@ -24,21 +26,24 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
   - 📦 **boot-script**（`dow` 与 `con` 之间写 OCM `0x1F000`）仍在用，是**批量/回归**通道，
     9 份夹具里 8 份就是它抓的。
   - 通道选型的来龙去脉见 [`docs/决策_PL_UART命令通道.md`](docs/决策_PL_UART命令通道.md)（§8 是实测修订）
-- 接口契约是 [`SPEC.md`](SPEC.md)，**所有交付物与它冲突时以它为准**
+- 接口契约是 [`SPEC.md`](SPEC.md)，**所有交付物与它冲突时以它为准**；
+  文档地图见 [`docs/README.md`](docs/README.md)，三条命令上手见 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)
 
 ---
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态**：第二轮功能集（AWG / FFT / BODE / MEAS / RVLOAD / FEATX / 软核桥）已在
-EES-331 真板上跑通，档案 22 项判据 **19/22 已真板 PASS**；#4/#6 是契约黑名单，
-#15 在本硬件上物理不成立（环路上没有模拟低通）。七份真板夹具重放全部 0 FAIL。
+**当前诚实状态（v1.0.0）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
+AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，档案 22 项判据
+**19/22 已真板 PASS**；#4/#6 是契约黑名单，#15 在本硬件上物理不成立（环路上没有模拟低通）。
+七份真板夹具重放全部 0 FAIL。**"已验证 / 未达标 / 未做"三张清单在文末「当前状态」**，
+不把 SKIP 当成 PASS。
 
 前置条件（缺了只影响对应步骤）：
 
 | 步骤 | 需要什么 | 怎么给 |
 |---|---|---|
-| 1 / 2 / 4 / 5（离线） | Python 3.7+；第 3 条真实抓包还要 `pyserial` | `python` 在 PATH 上；`scripts\offline_gate.ps1` 另外认 `$env:PYTHON` |
+| 1 / 2 / 4 / 5（离线） | **Python 3.9+**；第 3 条真实抓包还要 `pyserial` | `python` 在 PATH 上；`scripts\offline_gate.ps1` 另外认 `$env:PYTHON` |
 | 3（上板） | EES-331 板卡、Vivado 2025.2 + `xsdb`、位流 + ELF | 位流/ELF 在 `artifacts/`，**不在 git 里**，要先用 `fpga/build_min.tcl` 重新综合；`--xsdb` 或 `$env:XSDB` 指到 `xsdb.bat` |
 | 5 的仿真 / 固件段（可选） | `iverilog` + `vvp`、`arm-none-eabi-gcc` | `$env:IVERILOG` / `$env:VVP` / `$env:ARM_GCC`；缺了那几行只是 SKIP，SKIP 不算 PASS |
 
@@ -111,7 +116,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
 | `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份） | MIT |
-| `docs/` | 寄存器表、协议、决策记录；`docs/_legacy_11-22/` 是上一版文档（**只读**）。**新队友先看 [`docs/情况报告_队友开工_v1.md`](docs/情况报告_队友开工_v1.md)**（串口/启动/HDMI 三条战线的开工说明）；提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
+| `docs/` | 寄存器表、协议、决策记录；**先看 [`docs/README.md`](docs/README.md)（文档索引）与 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)（三条命令）**；`docs/_legacy_11-22/` 是上一版文档（**只读**）。提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
 | `.github/workflows/ci.yml` | Windows CI：自检 + `iverilog` 语法检查 | MIT |
@@ -168,7 +173,7 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 | 12 | `CAP` | 按当前档取一帧 |
 | 13 | `MEAS` | 窗内 min/max/vpp/mean |
 | 14 | `FFT [128\|256\|512\|1024]` | 定点 FFT 峰值/THD |
-| 15 | `PRE <1..8>` | 连拍 n 帧 |
+| 15 | `PRE <0..8>` | 连拍 n 帧（`0` = 等一次触发再取一帧；`FMT 4` 深存储共用这个深度） |
 | 16 | `PROD <0\|1\|2>` | 连续出帧；`2` = 触发 + 块门控 |
 | 17 | `DAC <0..255>` | 软件 DAC（清 `REC_DDS` 与使能） |
 | 18 | `AWG <hz> [amp] [off] [shape]` | DDS 波形：`0-3` / `sin` / `tri` / `sq` / `saw` |
@@ -198,36 +203,67 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 - 位流（`.bit`）由 AMD/Xilinx Vivado 生成，**受 AMD EULA 约束**，不属于上述
   开源许可；详见 [`NOTICE`](NOTICE) 第 2 节。
-- 第三方组件（**当前未 vendor 任何代码**，仅参考）：[`THIRD_PARTY.md`](THIRD_PARTY.md)。
+- 第三方组件：**有 4 处 vendored 代码**（`sw/coremark`、`sw/freertos`、`sw/ps/sdps`、
+  `sim/wavedrom/vendor`）+ 若干"仅参考"项目，逐条见 [`THIRD_PARTY.md`](THIRD_PARTY.md)
+  与 [`NOTICE`](NOTICE) 第 3 节。
 - 贡献方式：DCO 签核（`git commit -s`），不用 CLA，见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 ---
 
-## 当前状态
+## 当前状态 —— **v1.0.0**
 
-**v0.3.2** —— 一条能用的示波器产品线：采样/触发/测量/FFT/扫频/波形发生器 + 上位机可调参，
-在三通道与两条串口上都有真板证据。**产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**。
+一条能用的示波器产品线：采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 + 深存储 +
+PL 软核帧压缩 + 上位机可调参，在三通道与两条串口上都有真板证据。
+**产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**；版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_e5/.../impl_1/soc_min_wrapper.bit`，4,045,691 B，
-  **WNS 3.817 / WHS 0.029 / 0 failing，DRC 0 Errors**
-- 固件 **21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
+- 位流 `artifacts/core_w5ai/.../impl_1/soc_min_wrapper.bit`（含 W3+W4+W5A+W7），
+  **WNS 0.854 / WHS 0.013 / 0 failing，DRC 0 Error**
+- 固件 **v1.0.0 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
   host 自测 **354 ok / 0 FAIL**、ARM **0 warning**
 - 门禁 `scripts\offline_gate.ps1` **33 项**、`diag/test_raw_replay.py` 32 项、
-  `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项
-- **W7 软核卸载（RVZ-v1 帧压缩）已在离线全绿**：PL 里那颗 RISC-V 现在能把一整帧
-  1024 个样本压成 88…792 B（`sim/tb_rv_zip_prog.sv` 23 项），ARM 只读结果、解压、
-  逐点比对（`STAT` 的 `rvz=ok`）。规格 `docs/规格_W7软核压缩.md`，
-  硬件半边 `board/rv_zip.sv`（tap 2048×16 双缓冲 + 结果区 1024×32 + idx26..33）
+  `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项、
+  `tools/protocol.py`（自测，含 FMT 5 + 三条坏帧禁令）与
+  `tools/plot_capture.py --selftest`（**17 项**）
 - 真板夹具 **9 份**（8 份 boot-script + 1 份**交互式** `live_20261130_104518`，18 PASS / 0 FAIL）
-- **已上板验证**：`fshw == fclk/312`（实测 `fclk≈36.324 MHz`、`fshw≈116,434`）、
-  两点定标 4/873/1743/3130、三通道切换与回读（`rb41=0x21A0 rb49=0x0C04`）、
-  第二条串口（PS UART0→EMIO→A16/A17）、`PROD 0/STOP` 之后取帧自愈、`BODE 12` 出 12 个频点
-- 命令通道的现实：**PS UART1 的 RX 在这块板上没有信号**（发 474 字节后 `urx` 仍为 0），
-  所以改设置走 **JTAG 邮箱**（`tools/jtag_shell.py`、`tools/live_capture.py`、
-  `scope_serial.py --transport mailbox`）；PL UART（A16/A17）已实现，**外部 dongle 线测未做**
-- 已知缺口（都需要动硬件，见产品报告 §6.1）：AD10/AD2 外部未接线、`#15` 需要抗混叠低通、
-  B17/B15 未单独量线、CP2103 不枚举、CI 尚未在 GitHub 上真跑
+
+### ✅ 已验证（真板证据）
+
+| 项 | 证据（原文/数字） |
+|---|---|
+| 时基 | `fshw == fclk/312`：`fclk=36,324,338`、`fshw=116,424`；`RATE 1 104` ⇒ 349.3 kSa/s（`PLCLK TICK 1000` 的 ADC_CNT 差分同值） |
+| 三通道 | `CH 0/1/2` 切换 + 回读自证 `rb41=0x21A0 rb49=0x0C04`；第二条串口 PS UART0→EMIO→A16/A17 已实现（**外部 dongle 线测未做**） |
+| 触发/命令 | `PROD 0/STOP` 之后取帧自愈；`PLCHK` 的 `trig=/tcnt=` 补齐硬件触发链路证据；`BODE 12` 出 12 个频点 |
+| 帧型 | `FMT 1/2/3/4/5` 全部上线：`FMT 3` 真板 `rvz=ok`（帧 `flags=0x08`，协议解码 1024 点）、`FMT 4` `# DEEP n=3072 frames=3`、`FMT 5` `period_bins=1024 zero=2 rms=18…24` |
+| W7 软核压缩 | `RVLOAD words=1280 … img=zip`；v2 流头 `52 5A 02 40`；29 kHz 三角 1608 B、稀疏折点 448 B、1 kHz 自环 1068 B |
+| 快档串口 | 28 个候选速率逐一试读，**只有 `--baud 1843200` 能读出 `# VER/# PLCHK/# STAT`**；`--fast` = 同义 |
+
+### ⚠️ 未达标（有数、有原因，**不是** PASS）
+
+| 项 | 实测 | 原因（已定位） |
+|---|---|---|
+| `FMT 3` 压缩比（目标 ≤800 B） | 真板自环 **1068 B**（2:1）、最差 **1608 B** | **信息量下限 ≈640 B**：8 位 DAC 量化把二阶差分抬到 ±30…60，参考编码器算同一帧也是 1048–1060 B；块 16 + 逃逸只把最差档从 1832 压到 1608（−12%），1 kHz 档几乎不动（+0.4%） |
+| `FMT 3` 一定更小 | **不成立** | 白噪声 1621 B（v2）/ 1845 B（v1）、`BODE` 过渡 1704 B，都 > `FMT 2` 的 **1549 B** ⇒ 固件 v1.0.0 起按 **min** 选档，自动回落 `FMT 2` |
+| 单帧端到端 ≤5 ms | 现在 **10–13.5 ms** | 传输已够（@1.8432 M 下 921 B 才 ≤5 ms），**采集窗口 8.85 ms** 是瓶颈 ⇒ 要 W3 的 100 MHz 域（1.07 ms，**未做**） |
+| ETS 形状 | 与理想三角残差 **≈15%**（395 码） | `rms=` 只量相邻 bin 差分（18…24 码，1.1%）；平台/台阶是确定性形状偏差，根因未定位（上板记录 §17.7） |
+
+### ⛔ 未做（明确不在 v1.0.0 里）
+
+- **W3 的 100 MHz 快速时钟域**（做完才谈单帧 ≤5 ms）、**W5B 随机 ETS/TDC 时间戳**（台架没有
+  >Nyquist 信号源）、**W6 换介质**（UART 已够 50 fps，不值得立项）。
+- `#4 CALFS` / `#6 WIFI`：SPEC §3 契约黑名单；`#15 幅频滚降`：缺模拟低通，本硬件物理不成立。
+- **外部 USB-TTL dongle 的线测**（第二条串口只做了自证）；**CI 尚未在 GitHub 上真跑**；
+  B17/B15 未单独量线；CP2103 不枚举（从未枚举成功）。
+
+### 已知限制（组 6 的五条物理限制，写代码前必须知道）
+
+| # | 限制 | 量/后果 | 规避 |
+|---|---|---|---|
+| 1 | **没有抗混叠低通** | Nyquist 只到 **58.2 kHz**（312 档）/ **175 kHz**（`RATE 1 104` 档），>Nyquist 的信号会**混叠**到低频；`RATE` 是纯抽取（无 FIR） | 输入先外部低通；或把 `RATE` 降到信号 ≤fs/2 的档；看包络用 `ENV 1` |
+| 2 | **ETS 只对 AWG 自产信号成立**，且**只有 spp=4.000** 时"一屏一周期" | 外部信号相位不可编程 ⇒ `awg=0`，图只能当预览；`spp≠4` 时 `period_bins≈1024×spp/4` | 用 `AWG 29106`（312 档，spp=4.000）/ `AWG 87318`（104 档，spp=4.000） |
+| 3 | **三路是轮询，不是同时采样** | 相邻通道时偏 **≈2.86 µs**、每路刷新 **≈8.59 µs** | 跨通道比相位要先扣 2.86 µs；要同时性只能上多 ADC（不在本板） |
+| 4 | **`FMT 3` 可能比 `FMT 2` 更大** | 白噪声 1621 B > 1549 B；过渡帧 1704 B | 固件已按 min 选档（v1.0.0）；上位机别假设"`flags.bit4=1` 一定更短" |
+| 5 | **速率/时基五小条** | ①`period` 下限 **104**（<104 读到重复样本）②`fsbad` 只比"每样本拍数"比值，**检不出整体时钟偏慢** ③`cnt` 回绕 **10.25 h**（312 档）/ **3.42 h**（`RATE 1 104`）④`ovf=` 是上电起粘滞位，开机很快即 1 属正常 ⑤`gap=` 在 `PRE` 连发期间不可信 | 每 <3.4 h 读一次 `STAT`；判溢出前先 `GCTL.RESET`；判时基用 `PLCLK fclk_m=` |
 

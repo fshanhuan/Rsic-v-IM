@@ -1,4 +1,9 @@
 `timescale 1ns / 1ps
+/* ★ R7（v1.0.0）：本文件加入 `` `default_nettype none ``（见文件末尾的 `` `default_nettype wire ``）。
+ *   ⇒ 端口一律写 `input wire`（`input logic` 在 default_nettype none 下会让 Vivado 报
+ *   `[Synth 8-6735] net type must be explicitly specified`，而 iverilog 静默通过）。
+ *   除这一点以外，本文件的**逻辑/端口/参数一个字都没动**。 */
+`default_nettype none
 
 /* =============================================================================
  * awg_dds.sv — 波形发生器（DDS），v2 的 DAC 信号源
@@ -123,28 +128,28 @@
  * ★ 复位：相位/输出码全 0（`code=0`），`en` 由寄存器决定（复位 = 0 ⇒ 上电不抢 DAC）。
  * ============================================================================= */
 module awg_dds (
-    input  logic        clk,
-    input  logic        rst,
+    input  wire         clk,
+    input  wire         rst,
 
     /* ---- AWG_CFG（idx22，写侧位域见 rec_mmio）---- */
-    input  logic        en,          // [2]   1 = DDS 拥有 DAC
-    input  logic [1:0]  shape,       // [1:0] 0 正弦 / 1 三角 / 2 方波 / 3 锯齿
-    input  logic [3:0]  div,         // [7:4] 1..15（0 当 1），只影响粗调频率
-    input  logic [7:0]  amp,         // [15:8]  幅度，128 = 1.0x
-    input  logic [7:0]  offset,      // [23:16] 直流偏置（码值）
-    input  logic [7:0]  duty,        // [31:24] 方波占空比 = duty/256
+    input  wire         en,          // [2]   1 = DDS 拥有 DAC
+    input  wire  [1:0]  shape,       // [1:0] 0 正弦 / 1 三角 / 2 方波 / 3 锯齿
+    input  wire  [3:0]  div,         // [7:4] 1..15（0 当 1），只影响粗调频率
+    input  wire  [7:0]  amp,         // [15:8]  幅度，128 = 1.0x
+    input  wire  [7:0]  offset,      // [23:16] 直流偏置（码值）
+    input  wire  [7:0]  duty,        // [31:24] 方波占空比 = duty/256
 
     /* ---- REC_DDS（idx51）---- */
-    input  logic [31:0] tuning,      // 每个 sample_tick 的相位增量；0 ⇒ 用粗调
+    input  wire  [31:0] tuning,      // 每个 sample_tick 的相位增量；0 ⇒ 用粗调
 
     /* ---- W5A：ETS_PHASE（idx71）----
      * 输出相位偏置：查表用 `ph_out = ph + phase_off`（32 位自然回绕）。
      * 相位累加器**照旧自由跑** —— 偏置不进累加器，所以改它不改频率/相位连续性，
      * 只让"这一拍看波形的哪一点"平移。运行中改 ⇒ 输出相位跳变（ETS 就是靠这个）。 */
-    input  logic [31:0] phase_off,
+    input  wire  [31:0] phase_off,
 
     /* ---- 采样节拍（xadc_sampler.sample_stb）---- */
-    input  logic        sample_tick,
+    input  wire         sample_tick,
 
     output logic [7:0]  code,        // 送给 DAC 的码值（已含 amp/offset）
     output logic        valid        // 码值更新的一拍（= 给 DAC 的 wr）
@@ -336,3 +341,5 @@ module awg_dds (
     end
 
 endmodule
+
+`default_nettype wire

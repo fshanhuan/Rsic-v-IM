@@ -53,6 +53,40 @@ SOF = b"\xA5\x5A"             # SPEC §4 二进制档帧头
 FRAME_VER = 0x01              # SPEC §4 ver(1)=0x01
 MAX_CMD_BYTES = 64            # SPEC §3：命令 ≤64 字节
 
+
+# --- 固件版本三元组：唯一来源（与 scripts/build_fw.ps1、sw/build_v1.sh 同规则）----
+# fake/replay 桩里的 `# VER fw=... bit=... xdc=...` 不再写死 0.1.0：先读环境变量
+# FW_VER / BIT_TAG / XDC_VER，再 `git describe --tags --abbrev=0`（去掉前缀 v），
+# 最后退回与构建脚本相同的缺省 1.0.0 / core_w5ai / v1。这样桩、arm-gcc 与宿主
+# cl 三处打出来的是同一个版本三元组。
+def _git_tag_version():
+    """`git describe --tags --abbrev=0` -> "0.4.0"；取不到返回 None。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for exe in ("git", r"D:\tools\MinGit\cmd\git.exe"):
+        try:
+            proc = subprocess.run([exe, "describe", "--tags", "--abbrev=0"],
+                                  cwd=root, capture_output=True, text=True,
+                                  timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        lines = proc.stdout.strip().splitlines()
+        if not lines:
+            continue
+        tag = lines[0].strip()
+        if tag.startswith("v"):
+            tag = tag[1:]
+        if tag:
+            return tag
+    return None
+
+
+FW_VER = os.environ.get("FW_VER") or _git_tag_version() or "1.0.0"
+BIT_TAG = os.environ.get("BIT_TAG") or "core_w5ai"
+XDC_VER = os.environ.get("XDC_VER") or "v1"
+VER_LINE = "# VER fw=%s bit=%s xdc=%s" % (FW_VER, BIT_TAG, XDC_VER)
+
 # SPEC §3 / docs/协议_v1.md §2.4：19 条正式命令（顺序 = 固件 `CMDS[]` 顺序，`HELP` 逐条打一行）
 # + 3 个别名（`ALIASES[]`，不占正式命令的名额）。PLCHK/PLCLK 都是 2026-11-29 新增；
 # `PLCLK` 已裁定为**第 16 条正式命令**（只读 PS 私有 SLCR，不碰 MMIO/AXI）。
@@ -313,7 +347,7 @@ class FakeTransport(Transport):
             self.ch = int(toks[1], 0)
             return "# OK CH %d" % self.ch
         if op == "VER":
-            return "# VER fw=0.1.0 bit=b0 xdc=v1"
+            return VER_LINE
         if op == "PLCHK":
             # 2026-11-29 固件形状：# PLCHK id=0x53434f50 ver=0x00010001 ok=1 cnt=.. st=0x.. lvl=..
             if "pl_down" in self.faults:

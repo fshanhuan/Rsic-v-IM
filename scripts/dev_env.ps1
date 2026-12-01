@@ -85,6 +85,11 @@ function Get-FirstLine {
 # -------------------------------------------------------------------- python
 function Find-Python {
     $candidates = New-Object System.Collections.ArrayList
+    # Environment first (P3): DSH_PYTHON is the generic harness variable,
+    # EES331_PYTHON is the old repo-specific name and stays as an alias.
+    # The long path below is THIS machine's interpreter and is only the last
+    # explicit fallback before the PATH lookup.
+    if ($env:DSH_PYTHON) { [void]$candidates.Add($env:DSH_PYTHON) }
     if ($env:EES331_PYTHON) { [void]$candidates.Add($env:EES331_PYTHON) }
     [void]$candidates.Add('C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe')
     [void]$candidates.Add('C:\Python312\python.exe')
@@ -127,11 +132,15 @@ Show-Tool -Name 'python' -Path $python -Version $pythonVersion -Note $pythonNote
 if (-not $python) {
     Write-Host '         hint: winget install Python.Python.3.12   or   https://www.python.org/downloads/'
     Write-Host '         hint: this repo expects 3.9+; pyserial is needed by tools/ (pip install pyserial)'
+    Write-Host '         hint: or set DSH_PYTHON=<python.exe> (EES331_PYTHON also works) to pin the interpreter'
 }
 
 # ----------------------------------------------------------------- 2. iverilog
 function Find-Iverilog {
     $candidates = New-Object System.Collections.ArrayList
+    # Environment first (P3): IVERILOG is the name scripts/offline_gate.ps1
+    # reads, EES331_IVERILOG is the old alias; the paths are last-resort.
+    if ($env:IVERILOG) { [void]$candidates.Add($env:IVERILOG) }
     if ($env:EES331_IVERILOG) { [void]$candidates.Add($env:EES331_IVERILOG) }
     [void]$candidates.Add('D:\eda_tools\iverilog\bin\iverilog.exe')
     [void]$candidates.Add('C:\iverilog\bin\iverilog.exe')
@@ -151,11 +160,15 @@ Show-Tool -Name 'iverilog' -Path $iverilog -Version $iverilogVersion -Core
 if (-not $iverilog) {
     Write-Host '         hint: choco install iverilog   or   http://bleyer.org/icarus/'
     Write-Host '         hint: needed only for the syntax check: iverilog -g2012 -o nul board/rec_mmio.sv'
+    Write-Host '         hint: or set IVERILOG=<iverilog.exe> (EES331_IVERILOG also works)'
 }
 
 # ---------------------------------------------------------------------- 3. git
 function Find-Git {
     $candidates = New-Object System.Collections.ArrayList
+    # Environment first (P3); the MinGit path is this machine's toolchain and is
+    # only the last fallback before the PATH lookup.
+    if ($env:DSH_GIT) { [void]$candidates.Add($env:DSH_GIT) }
     if ($env:EES331_GIT) { [void]$candidates.Add($env:EES331_GIT) }
     [void]$candidates.Add('D:\tools\MinGit\cmd\git.exe')
     [void]$candidates.Add('C:\Program Files\Git\cmd\git.exe')
@@ -173,6 +186,7 @@ if ($git) { $gitVersion = Get-FirstLine -Exe $git -Arguments @('--version') }
 Show-Tool -Name 'git' -Path $git -Version $gitVersion -Core
 if (-not $git) {
     Write-Host '         hint: winget install Git.Git   or   https://git-scm.com/download/win'
+    Write-Host '         hint: or set DSH_GIT=<git.exe> (EES331_GIT also works)'
 }
 
 # -------------------------------------------------------------------- 4. Vivado

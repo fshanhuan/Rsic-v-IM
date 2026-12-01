@@ -1,4 +1,10 @@
 `timescale 1ns / 1ps
+/* ★ R7（v1.0.0）：本文件加入 `` `default_nettype none ``（文件末尾有对应的
+ *   `` `default_nettype wire ``）。理由：Vivado 在 default_nettype none 下会拒绝
+ *   `input logic`（`[Synth 8-6735]`），而 iverilog 静默通过 —— 这个坑已经吃掉两颗
+ *   位流（rv_zip / deep_mem，2026-12-01）。端口因此一律写 `input wire`；
+ *   输出仍保留 `output logic`（那是寄存器输出，与 nettype 无关）。 */
+`default_nettype none
 
 /* =============================================================================
  * board/board_top_ps_rec.sv -- S5：把**记录仪的 MMIO** 挂到 Zynq PS 的 AXI 上
@@ -79,10 +85,10 @@ module board_top_ps_rec #(
     parameter int CLK_HZ  = 36_111_000,   // = PS FCLK_CLK0 实测值（JTAG 启动档）
     parameter int POLL_HZ = 115_740       // = CLK_HZ/312（整数除法正好 312；W3 起只算默认值）
 ) (
-    input  logic        fclk,             // PS FCLK_CLK0（XDC 按 36.36 MHz 约束；实测 36.111 MHz）
-    input  logic        periph_resetn,    // PS peripheral_aresetn
+    input  wire         fclk,             // PS FCLK_CLK0（XDC 按 36.36 MHz 约束；实测 36.111 MHz）
+    input  wire         periph_resetn,    // PS peripheral_aresetn
 
-    input  logic        uart_rx,
+    input  wire         uart_rx,
     output logic        uart_tx,
     output logic [6:0]  led,
     output logic        irq_ps,
@@ -110,50 +116,50 @@ module board_top_ps_rec #(
     output logic        drp_den,
     output logic        drp_dwe,
     output logic [15:0] drp_di,
-    input  logic [15:0] drp_do,
-    input  logic        drp_drdy,
+    input  wire  [15:0] drp_do,
+    input  wire         drp_drdy,
 
     // ---------------- AXI4-Lite 从口 0：DRAM（接 board_top 的存储口） ----------------
-    input  logic [31:0] s_axil_awaddr,
-    input  logic [2:0]  s_axil_awprot,
-    input  logic        s_axil_awvalid,
+    input  wire  [31:0] s_axil_awaddr,
+    input  wire  [2:0]  s_axil_awprot,
+    input  wire         s_axil_awvalid,
     output logic        s_axil_awready,
-    input  logic [31:0] s_axil_wdata,
-    input  logic [3:0]  s_axil_wstrb,
-    input  logic        s_axil_wvalid,
+    input  wire  [31:0] s_axil_wdata,
+    input  wire  [3:0]  s_axil_wstrb,
+    input  wire         s_axil_wvalid,
     output logic        s_axil_wready,
     output logic [1:0]  s_axil_bresp,
     output logic        s_axil_bvalid,
-    input  logic        s_axil_bready,
-    input  logic [31:0] s_axil_araddr,
-    input  logic [2:0]  s_axil_arprot,
-    input  logic        s_axil_arvalid,
+    input  wire         s_axil_bready,
+    input  wire  [31:0] s_axil_araddr,
+    input  wire  [2:0]  s_axil_arprot,
+    input  wire         s_axil_arvalid,
     output logic        s_axil_arready,
     output logic [31:0] s_axil_rdata,
     output logic [1:0]  s_axil_rresp,
     output logic        s_axil_rvalid,
-    input  logic        s_axil_rready,
+    input  wire         s_axil_rready,
 
     // ---------------- AXI4-Lite 从口 1：记录仪 MMIO（rec_mmio 的寄存器） ----------------
-    input  logic [31:0] s_axil_mmio_awaddr,
-    input  logic [2:0]  s_axil_mmio_awprot,
-    input  logic        s_axil_mmio_awvalid,
+    input  wire  [31:0] s_axil_mmio_awaddr,
+    input  wire  [2:0]  s_axil_mmio_awprot,
+    input  wire         s_axil_mmio_awvalid,
     output logic        s_axil_mmio_awready,
-    input  logic [31:0] s_axil_mmio_wdata,
-    input  logic [3:0]  s_axil_mmio_wstrb,
-    input  logic        s_axil_mmio_wvalid,
+    input  wire  [31:0] s_axil_mmio_wdata,
+    input  wire  [3:0]  s_axil_mmio_wstrb,
+    input  wire         s_axil_mmio_wvalid,
     output logic        s_axil_mmio_wready,
     output logic [1:0]  s_axil_mmio_bresp,
     output logic        s_axil_mmio_bvalid,
-    input  logic        s_axil_mmio_bready,
-    input  logic [31:0] s_axil_mmio_araddr,
-    input  logic [2:0]  s_axil_mmio_arprot,
-    input  logic        s_axil_mmio_arvalid,
+    input  wire         s_axil_mmio_bready,
+    input  wire  [31:0] s_axil_mmio_araddr,
+    input  wire  [2:0]  s_axil_mmio_arprot,
+    input  wire         s_axil_mmio_arvalid,
     output logic        s_axil_mmio_arready,
     output logic [31:0] s_axil_mmio_rdata,
     output logic [1:0]  s_axil_mmio_rresp,
     output logic        s_axil_mmio_rvalid,
-    input  logic        s_axil_mmio_rready
+    input  wire         s_axil_mmio_rready
 );
 
     /* ★ W3（2026-12-01）：7 位 ⇒ PS 侧寄存器号 0..127（字节偏移 0x000..0x1FC）。
@@ -750,3 +756,5 @@ module board_top_ps_rec #(
 
 
 endmodule
+
+`default_nettype wire

@@ -1079,14 +1079,24 @@ def selftest():
           s_ets.ets and not s_pack.ets and s_ets.flags == 0x28,
           "0x28->ets=%s  0x08->ets=%s" % (s_ets.ets, s_pack.ets))
 
+    # 收尾行样例取**真板 v3.10** 的那一条（docs\上板记录_v1.md §17.8）：
+    #   `dN=266220 drop=5100 rms=18…19` —— v3.10 修掉"对齐后又重读序号"之后
+    #   每帧边界恒定丢 20 个样本（5100 = 20×255）。
+    #   （v3.9 的同一测试是 `dN=267240 rms=22…24`、**没有** drop=，见 §17.5；
+    #     两个数是两版，别混着引用。）
     sample = (u"1796124418.033356\t\x00\x01 garbage bytes"
-              u"# ETS phases=256 span=4 samples period_bins=1024 rms=23 zero=2 "
-              u"awg=1 step=4194304 delta=4194304 p=4 dN=267240 nlast=1024\r\n")
+              u"# ETS phases=256 span=4 samples period_bins=1024 rms=19 zero=2 "
+              u"awg=1 step=4194304 delta=4194304 p=4 dN=266220 drop=5100 nlast=1024\r\n")
     parsed = parse_ets_lines(sample)
     check("# ETS closing line -> period_bins/rms/zero/awg",
           len(parsed) == 1
-          and [parsed[0].get(k) for k in ETS_FIELDS] == [1024, 23, 2, 1],
+          and [parsed[0].get(k) for k in ETS_FIELDS] == [1024, 19, 2, 1],
           "%s" % ([parsed[0].get(k) for k in ETS_FIELDS] if parsed else "no line"))
+    check("# ETS closing line keeps drop= (v3.10 frame-boundary drains)",
+          bool(parsed) and parsed[0].get("drop") == 5100
+          and parsed[0].get("dN") == 266220,
+          "drop=%s dN=%s" % (parsed[0].get("drop") if parsed else "?",
+                             parsed[0].get("dN") if parsed else "?"))
     check("# ETS raw line keeps the firmware key order",
           bool(parsed) and ets_line_raw(parsed[0]).startswith(
               "# ETS phases=256 span=4 samples period_bins=1024"),

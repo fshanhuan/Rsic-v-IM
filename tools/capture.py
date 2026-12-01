@@ -38,23 +38,32 @@ Outputs (artifacts/ is gitignored), stamp = local YYYYmmdd_HHMMSS:
 spaces ("FMT 1"), so accept.py splits on "cmds=" and takes the rest of the line.
 
 usage:
-    python tools/capture.py --cap 8 --cmds "VER,PLCHK,STAT"
-    python tools/capture.py --fast --cap 8 --cmds "VER,PLCHK,STAT"
+    python tools/capture.py --bit artifacts/core_w5ai/.../soc_min_wrapper.bit \
+                            --cap 8 --cmds "VER,PLCHK,STAT"
+    python tools/capture.py --bit ... --fast --cap 8 --cmds "VER,PLCHK,STAT"
         # --fast = --baud 1843200, for a board running an ELF built with
         # `scripts/build_fw.ps1 -FastBaud` (SCOPE_UART_FAST_BAUD=2).  A firmware
         # built without -FastBaud talks 115200, so do NOT pass --fast there.
         # An explicit --baud wins over --fast.
     python tools/capture.py --dry-run     # print the generated Tcl, no hardware
 
+--bit is REQUIRED (2026-12-01).  The old implicit default
+artifacts/core_c4/.../soc_min_wrapper.bit was removed: flashing a stale
+bitstream silently invalidated a whole capture session, and the wrong bit is
+indistinguishable from a firmware bug.  Without --bit the tool prints the
+artifacts/core_*/**/*.bit files that already exist and exits 2.
+
 All default paths are resolved from this repository root (the parent directory
 of tools/), so a fresh clone reproduces the same command lines.  --xsdb can also
-be supplied through the XSDB environment variable.
+be supplied through the XSDB environment variable, --port through SERIAL_PORT
+(the fallback COM13 is this bench's wiring, not a fact about the board).
 
 --dry-run needs no board and no pyserial.
 """
 from __future__ import annotations
 
 import argparse
+import glob
 import locale
 import os
 import subprocess
@@ -69,13 +78,13 @@ TOOL_VER = "0.1.0"
 # tools/capture.py -> repo root (one level above tools/)
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-DEFAULT_XSDB = r"D:\vivado\2025.2\Vivado\bin\xsdb.bat"
-DEFAULT_PORT = "COM13"
+# Environment first, machine path as the LAST fallback (P3): another bench has
+# xsdb somewhere else, and this checkout must not decide that for them.
+DEFAULT_XSDB = os.environ.get("XSDB") or r"D:\vivado\2025.2\Vivado\bin\xsdb.bat"
+DEFAULT_PORT = os.environ.get("SERIAL_PORT") or "COM13"
 DEFAULT_BAUD = 115200          # 与固件缺省一致（SCOPE_UART_FAST_BAUD=0）
 FAST_BAUD = 1843200            # SCOPE_UART_FAST_BAUD=2: the only fast rate measured
                                # on the board (CD=6/BAUDGEN=8); --fast selects it
-DEFAULT_BIT = os.path.join("artifacts", "core_c4", "min_proj", "min_proj.runs",
-                           "impl_1", "soc_min_wrapper.bit")
 DEFAULT_ELF = os.path.join("sw", "build", "v1", "scope_v1.elf")
 DEFAULT_PS7 = os.path.join("artifacts", "ps7", "ps7_init_axil.tcl")
 DEFAULT_CAP = 6.0
@@ -85,6 +94,40 @@ LOG_DIR = os.path.join("artifacts", "logs")
 SCRIPT_ADDR = 0x1F000
 MAGIC = 0x50524353
 BANNER = b"# BOOT scope_v1"   # start of a fresh firmware session
+
+
+def find_bitstreams():
+    """Every bitstream under artifacts/core_*/, newest first (repo-relative)."""
+    pattern = os.path.join(REPO_ROOT, "artifacts", "core_*", "**", "*.bit")
+    found = []
+    for path in glob.glob(pattern, recursive=True):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        found.append((stat.st_mtime, os.path.relpath(path, REPO_ROOT), stat.st_size))
+    found.sort(key=lambda item: (-item[0], item[1]))
+    return [(rel, size) for _mtime, rel, size in found]
+
+
+def warn_bit_required():
+    """--bit is mandatory; list what is on disk and exit 2 (P3/C5)."""
+    say("[capture] error: --bit is required (no implicit default bitstream).")
+    say("[capture] The old default artifacts/core_c4/.../soc_min_wrapper.bit was "
+        "removed on 2026-12-01:")
+    say("[capture] flashing a stale bit silently invalidates a capture, and looks "
+        "exactly like a firmware bug.")
+    candidates = find_bitstreams()
+    if candidates:
+        say("[capture] bitstreams already under artifacts/core_*/ (newest first):")
+        for rel, size in candidates:
+            say("    %-78s %8d B" % (rel, size))
+    else:
+        say("[capture] no artifacts/core_*/**/*.bit found in this checkout.")
+    say("[capture] pass one explicitly, e.g.:")
+    say('    python tools/capture.py --bit artifacts/core_w5ai/<proj>/<proj>.runs/'
+        'impl_1/<top>.bit --cmds "VER"')
+    return 2
 
 
 def repo_path(path):
@@ -206,7 +249,8 @@ def main(argv=None):
         description="Flash bit + firmware via xsdb, stage the boot script, "
                     "capture the PS UART to artifacts/logs/.")
     parser.add_argument("--port", default=DEFAULT_PORT,
-                        help="serial port (default: %(default)s)")
+                        help="serial port (default: %(default)s; override with the "
+                             "SERIAL_PORT environment variable)")
     parser.add_argument("--baud", type=int, default=None,
                         help="serial baud rate (default: 115200). A firmware built with "
                              "SCOPE_UART_FAST_BAUD=2 (scripts/build_fw.ps1 -FastBaud) runs at "
@@ -217,9 +261,10 @@ def main(argv=None):
                         help="same as --baud 1843200 (SCOPE_UART_FAST_BAUD=2, the only fast "
                              "rate measured on the board). Port and every other option are "
                              "left alone; an explicit --baud overrides this")
-    parser.add_argument("--bit", default=DEFAULT_BIT,
-                        help="bitstream path, relative to the repo root "
-                             "(default: artifacts/core_c4/.../soc_min_wrapper.bit)")
+    parser.add_argument("--bit", default=None,
+                        help="bitstream path, relative to the repo root. REQUIRED: "
+                             "without it the tool lists the artifacts/core_*/.../*.bit "
+                             "files it can find and exits 2 (no implicit default)")
     parser.add_argument("--elf", default=DEFAULT_ELF,
                         help="PS ELF, relative to the repo root "
                              "(default: sw/build/v1/scope_v1.elf)")
@@ -232,7 +277,7 @@ def main(argv=None):
                              "different PS7 configuration (e.g. PS UART0 on EMIO) writes its own "
                              "ps7_init.tcl next to the XPR; pass that one instead of editing the "
                              "shared copy, so the older bitstreams keep their known-good init")
-    parser.add_argument("--xsdb", default=os.environ.get("XSDB") or DEFAULT_XSDB,
+    parser.add_argument("--xsdb", default=DEFAULT_XSDB,
                         help="xsdb.bat path, or set the XSDB environment variable "
                              "(default: %(default)s)")
     parser.add_argument("--keep-script-path", action="store_true",
@@ -242,6 +287,10 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="print the generated Tcl and exit; no board, no xsdb")
     args = parser.parse_args(argv)
+
+    # --bit is mandatory: no board action happens without an explicit bitstream.
+    if not args.bit:
+        return warn_bit_required()
 
     bit = repo_path(args.bit)
     elf = repo_path(args.elf)
@@ -280,6 +329,12 @@ def main(argv=None):
                         ("xsdb", xsdb)):
         if not os.path.exists(path):
             say("error: missing %s: %s" % (label, path))
+            if label == "xsdb":
+                say("hint: set XSDB to the xsdb.bat path, e.g. "
+                    "XSDB=<Vivado>/bin/xsdb.bat, or pass --xsdb")
+            if label == "bitstream":
+                say("hint: rerun without --bit to list the "
+                    "artifacts/core_*/.../*.bit files in this checkout")
             return 2
 
     try:

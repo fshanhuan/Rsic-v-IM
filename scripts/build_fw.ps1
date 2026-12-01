@@ -5,6 +5,29 @@
 #   usage:  powershell -NoProfile -File scripts\build_fw.ps1
 #           powershell -NoProfile -File scripts\build_fw.ps1 -Host
 #           powershell -NoProfile -File scripts\build_fw.ps1 -FastBaud
+#           powershell -NoProfile -File scripts\build_fw.ps1 -Twice
+#           powershell -NoProfile -File scripts\build_fw.ps1 -FwVer 0.4.1 -BitTag core_w5ai -XdcVer v1
+#
+#   Version single source (-FwVer / -BitTag / -XdcVer):
+#     the three strings are injected as
+#         -DSCOPE_FW_VER="..."  -DSCOPE_BIT_TAG="..."  -DSCOPE_XDC_VER="..."
+#     into BOTH the arm-none-eabi-gcc lines and the host cl line
+#     (sw\ps\scope_v1.h declares them as #ifndef overrides since 2026-12-01).
+#     Resolution order per value: the parameter, then FW_VER / BIT_TAG / XDC_VER
+#     from the environment, then `git describe --tags --abbrev=0` (leading "v"
+#     stripped; only for the firmware version), then the built-in default
+#     1.0.0 / core_w5ai / v1.  sw\build_v1.sh resolves them the same way, so
+#     both entry points stamp the same VER triple.
+#
+#   After a successful link it prints exactly one
+#       [build_fw] ELF sha256=<hash>
+#   line and APPENDS a record (timestamp, sha256, the three version strings and
+#   the arm-gcc version) to artifacts\logs\fw_manifest.txt, so a flashed ELF can
+#   always be traced back to the toolchain and the source revision that made it.
+#
+#   -Twice builds the same inputs a second time, compares the two ELF sha256
+#   values and prints [build_fw] reproducible=yes|no.  It is a REPORT only: a
+#   mismatch never fails the build (reproducibility is observed, not enforced).
 #
 #   -FastBaud adds -DSCOPE_UART_FAST_BAUD=2 (CD=6 / BAUDGEN=8) to the compiler
 #   lines, so the console runs at 1,843,200 baud -- the only fast rate measured
@@ -50,7 +73,17 @@ param(
 
     # Fast console lane: puts -DSCOPE_UART_FAST_BAUD=2 on the ARM compiler lines
     # and on the host cl line (see the usage block above).
-    [switch] $FastBaud
+    [switch] $FastBaud,
+
+    # Version triple -> -DSCOPE_FW_VER / -DSCOPE_BIT_TAG / -DSCOPE_XDC_VER.
+    # An empty string means "resolve it" (env var, git tag, built-in default).
+    [string] $FwVer = '',
+    [string] $BitTag = '',
+    [string] $XdcVer = '',
+
+    # Build twice with identical inputs and compare the ELF sha256. Prints
+    # reproducible=yes|no; never fails the build on a mismatch.
+    [switch] $Twice
 )
 
 $ErrorActionPreference = 'Continue'
@@ -59,6 +92,52 @@ Set-Location -LiteralPath $root
 
 $out = 'sw\build\v1'
 $elf = Join-Path $out 'scope_v1.elf'
+
+# --- version triple: parameter > env > git tag > built-in default -----------
+# sw\build_v1.sh resolves the same three values with the same order, so the
+# POSIX and the PowerShell entry point stamp an identical VER line.
+function Get-GitTagVersion {
+    # More than one candidate on purpose: this machine's PATH git can be a
+    # broken install (STATUS_DLL_NOT_FOUND), and a build must not silently fall
+    # back to the default just because the first `git` it found is unusable.
+    $candidates = New-Object System.Collections.ArrayList
+    $found = Get-Command 'git' -ErrorAction SilentlyContinue
+    if ($found -and $found.Source) { [void]$candidates.Add($found.Source) }
+    [void]$candidates.Add('D:\tools\MinGit\cmd\git.exe')
+    foreach ($gitExe in $candidates) {
+        if (-not $gitExe) { continue }
+        if (-not (Test-Path -LiteralPath $gitExe -PathType Leaf)) { continue }
+        $lines = @(& $gitExe 'describe' '--tags' '--abbrev=0' 2>&1)
+        if ($LASTEXITCODE -ne 0) { continue }
+        $tag = ''
+        foreach ($line in $lines) {
+            $text = ([string]$line).Trim()
+            if ($text) { $tag = $text; break }
+        }
+        if (-not $tag) { continue }
+        return ($tag -replace '^v', '')
+    }
+    return $null
+}
+
+if (-not $FwVer)  { $FwVer  = [string]$env:FW_VER }
+if (-not $FwVer)  { $FwVer  = Get-GitTagVersion }
+if (-not $FwVer)  { $FwVer  = '1.0.0' }
+if (-not $BitTag) { $BitTag = [string]$env:BIT_TAG }
+if (-not $BitTag) { $BitTag = 'core_w5ai' }
+if (-not $XdcVer) { $XdcVer = [string]$env:XDC_VER }
+if (-not $XdcVer) { $XdcVer = 'v1' }
+
+# The \"...\" form is REQUIRED.  With plain "..." the Windows CRT strips the
+# quotes and the macro becomes `#define SCOPE_FW_VER 0.4.0` (three tokens, a
+# compile error in every use); only the backslash-escaped form reaches the C
+# preprocessor as a string literal.  Verified against arm-none-eabi-gcc and
+# cl.exe on 2026-12-01.
+$verDefs = @(
+    ('-DSCOPE_FW_VER=\"'  + $FwVer  + '\"'),
+    ('-DSCOPE_BIT_TAG=\"' + $BitTag + '\"'),
+    ('-DSCOPE_XDC_VER=\"' + $XdcVer + '\"')
+)
 
 $defaultArmGcc = 'D:\tools\arm-none-eabi\bin\arm-none-eabi-gcc.exe'
 $armGcc = $env:ARM_GCC
@@ -114,13 +193,6 @@ function Show-SizeRow {
 }
 
 # --- firmware ---------------------------------------------------------------
-New-Item -ItemType Directory -Force -Path $out | Out-Null
-
-$beforeSize = $null
-if (Test-Path -LiteralPath $elf -PathType Leaf) {
-    $beforeSize = Get-ElfSize -SizeExe $sizeExe -Elf $elf
-}
-
 $common = @('-mcpu=cortex-a9', '-mfloat-abi=soft', '-marm')
 # -FastBaud adds exactly one -D and nothing else.  $baudDef is empty for the
 # default build, so its command lines (and the ELF they produce) are byte-for-byte
@@ -134,17 +206,8 @@ if ($FastBaud) {
 $ccArgs = @('-std=c99', '-Os', '-g', '-ffreestanding', '-fno-builtin',
             '-fno-common', '-fno-stack-protector', '-ffunction-sections',
             '-fdata-sections', '-Wall', '-Wextra',
-            '-Isw\ps', '-Isw\ps\port') + $common + $baudDef +
+            '-Isw\ps', '-Isw\ps\port') + $common + $baudDef + $verDefs +
           @('-c', 'sw\ps\scope_v1.c', '-o', "$out\scope_v1.o")
-
-Write-Output ('[build_fw] CC   sw\ps\scope_v1.c -> ' + "$out\scope_v1.o")
-& $armGcc @ccArgs
-$ccRc = $LASTEXITCODE
-Write-Output ('[build_fw] CC   rc=' + $ccRc)
-if ($ccRc -ne 0) {
-    Write-Output '[build_fw] FAILED: scope_v1.c did not compile.'
-    exit 1
-}
 
 # v2.6 (W2): the frequency estimators live in their own translation unit
 # (sw\ps\estim.c, interface = sw\ps\estim.h).  Same flags as scope_v1.c so the
@@ -153,39 +216,112 @@ if ($ccRc -ne 0) {
 $estArgs = @('-std=c99', '-Os', '-g', '-ffreestanding', '-fno-builtin',
              '-fno-common', '-fno-stack-protector', '-ffunction-sections',
              '-fdata-sections', '-Wall', '-Wextra',
-             '-Isw\ps') + $common + $baudDef +
+             '-Isw\ps') + $common + $baudDef + $verDefs +
            @('-c', 'sw\ps\estim.c', '-o', "$out\estim.o")
 
-Write-Output ('[build_fw] CC   sw\ps\estim.c -> ' + "$out\estim.o")
-& $armGcc @estArgs
-$estRc = $LASTEXITCODE
-Write-Output ('[build_fw] CC   rc=' + $estRc)
-if ($estRc -ne 0) {
-    Write-Output '[build_fw] FAILED: estim.c did not compile.'
-    exit 1
-}
-
-Write-Output ('[build_fw] AS   sw\ps\start_ps_sd.S -> ' + "$out\start_ps_sd.o")
-& $armGcc @common '-c' 'sw\ps\start_ps_sd.S' '-o' "$out\start_ps_sd.o"
-$asRc = $LASTEXITCODE
-Write-Output ('[build_fw] AS   rc=' + $asRc)
-if ($asRc -ne 0) {
-    Write-Output '[build_fw] FAILED: start_ps_sd.S did not assemble.'
-    exit 1
-}
-
-Write-Output ('[build_fw] LD   -> ' + $elf)
 $ldArgs = @('-nostdlib', '-Wl,--gc-sections', '-Wl,--no-warn-rwx-segments',
             '-T', 'sw\ps\link_ps_v1.ld',
             '-Wl,-Map,sw\build\v1\scope_v1.map') + $common +
           @("$out\scope_v1.o", "$out\estim.o", "$out\start_ps_sd.o",
             '-o', "$out\scope_v1.elf", '-lgcc')
-& $armGcc @ldArgs
-$ldRc = $LASTEXITCODE
-Write-Output ('[build_fw] LD   rc=' + $ldRc)
-if ($ldRc -ne 0) {
-    Write-Output '[build_fw] FAILED: link failed.'
-    exit 1
+
+# One build = CC x2 + AS + LD.  Factored out so -Twice runs *exactly* the same
+# steps again.  The result is published in $script:buildRc because a PowerShell
+# function cannot "return" a boolean without its Write-Output lines ending up in
+# the pipeline as well (that trap would make every build look successful).
+function Invoke-FirmwareBuild {
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+    Write-Output ('[build_fw] CC   sw\ps\scope_v1.c -> ' + "$out\scope_v1.o")
+    & $armGcc @ccArgs
+    $ccRc = $LASTEXITCODE
+    Write-Output ('[build_fw] CC   rc=' + $ccRc)
+    if ($ccRc -ne 0) {
+        Write-Output '[build_fw] FAILED: scope_v1.c did not compile.'
+        $script:buildRc = 1
+        return
+    }
+
+    Write-Output ('[build_fw] CC   sw\ps\estim.c -> ' + "$out\estim.o")
+    & $armGcc @estArgs
+    $estRc = $LASTEXITCODE
+    Write-Output ('[build_fw] CC   rc=' + $estRc)
+    if ($estRc -ne 0) {
+        Write-Output '[build_fw] FAILED: estim.c did not compile.'
+        $script:buildRc = 1
+        return
+    }
+
+    Write-Output ('[build_fw] AS   sw\ps\start_ps_sd.S -> ' + "$out\start_ps_sd.o")
+    & $armGcc @common '-c' 'sw\ps\start_ps_sd.S' '-o' "$out\start_ps_sd.o"
+    $asRc = $LASTEXITCODE
+    Write-Output ('[build_fw] AS   rc=' + $asRc)
+    if ($asRc -ne 0) {
+        Write-Output '[build_fw] FAILED: start_ps_sd.S did not assemble.'
+        $script:buildRc = 1
+        return
+    }
+
+    Write-Output ('[build_fw] LD   -> ' + $elf)
+    & $armGcc @ldArgs
+    $ldRc = $LASTEXITCODE
+    Write-Output ('[build_fw] LD   rc=' + $ldRc)
+    if ($ldRc -ne 0) {
+        Write-Output '[build_fw] FAILED: link failed.'
+        $script:buildRc = 1
+        return
+    }
+
+    $script:buildRc = 0
+}
+
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+$beforeSize = $null
+if (Test-Path -LiteralPath $elf -PathType Leaf) {
+    $beforeSize = Get-ElfSize -SizeExe $sizeExe -Elf $elf
+}
+
+Write-Output ('[build_fw] ver: fw=' + $FwVer + ' bit=' + $BitTag + ' xdc=' + $XdcVer)
+$script:buildRc = 1
+Invoke-FirmwareBuild
+if ($script:buildRc -ne 0) { exit 1 }
+
+# --- P7: one sha256 line + a manifest record ---------------------------------
+$sha1 = (Get-FileHash -LiteralPath $elf -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Output ('[build_fw] ELF sha256=' + $sha1)
+
+$logDir = Join-Path $root 'artifacts\logs'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$manifestPath = Join-Path $logDir 'fw_manifest.txt'
+$gccVersionLine = (@(& $armGcc '--version' 2>&1) | Select-Object -First 1)
+if (-not $gccVersionLine) { $gccVersionLine = 'unknown' }
+$manifestLine = ((Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz') + '  sha256=' + $sha1 +
+                 '  fw=' + $FwVer + '  bit=' + $BitTag + '  xdc=' + $XdcVer +
+                 '  gcc=' + ([string]$gccVersionLine).Trim())
+Add-Content -LiteralPath $manifestPath -Value $manifestLine
+Write-Output ('[build_fw] manifest: ' + $manifestPath)
+
+# --- P7: optional second build -- report only, never fails the build --------
+if ($Twice) {
+    Write-Output ''
+    Write-Output '== reproducibility: building a second time with identical inputs =='
+    $script:buildRc = 1
+    Invoke-FirmwareBuild
+    if ($script:buildRc -ne 0) {
+        Write-Output '[build_fw] reproducible=no (the second build FAILED)'
+    }
+    else {
+        $sha2 = (Get-FileHash -LiteralPath $elf -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Output ('[build_fw] ELF sha256(2nd)=' + $sha2)
+        if ($sha2 -eq $sha1) {
+            Write-Output '[build_fw] reproducible=yes'
+        }
+        else {
+            Write-Output '[build_fw] reproducible=no'
+            Write-Output ('[build_fw]   first=' + $sha1 + ' second=' + $sha2)
+        }
+    }
 }
 
 Write-Output ''
@@ -283,7 +419,13 @@ if ($WithHostTest) {
         # or the host self-test would validate a different baud constant.
         $hostBaudDef = ''
         if ($FastBaud) { $hostBaudDef = ' /DSCOPE_UART_FAST_BAUD=2' }
-        $clLine = 'cl /nologo /utf-8 /W3 /DSCOPE_HOST_TEST' + $hostBaudDef + ' /I"' + $includeDir + '" "' +
+        # Same three version macros as the ARM build, same \"...\" escaping:
+        # cl.exe needs the quotes to survive its own argv parsing, otherwise
+        # /DSCOPE_FW_VER=0.4.0 would define three tokens instead of a string.
+        $hostVerDef = ' /DSCOPE_FW_VER=\"' + $FwVer + '\" /DSCOPE_BIT_TAG=\"' +
+                      $BitTag + '\" /DSCOPE_XDC_VER=\"' + $XdcVer + '\"'
+        $clLine = 'cl /nologo /utf-8 /W3 /DSCOPE_HOST_TEST' + $hostBaudDef +
+                  $hostVerDef + ' /I"' + $includeDir + '" "' +
                   $sourceFile + '" "' + $estimFile + '" /Fe"' + $hostExe +
                   '" /link /OUT:"' + $hostExe + '"'
         # Same command the bench script ran: activate vcvars64, then one cl line.

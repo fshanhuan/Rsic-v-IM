@@ -1,0 +1,102 @@
+# QUICKSTART —— 三条命令上手（v1.0.0）
+
+> 目标：**5 分钟内看到波形**，或者在没有板子的机器上**确认仓库是绿的**。
+> 细节都指向别的文档，这里只给最短路径。文档地图见 [`README.md`](README.md)。
+
+## 0. 前置
+
+| 项 | 要求 | 说明 |
+|---|---|---|
+| Python | **3.9+** | 离线工具/自测只需要标准库；真实抓包再 `pip install pyserial` |
+| PowerShell | Windows PowerShell 5.1+ / pwsh 7+ | 本仓库的脚本是 `.ps1` |
+| git | 任意可用版本 | 本机 `E:\Git\cmd\git.exe` 的 DLL 缺失（`0xC0000135`），一律用 `D:\tools\MinGit\cmd\git.exe` |
+| 板子（只有上板才要） | EES-331（Zynq-7020）+ Vivado 2025.2 | 位流/ELF **不在 git 里**，要自己构建（§2） |
+
+**环境变量**（都可选；设了就不用在命令行里写死路径，脚本/工具按名字认）：
+
+| 变量 | 给谁 | 不设时的行为 |
+|---|---|---|
+| `DSH_PYTHON` | `scripts\offline_gate.ps1`、`dev_env.ps1` | 依次找 `PYTHON` / `python` / `python3` / 常见安装路径 |
+| `IVERILOG` | 离线门禁的仿真段、`tools/check_*.py` | 找 PATH 上的 `iverilog`；找不到就那几项 **SKIP**（SKIP 不算 PASS） |
+| `ARM_GCC` | `scripts\build_fw.ps1`（编固件） | 找 PATH 上的 `arm-none-eabi-gcc` |
+| `SERIAL_PORT` | `tools/capture.py`、`scope_serial.py`、`jtag_shell.py`、`live_capture.py` | 缺省 `COM13`（PS UART1） |
+| `XSDB` | `capture.py` / `jtag_shell.py` / `live_capture.py` | 缺省 `D:\vivado\2025.2\Vivado\bin\xsdb.bat` |
+
+> 例：`$env:DSH_PYTHON = 'C:\Python39\python.exe'`；`$env:SERIAL_PORT = 'COM13'`。
+> 波特率：缺省 **115200**；快档（固件用 `-DSCOPE_UART_FAST_BAUD=2` 编过时）用
+> `--fast` 或 `--baud 1843200`（**1,843,200 是唯一实测可达的快档**；档 1 是它的废弃别名）。
+
+---
+
+## 1. 取代码
+
+```powershell
+& D:\tools\MinGit\cmd\git.exe clone <this-repo> ees331_scope2
+cd ees331_scope2
+```
+
+## 2. 下载位流 + ELF（有板子才需要；**不用 Vivado GUI**）
+
+```powershell
+# 先看它会做什么（不碰板子、不写文件）
+python tools\board_flash.py --dry
+# 真下载：位流 + ELF + ps7_init 一条龙（默认 core_c4；做 ETS/FMT 5 要显式给 core_w5ai）
+python tools\board_flash.py
+# 或者用 capture.py 一条命令：flash + 预置命令 + 抓串口
+python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
+```
+
+> `artifacts\` 里的位流/ELF **不入库**。要自己构建：
+> `fpga\build_min.tcl`（Vivado 批处理，见 [`位流与构建清单.md`](位流与构建清单.md)）与
+> `scripts\build_fw.ps1`（ARM 固件，`-Host` 可只跑 host 自测）。
+> 抓包落在 `artifacts\logs\cap_<stamp>.bin/.txt`（`live_capture.py` 还会写 `.bin`，二进制帧离线解码必须用它）。
+
+## 3. 烧板后第一眼看 `# VER`
+
+```powershell
+python tools\jtag_shell.py --cmd "VER" --from-banner COM13
+#   期望： # VER fw=1.0.0 bit=core_w5ai xdc=v1
+python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 JTAG 邮箱）
+```
+
+判读（**三条就够**）：
+
+1. `# VER` 有回 → 命令通道通（JTAG 邮箱在线）。**上电 ≥1 s 再发命令**；首条 `STAT`
+   若 `fshw=0` 或 `fsbad=1` **属正常**（500 ms 测量窗口还没滚完），第二次再看。
+2. `STAT` 里 `fclk=36324338 fshw=116424` → 时基对（`fshw` 实测 110,138 那种是
+   **FCLK0/ps7_init 配错**，不是"开机早期不稳"，等也不会好）。
+3. `PLCHK ok=1` → PL/采集链活着；`lvl` 恒 0、`cnt` 不涨才是"PL 活着但没采"。
+
+---
+
+## 4. 没板子也能跑（`scripts\offline_gate.ps1`）
+
+```powershell
+powershell -NoProfile -File scripts\offline_gate.ps1
+#   期望最后：33 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
+```
+
+单件自测（都无 Qt、无硬件依赖）：
+
+```powershell
+python tools\scope_serial.py --selftest     # 期望最后一行：scope_serial.py 自测全部通过（无 Qt、无硬件依赖）
+python tools\protocol.py                    # 期望最后一行：protocol.py 自测全部通过
+python tools\plot_capture.py --selftest     # 期望最后一行：== RESULT: 17 pass / 0 fail ==
+```
+
+重放真板夹具（复现历史判据，不需要板子）：
+
+```powershell
+python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_235014.txt
+```
+
+---
+
+## 5. 下一步
+
+- 想改命令/帧：读 [`协议_v1.md`](协议_v1.md) §2–§3；
+- 想改寄存器/RTL：先看 [`寄存器表_v1.md`](寄存器表_v1.md)（**新号必须先登记**）；
+- 想知道"现在到底成没成"：[`上板记录_v1.md`](上板记录_v1.md) + `../README.md` 的"当前状态"；
+- 接手下一轮：[`交接_上下文.md`](交接_上下文.md) §12.5（踩过的坑）与 §12.6（开场命令）。
+
+License: CC BY 4.0

@@ -31,10 +31,16 @@ Makefile text eol=lf
 *.yml  text eol=lf
 *.yaml text eol=lf
 *.json text eol=lf
+# Generated-but-committed hex images (prog.hex, sim/*.hex, zip_ref.hex):
+# pinned to LF so the generator (which writes "\n" explicitly) and the checkout
+# agree byte for byte -- scripts\offline_gate.ps1 compares them byte-wise.
+*.hex  text eol=lf
 
 # --- binaries: never convert, never merge ---------------------------------
 *.bit  binary
 *.bin  binary
+# VCD waveforms are byte-exact simulator output: any EOL rewriting corrupts them.
+*.vcd  binary
 *.dcp  binary
 *.rbt  binary
 *.elf  binary
@@ -53,3 +59,8 @@ Makefile text eol=lf
 *.sv linguist-language=SystemVerilog
 *.py diff=python
 *.md diff=markdown
+
+# --- not part of the source archive --------------------------------------
+# The 2026-11-22 legacy document set is kept in git for history only; it must
+# not inflate `git archive` / release tarballs.
+docs/_legacy_11-22/** export-ignore

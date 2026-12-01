@@ -299,7 +299,12 @@ typedef signed long long   s64;
 #define RV_ZIP_BLOCKS      32U           /* 规格 §4.1：B = 32 块 */
 #define RV_ZIP_BLOCK_LEN   32U           /* 每块 32 个残差 */
 #define RV_ZIP_W_MAX       14U           /* 单块残差位宽上限（规格 §4.3） */
+/* v1.0.0：**可被 -D 覆盖**（build_fw.ps1 可能注入 =0 做"没有 W7 软核"的构建）；
+ * 缺省 1 = 整条 W7 路径编进镜像。用 #ifndef 而不是直接 #define，否则 -D 会被
+ * 头文件里的重定义盖掉（-Wmacro-redefined / MSVC C4005）。 */
+#ifndef SCOPE_RVZIP_EN
 #define SCOPE_RVZIP_EN     1             /* 编译开关：0 = 整条 W7 路径不编进镜像 */
+#endif
 
 /* idx32 RV_RES_ST 的位（规格 §2） */
 #define RV_RES_ST_TAP_READY 0x1U   /* 冻结缓冲里有一整帧等软核压 */
@@ -735,11 +740,13 @@ typedef signed long long   s64;
  *    VER 必须把这三个**配对**打出来，别只打 fw —— 11-22 出过"程序/位流/xdc
  *    不是同一批"的糊涂账（症状是寄存器行为对不上文档）。
  * -------------------------------------------------------------------------- */
+/* v1.0.0：三个版本串都改成 **#ifndef 可覆盖**（build_fw.ps1 用 -DSCOPE_FW_VER=… 注入
+ * 交付版本；缺省值就是本次交付的 1.0.0 / core_w5ai / v1）。 */
 #ifndef SCOPE_FW_VER
-#define SCOPE_FW_VER "0.1.1"
+#define SCOPE_FW_VER "1.0.0"
 #endif
 #ifndef SCOPE_BIT_TAG
-#define SCOPE_BIT_TAG "b0"
+#define SCOPE_BIT_TAG "core_w5ai"
 #endif
 #ifndef SCOPE_XDC_VER
 #define SCOPE_XDC_VER "v1"

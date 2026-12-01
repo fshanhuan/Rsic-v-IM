@@ -79,6 +79,7 @@ from jtag_shell import (  # noqa: E402  - 必须在 sys.path 调整之后
     build_tcl,
     mb_from_banner,
     mb_from_capture,
+    resolve_baud,
 )
 
 REPO_ROOT = os.path.dirname(TOOLS_DIR)
@@ -346,9 +347,12 @@ def main(argv=None):
         description="经 JTAG 邮箱跑一轮命令并录成 accept.py --transport raw 能吃的抓包"
                     "（不重烧、不停核；小节标记由本工具在主机侧合成）")
     parser.add_argument("--port", default=DEFAULT_PORT, help="串口，回复字节从这里来（默认 %(default)s）")
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD,
-                        help="串口波特率（默认 %(default)s）。固件 SCOPE_UART_FAST_BAUD=1 "
-                             "时是 3456000，=2 时是 1600000；主机必须同步，否则回包全是乱码")
+    parser.add_argument("--baud", type=int, default=None,
+                        help="串口波特率：缺省 115200；固件 SCOPE_UART_FAST_BAUD 的档 1 与档 2 "
+                             "现在都是 1843200（档 1 是档 2 的废弃别名，原 3.456 M 在 CD≥6 下不可达）。"
+                             "快档用 --fast 或 --baud 1843200；显式 --baud 优先")
+    parser.add_argument("--fast", action="store_true",
+                        help="= --baud 1843200（缺省仍是 115200）")
     parser.add_argument("--cmds", required=True,
                         help="逗号分隔的命令，顺序原样执行，例如 \"VER,STAT\"")
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR,
@@ -371,6 +375,7 @@ def main(argv=None):
     parser.add_argument("--quiet", action="store_true",
                         help="不附回包首行/下一步提示（逐条的字节数与 # ERR 摘要照旧）")
     args = parser.parse_args(argv)
+    args.baud = resolve_baud(args)
 
     cmds = parse_cmds(args.cmds)
     if not cmds:

@@ -14,9 +14,12 @@
      crc16: CCITT-FALSE, init=0xFFFF, poly=0x1021, 覆盖 ver..payload 末尾
   4. 二进制档新两档（v3.3 / W1 链路，docs/协议_v1.md §3.5/§3.6）：
         FMT 2  flags.bit3=1  payload = ceil(12*ns/8) 字节，12 bit **LSB-first** 打包
-        FMT 3  flags.bit4=1  payload = RVZ 压缩流（4*len 字节，长度自带；版本字节
-               区分 v1（32 样本块）与 v2（16 样本块 + 逃逸））
-        两档的 ns 字段都仍是**样本数**（1024），CRC16 的位置随 payload 长度移动。
+        FMT 3  flags.bit4=1  payload = RVZ 压缩流（4*len 字节，长度自带；版本字节 b2
+               区分 v1（52 5A 01 20，32 样本块 × 32 块）与 v2（52 5A 02 40，16 样本块 × 64 块
+               + 块内逃逸 24 B 原值））
+        FMT 5  flags.bit3=1 **且** bit5=1  payload 与 FMT 2 逐位相同（12 bit 打包），
+               只是 bit5 标明"这 1024 点是 256 相位步重建的 ETS 视图"（encoding="pack12-ets"）
+        三档的 ns 字段都仍是**样本数**（1024），CRC16 的位置随 payload 长度移动。
 
 本模块不 import Qt、不打开串口、不碰文件系统；被 scope_serial.py / board_flash.py 共用。
 自测：`python tools/protocol.py`（返回码 0/1）。
@@ -47,6 +50,7 @@ FLAG_TRIG = 0x02      # bit1 触发帧
 FLAG_OVF = 0x04       # bit2 溢出
 FLAG_PACK12 = 0x08    # bit3 FMT 2：payload 是 12 bit LSB-first 打包
 FLAG_RVZ = 0x10       # bit4 FMT 3：payload 是 RVZ 压缩流（v1 或 v2，看流头版本字节）
+FLAG_ETS = 0x20       # bit5 FMT 5：ETS 放大视图（**必须与 bit3 同现**，见 §3.5/§3.8）
 
 # RVZ-v1（规格 §4，三边逐位一致）
 RVZ_MAGIC = b"RZ"     # 0x52 0x5A
@@ -586,19 +590,26 @@ def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None
     env    : True/False 强制置/清 FLAG_ENV；None 表示由调用方自己给 flags。
     crc    : 给一个错误 CRC 用于造坏帧（自测/故障注入用）；None 表示正确计算。
     encoding: "raw"（FMT 1，LE16，缺省）/ "pack12"（FMT 2）/
-              "rvz"（FMT 3，v2 —— 现在板子发的）/ "rvz1"（FMT 3，v1 兼容旧流）。
+              "rvz"（FMT 3，v2 —— 现在板子发的）/ "rvz1"（FMT 3，v1 兼容旧流）/
+              "pack12-ets"（FMT 5：12 bit 打包 + bit5 ETS，见 §3.8）。
     """
     if encoding in ("rvz", "rvz1"):
         vals = [int(v) & 0x0FFF for v in values]
         ns = len(vals)
         payload = rvz_encode(vals) if encoding == "rvz1" else rvz2_encode(vals)
         flags |= FLAG_RVZ
-        flags &= ~FLAG_ENV
-    elif encoding == "pack12":
+        flags &= ~(FLAG_ENV | FLAG_ETS)
+    elif encoding in ("pack12", "pack12-ets"):
         vals = [int(v) & 0x0FFF for v in values]
         ns = len(vals)
         payload = pack12(vals)
+        # FMT 5 的帧型 = PACK12 **且** ETS（§3.8：bit3 决定"怎么解"，bit5 决定
+        # "这是什么"）。只置 bit5 的帧在 decode_frame 里会被判成坏帧。
         flags |= FLAG_PACK12
+        if encoding == "pack12-ets":
+            flags |= FLAG_ETS
+        else:
+            flags &= ~FLAG_ETS
         flags &= ~FLAG_ENV
     else:
         vals = [int(v) & 0xFFFF for v in values]
@@ -622,7 +633,13 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     返回 (frame_dict, consumed_bytes)。数据不足抛 NeedMoreData（调用方保留缓冲区），
     坏帧抛 BadSOF / BadLength / BadCRC / RvzError（调用方计数并重同步）。
     frame_dict 里 values 已经是**解码后的 12 位样本**：FMT 1/ENV 是 LE16 直接读，
-    FMT 2 是 12 bit 解包，FMT 3 是 RVZ 解压（1024 点）。
+    FMT 2 是 12 bit 解包，FMT 3 是 RVZ 解压（1024 点，v1/v2 按流头 b2 分派），
+    FMT 5 是 12 bit 解包（`encoding="pack12-ets"`，帧型 = PACK12|ETS）。
+
+    协议 §3.5 的三条坏帧禁令在这里落实（都抛 BadLength，是 FrameError 的子类）：
+      · bit5(ETS) 必须与 bit3(PACK12) 同现（只置 bit5 ⇒ 长度无法确定）；
+      · bit3(PACK12) 与 bit4(RVZ) 互斥；
+      · 三位都不得与 bit0(ENV) 同现（包络帧永远是 LE16）。
     """
     view = memoryview(buf)
     avail = len(view) - offset
@@ -644,15 +661,26 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     is_env = bool(flags & FLAG_ENV)
     is_pack12 = bool(flags & FLAG_PACK12)
     is_rvz = bool(flags & FLAG_RVZ)
-    if is_env and (is_pack12 or is_rvz):
+    is_ets = bool(flags & FLAG_ETS)
+    # ---- 协议 §3.5 的三条坏帧禁令（缺一即错，一律抛 FrameError）------------
+    #   ① bit5(ETS) 只许与 bit3(PACK12) 同现：只置 bit5 的帧长度无法确定；
+    #   ② bit3 与 bit4 互斥：同时置位时"按 12 bit 解"与"按压缩流解"冲突；
+    #   ③ 三位（PACK12/RVZ/ETS）都不许与 bit0(ENV) 同现：包络帧永远是 LE16。
+    # 违规就是坏帧（丢帧 + 计数 + 重同步），**不要挑一个信** —— 那会把 CRC 位置算错。
+    if is_ets and not is_pack12:
+        raise BadLength("ETS(bit5) 必须与 PACK12(bit3) 同现 (flags=0x%02X)" % flags)
+    if is_pack12 and is_rvz:
+        raise BadLength("PACK12(bit3) 与 RVZ(bit4) 互斥 (flags=0x%02X)" % flags)
+    if is_env and (is_pack12 or is_rvz or is_ets):
         # 包络帧永远是 LE16（协议 §3.2/§3.5）：帧型位与 bit0 同时出现就是坏帧。
-        raise BadLength("ENV 与 PACK12/RVZ 互斥 (flags=0x%02X)" % flags)
+        raise BadLength("ENV 与 PACK12/RVZ/ETS 互斥 (flags=0x%02X)" % flags)
     if is_rvz:
         if ns != RVZ_NS:
             raise BadLength("RVZ 帧的 ns 必须是 %d，实际 %d" % (RVZ_NS, ns))
         # 长度自描述：解析 8 字节头 + 每个块的头才知道 CRC16 在哪（v1/v2 都在流里）。
         plen = rvz_payload_size(view, offset + HDR_LEN)
     elif is_pack12:
+        # FMT 2 与 FMT 5 的长度规则相同（§3.5 第 1 条：bit5 不新增长度规则）。
         plen = (ns * 12 + 7) // 8
     else:
         plen = ns * 2
@@ -672,7 +700,8 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
         encoding = "rvz"
     elif is_pack12:
         values = unpack12(payload, ns)
-        encoding = "pack12"
+        # FMT 5 = PACK12|ETS：字节流与 FMT 2 逐位相同，只有"这是什么"不同（§3.8）。
+        encoding = "pack12-ets" if is_ets else "pack12"
     else:
         values = list(struct.unpack("<%dH" % ns, payload)) if ns else ()
         encoding = "env" if is_env else "raw"
@@ -693,6 +722,7 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
         "is_overflow": bool(flags & FLAG_OVF),
         "is_pack12": is_pack12,
         "is_rvz": is_rvz,
+        "is_ets": is_ets,
     }, total
 
 
@@ -1342,6 +1372,59 @@ def _selftest():
     dec.feed(bytes(clash_body))
     check("ENV+PACK12 同时置位 -> 坏帧", dec.bad_frames >= 1,
           "bad_frames=%d" % dec.bad_frames)
+
+    # ------------------------------------------------------------------
+    # FMT 5（ETS 放大视图，协议 §3.8）：帧型 = PACK12|ETS（flags 0x28）
+    #   bit3 决定"怎么解"（12 bit 打包，长度规则与 FMT 2 完全相同），
+    #   bit5 决定"这是什么"（256 相位步重建出来的视图）。
+    # ------------------------------------------------------------------
+    f5 = encode_frame(samples, seq=31, encoding="pack12-ets")
+    fr5, used5 = decode_frame(f5)
+    check("FMT5 帧 flags = 0x28（PACK12|ETS）",
+          (fr5["flags"] & 0xFF) == (FLAG_PACK12 | FLAG_ETS) == 0x28,
+          "flags=0x%02X" % fr5["flags"])
+    check("FMT5 帧解码（1549 B 整帧 / 1536 B payload / 1024 点）",
+          used5 == len(f5) == OVERHEAD + 1536 and fr5["payload_len"] == 1536
+          and fr5["ns"] == RVZ_NS and fr5["values"] == samples,
+          "len=%d used=%d payload=%d" % (len(f5), used5, fr5["payload_len"]))
+    check("FMT5 encoding='pack12-ets' 且 is_ets/is_pack12 都为真",
+          fr5["encoding"] == "pack12-ets" and fr5["is_ets"] and fr5["is_pack12"]
+          and not fr5["is_rvz"] and not fr5["is_env"], fr5["encoding"])
+    check("FMT5 与 FMT2 的 payload 逐字节相同（只是 bit5 不同）",
+          fr5["payload"] == pack12(samples) and len(fr5["payload"]) == 1536)
+
+    # ---- 协议 §3.5 的三条坏帧禁令（bit5-only / bit3|bit4 / 三位与 bit0）----
+    def _mk_flags(flags_val, payload_bytes, ns=RVZ_NS):
+        """按给定 flags 造一帧（CRC 正确），只为测"帧型位冲突判坏帧"。"""
+        body = struct.pack("<B I H B B", FRAME_VER, 1, ns, 0, flags_val) + payload_bytes
+        return SOF + body + struct.pack("<H", crc16_ccitt(body))
+
+    def _must_frame_error(blob):
+        """返回 True 当且仅当 decode_frame 抛 FrameError（含子类）。"""
+        try:
+            decode_frame(blob)
+        except FrameError:
+            return True
+        except Exception:
+            return False
+        return False
+
+    bad_cases = [
+        ("bit5(ETS) 单独出现", 0x20),
+        ("bit3(PACK12) 与 bit4(RVZ) 同置", 0x18),
+        ("bit5 与 bit0(ENV) 同置", 0x21),
+        ("bit3 与 bit0(ENV) 同置", 0x09),
+    ]
+    for _tag, _flags in bad_cases:
+        # bit5-only 时长度规则不成立；这里给 1536 B（按 PACK12 算的长度）当 payload，
+        # 冲突判定必须在**算长度之前**发生 —— 所以无论 payload 多长都该抛。
+        _blob = _mk_flags(_flags, pack12(samples))
+        _direct = _must_frame_error(_blob)
+        _dec = StreamDecoder()
+        _dec.feed(_blob)
+        check("坏帧禁令：%s -> FrameError 且计入坏帧" % _tag,
+              _direct and _dec.bad_frames >= 1,
+              "direct=%s bad_frames=%d" % (_direct, _dec.bad_frames))
 
     print("-" * 66)
     if fails:

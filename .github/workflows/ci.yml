@@ -441,6 +441,30 @@ jobs:
           }
           Write-Host "$tb OK: $line"
 
+      # One gate for the whole offline surface: it re-runs the python selftests,
+      # every committed accept.py replay, the testbenches, the nettype check and
+      # the generated-file drift check in ONE process.  SKIP is allowed (no Qt /
+      # pyqtgraph, no arm-none-eabi-gcc on the runner); FAIL is not.  The pass
+      # judgement is the summary line -- never the check count, which legitimately
+      # grew from 33 to 34 when the P6 gen_drift item was added.
+      - name: "gate: scripts/offline_gate.ps1"
+        if: hashFiles('scripts/offline_gate.ps1') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $out = pwsh -NoProfile -File scripts\offline_gate.ps1 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          $flat = ($out | ForEach-Object { "$_" }) -join "`n"
+          if ($flat -notmatch 'offline_gate: PASS') {
+            Write-Host "::error::offline_gate.ps1 did not print 'offline_gate: PASS' -- at least one check FAILed (SKIP is allowed, FAIL is not)."
+            exit 1
+          }
+          if ($rc -ne 0) {
+            throw "offline_gate.ps1 printed 'offline_gate: PASS' but exited $rc -- the summary and the exit code disagree"
+          }
+          Write-Host 'offline_gate: PASS (SKIPs allowed, zero FAIL)'
+
       # The summary is the audit trail: every gate either RAN or is reported as
       # an explicit SKIP with the missing files. A gate can never just vanish.
       - name: Summary
@@ -467,6 +491,7 @@ jobs:
             'tb_trig_gate'                                = @('sim/tb_trig_gate.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv', 'board/trigger_unit.sv')
             'tb_rec_mmio_cap'                             = @('sim/tb_rec_mmio_cap.sv', 'sim/acq_stub.sv', 'board/rec_mmio.sv', 'board/axil_slave.sv')
             'tb_rv_prog'                                  = @('sim/tb_rv_prog.sv', 'board/rv_bridge.sv', 'prog.hex')
+            'scripts/offline_gate.ps1'                    = @('scripts/offline_gate.ps1')
           }
 
           $lines = @('### CI gates', '')

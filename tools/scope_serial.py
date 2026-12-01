@@ -61,6 +61,20 @@ FS_HW = protocol.FS_HW          # 115740 Hz = fclk/312（H1，写死带注释）
 FCLK = protocol.FCLK            # 36,111,110 Hz（H1 名义值；真板实测 36,324,338）
 FS_DIV = 312                    # fs = fclk/312（4×3×26，SPEC H1）；导出注释里反推 fclk 用
 
+# 波特率口径（与 tools/jtag_shell.py 同一套）：缺省 115200；快档只有 1,843,200 一个
+# 实测可达的速率，固件把 SCOPE_UART_FAST_BAUD 的档 1（原 3.456 M）当档 2 的废弃别名。
+DEFAULT_BAUD = 115200
+FAST_BAUD = 1843200
+
+
+def resolve_baud(args):
+    """`--fast` / `--baud` 归一：显式 `--baud` 优先，其次 `--fast`，否则缺省 115200。"""
+    explicit = getattr(args, "baud", None)
+    if explicit is not None:
+        return int(explicit)
+    return FAST_BAUD if getattr(args, "fast", False) else DEFAULT_BAUD
+
+
 SHAPES = ("sine", "triangle", "square", "noise")
 
 # ---- Y 轴自动缩放参数（缺陷 1） ---------------------------------------------
@@ -329,7 +343,7 @@ def make_source(args):
                          period=args.period, trigger=not args.no_trigger,
                          fs=args.fs)
     if args.port:
-        src = SerialSource(args.port, args.baud)
+        src = SerialSource(args.port, resolve_baud(args))
         src.open()
         return src
     raise SystemExit("需要 --sim 或 --port COM13（--help 看用法）")
@@ -2668,9 +2682,12 @@ def parse_args(argv=None):
     src.add_argument("--sim", action="store_true", help="用内置伪造帧源（无板演示）")
     src.add_argument("--port", default=None, metavar="COMn",
                      help="真串口，例如 COM13")
-    src.add_argument("--baud", type=int, default=115200,
-                     help="串口波特率（默认 %(default)s）；固件 SCOPE_UART_FAST_BAUD=1 时是 "
-                          "3456000，=2 时是 1600000")
+    src.add_argument("--baud", type=int, default=None,
+                     help="串口波特率：缺省 115200；固件 SCOPE_UART_FAST_BAUD 的档 1 与档 2 "
+                          "现在都是 1843200（档 1 是档 2 的废弃别名，原 3.456 M 在 CD≥6 下不可达）。"
+                          "快档用 --fast 或 --baud 1843200；显式 --baud 优先")
+    src.add_argument("--fast", action="store_true",
+                     help="= --baud 1843200（缺省仍是 115200）")
     src.add_argument("--sim-format", choices=("bin", "csv"), default="bin",
                      help="仿真源发二进制帧还是 CSV 帧（默认 bin）")
     src.add_argument("--shape", choices=SHAPES, default="triangle")

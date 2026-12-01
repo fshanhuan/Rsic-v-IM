@@ -188,3 +188,42 @@ set_property -dict {PACKAGE_PIN B15 IOSTANDARD LVCMOS33} [get_ports Vaux2_0_v_n]
 #   `[Synth 8-11365] named port connection 'vauxp11' does not exist`。
 #   改成 `CONFIG.SINGLE_CHANNEL_SELECTION {VAUXP11_VAUXN11}`（`fpga/build_min.tcl` 里已固化）
 #   之后，`soc_min_xadc_0_0.v` 里才出现 `input vauxp11;` / `input vauxn11;`。
+
+# =============================================================================
+# R11（v1.0.0）：13 根 DAC 脚 + pl_uart_tx 的 I/O 时序 —— 显式 set_false_path
+# -----------------------------------------------------------------------------
+# 症状（真板前的实现阶段）：这 14 根输出脚没有**任何** I/O 时序约束，Vivado 报
+#   [TIMING-18] "no input/output delay / no clock relationship"（同一组脚 8 条）。
+#   它的意思不是"漏了一条约束"，而是"工具不知道这根脚要在多久之内稳定"。
+#   ⇒ 对准静态（quasi-static）输出，正确的回答是"**这条路径不该参与时序分析**"，
+#     也就是 set_false_path；而不是编一个 set_output_delay 去假装有时序关系。
+#
+# 为什么 false path 对（逐条，别改成 set_output_delay）：
+#   · dac_cs_n / dac_wr1_n / dac_wr2_n / dac_xfer_n / dac_ile / dac_d[7:0]
+#     （13 根）：DAC0832 是**准静态写**器件 —— board/dac0832.sv 在 `wr` 那一拍
+#     把字节锁进 dac_d，然后只翻 CS#/WR1#/WR2#/XFER#。它的建立/保持窗口是
+#     **100 ns 级**（数据手册 tDS/tDH ≈ 100 ns，WR 脉宽 tWR ≈ 500 ns），
+#     而本工程一个采样节拍 = 312 拍 × 27.5 ns ≈ 8.6 µs ⇒ 慢 3 个数量级。
+#     这根线上根本没有"相对某个时钟沿多少 ns 稳定"的概念。
+#   · pl_uart_tx（1 根）：PS UART0 的 EMIO 输出，115200 波特 ⇒ 一位 8.68 µs；
+#     1.84 Mbaud ⇒ 一位 543 ns —— 都远大于 27.5 ns 的时钟周期。UART 是**异步**
+#     串行线，接收端（板上 CP2103 桥）按自己的波特率、16× 过采样去采样，
+#     与 PL 时钟没有任何相位关系可约束（真去约束反而是错的：会把 fclk 的抖动
+#     硬塞进一条串行位流里）。
+#   ⇒ 这 14 根脚的正确约束 = 不参与时序分析。
+#
+# ★ 故意**不**写 `-from [get_clocks clk_fpga_0]`：
+#   1) XDC 在**综合阶段**就会被读，那一刻 PS7 生成的 clk_fpga_0 还不存在
+#      （它随 BD/IP 的约束一起注入）⇒ `-from` 取到空列表，整条 set_false_path
+#      会被静默丢掉，本段等于没写（同一个坑见本文件 §2.7 第 7 条：解析期的
+#      存在性保护会把约束跳过）；
+#   2) 本约束的语义本来就与源时钟无关（准静态 = 哪个时钟来都无所谓），
+#      只写 `-to` 正是它的意思。
+# ★ 也不要给这三条加存在性保护（`if {[llength [get_ports -quiet ...]]}`）：
+#   同样的理由，解析阶段端口还没 elaborate 出来，保护会把约束跳过。
+# ★ 本文件只在 `-srcset core` 里生效（build_min.tcl §4.3），而那 14 根脚只在
+#   core 的 BD 里导出（§5.6c / §5.6d）⇒ 这里不会出现"端口不存在"的情况。
+# =============================================================================
+set_false_path -to [get_ports {dac_cs_n dac_wr1_n dac_wr2_n dac_xfer_n dac_ile}]  ;# DAC0832 控制脚：准静态写，WR 脉宽 ~500 ns >> 27.5 ns 时钟周期
+set_false_path -to [get_ports {dac_d[*]}]                                        ;# DAC 数据 D7..D0：同一次准静态写，建立/保持 ~100 ns，无时钟沿关系
+set_false_path -to [get_ports pl_uart_tx]                                        ;# PL UART TX：异步串行，一位 >= 543 ns，接收端自己 16x 过采样

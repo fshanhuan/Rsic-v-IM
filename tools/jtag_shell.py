@@ -53,6 +53,19 @@ import time
 DEFAULT_XSDB = r"D:\vivado\2025.2\Vivado\bin\xsdb.bat"
 DEFAULT_PORT = "COM13"
 DEFAULT_BAUD = 115200
+# 快档：**唯一实测可达**的速率（SCOPE_UART_FAST_BAUD=2 的 CD=6/BAUDGEN=8）。
+# 档 1（原计划的 3.456 Mbaud）要 CD=5，而本板 CD 不能小于 6 ⇒ 算术不可达，
+# 固件现在把档 1 当档 2 的**废弃别名**：两档都是 1,843,200。
+FAST_BAUD = 1843200
+
+
+def resolve_baud(args):
+    """`--fast` / `--baud` 归一：显式 `--baud` 优先，其次 `--fast`，否则缺省 115200。"""
+    explicit = getattr(args, "baud", None)
+    if explicit is not None:
+        return int(explicit)
+    return FAST_BAUD if getattr(args, "fast", False) else DEFAULT_BAUD
+
 
 # 回复判定的"静默阈值"：串口上连续这么久没有新字节，就认为这条命令的输出完了。
 # 300 ms 而不是 150：PLCLK/STAT 要连读一串寄存器，首字节可能 200 ms 后才出来，
@@ -312,13 +325,17 @@ def main(argv=None) -> int:
     ap.add_argument("--from-banner", metavar="COM", help="从正在输出的 banner 里取地址")
     ap.add_argument("--banner-timeout", type=float, default=25.0)
     ap.add_argument("--port", default=DEFAULT_PORT)
-    ap.add_argument("--baud", type=int, default=DEFAULT_BAUD,
-                    help="串口波特率（默认 %(default)s）。固件 SCOPE_UART_FAST_BAUD=1 "
-                         "时是 3456000，=2 时是 1600000；主机必须同步，否则回包全是乱码")
+    ap.add_argument("--baud", type=int, default=None,
+                    help="串口波特率：缺省 115200；固件 SCOPE_UART_FAST_BAUD 的档 1 与档 2 "
+                         "现在都是 1843200（档 1 是档 2 的废弃别名，原 3.456 M 在 CD≥6 下不可达）。"
+                         "快档用 --fast 或 --baud 1843200；显式 --baud 优先")
+    ap.add_argument("--fast", action="store_true",
+                    help="= --baud 1843200（缺省仍是 115200）")
     ap.add_argument("--xsdb", default=os.environ.get("XSDB") or DEFAULT_XSDB)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
+    args.baud = resolve_baud(args)
 
     if args.from_capture:
         mb = mb_from_capture(args.from_capture)

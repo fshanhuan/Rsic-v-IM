@@ -25,6 +25,17 @@
  *   "arm 之后**又发生了一次**触发"。同理，软件强制触发（idx65.bit1）由 rec_mmio
  *   打成**一拍脉冲**，边沿检测照样成立。
  *
+ * ★★ R10（v1.0.0）：**arm 那一拍同时清边沿检测器**（`trig_q <= 1'b0`，见下面
+ *   `arm_ev` 分支里的 R10 注释）。修的病：arm 时 `trig`（= fired | 强制）如果还
+ *   高着 —— 具体就是"重新 arm 之前忘了先清 fired"，而 fired 是粘滞位 ——
+ *   旧代码会在 arm 那一拍把 `trig_q` 写成 1，之后 `trig` 一直高、**再也没有
+ *   上升沿** ⇒ `trig_ev` 永不成立 ⇒ 永远不冻结（`done` 卡 0，PS 侧看起来就是
+ *   "arm 了但录不下来"）。arm 清 0 之后，下一拍就能重新看见这次触发，记录照常
+ *   收满 post 后冻结；语义仍然是"arm 之后的第一次触发"。
+ *   ★ 正常路径（先 `TRIG_CTL.clear` / `GCTL.RESET` / RUN 下降沿把 fired 清掉，
+ *     然后再 arm）**逐位不变**：那时 arm 那一拍 `trig=0`，`trig_q <= trig` 与
+ *     `trig_q <= 1'b0` 写的是同一个值。
+ *
  * ★ 溢出语义（pre + post > 131072）：**钳住 post、保留 pre**，并置 `cfg_err`。
  *   为什么是钳 post 而不是报错不采：pre 是"触发前必须留多少"（用户关心的历史），
  *   post 是"触发后还要收多少"（可以让步）；钳完记录区正好是整环 131072 点，
@@ -186,6 +197,16 @@ module deep_mem #(
                 done       <= 1'b0;
                 armed      <= 1'b1;
                 trig_seen  <= 1'b0;
+                /* ★ R10（v1.0.0）：arm 那一拍把**触发边沿检测器**清 0。
+                 *   为什么：`trig` = 顶层的 `trig_fired | 强制`，而 fired 是
+                 *   trigger_unit 的粘滞位（一次触发后一直高）。若 arm 时它还高着，
+                 *   上面那句 `trig_q <= trig` 会把 trig_q 写成 1 ⇒ 之后 trig 一直
+                 *   高、**不会再有上升沿** ⇒ 本模块永远不冻结（done 卡 0）。
+                 *   清 0 之后，下一拍 `trig_ev = trig & ~trig_q` 成立 ⇒ 那次"已经
+                 *   发生过的触发"被当成 arm 之后的那一次照常记账，收满 post 就冻结。
+                 *   ★ 正常路径（先清 fired 再 arm）逐位不变：trig=0 时
+                 *     `trig_q <= trig` 本来就是 0，这两句写的是同一个值。 */
+                trig_q     <= 1'b0;
                 base       <= wptr;
                 trig_ptr_r <= 17'd0;
                 trig_off   <= 17'd0;
