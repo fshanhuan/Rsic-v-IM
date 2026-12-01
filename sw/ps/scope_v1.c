@@ -556,17 +556,32 @@ static void feat10(const u16 *s, u32 n, u32 *f)
 }
 
 /* =============================================================================
- * 2c. W7：RVZ-v1 编解码（**逐位**照 docs/规格_W7软核压缩.md §4/§5）
+ * 2c. W7：RVZ 编解码（**逐位**照 docs/规格_W7软核压缩.md §4/§5/§11）
  * -----------------------------------------------------------------------------
- * 这里只有两样东西：
- *   crc32_le()   CRC-32/ISO-HDLC（反射、poly 0xEDB88320、init/xorout 全 F）；
- *                固件用逐位循环（ARM 667 MHz 不在乎），规格 §5 明说允许。
- *   rvz_decode() RVZ-v1 解压（ARM 用；host 假软核用 rvz_encode() 造流，反方向）。
- * ★ 位打包/字节序**不许自己发明**：8 字节头 + 32 个块（1 字节 w + 4*w 字节
- *   负载，LSB-first）+ 末尾补 0 到 4 字节对齐；字节 k 在字 k/4 的 [8*(k%4)+:8]。
- *   固件与 host 都是小端机器，所以 `u32 数组`的内存字节序 == 规格 §4.2 的字节流，
+ * 这里只有这几样东西：
+ *   crc32_le()      CRC-32/ISO-HDLC（反射、poly 0xEDB88320、init/xorout 全 F）；
+ *                   固件用逐位循环（ARM 667 MHz 不在乎），规格 §5 明说允许。
+ *   rvz_decode()    版本分派：b2==2 → rvz_decode_v2()（现在板子发的），
+ *                   否则 → rvz_decode_v1()（旧镜像/旧软核程序的流，必须继续能解）。
+ *   rvz_decode_v1() RVZ-v1 解压（32 样本块 × 32 块）。
+ *   rvz_decode_v2() RVZ-v2 解压（16 样本块 × 64 块 + 块内逃逸，规格 §11）。
+ * ★ 位打包/字节序**不许自己发明**：
+ *   v1：8 字节头 + 32 个块（1 字节 w + 4*w 字节负载，LSB-first）；
+ *   v2：8 字节头 + 64 个块（1 字节块头 + 2*w 或 24 字节负载，LSB-first）；
+ *   两者末尾都补 0 到 4 字节对齐；字节 k 在字 k/4 的 [8*(k%4)+:8]。
+ *   固件与 host 都是小端机器，所以 `u32 数组`的内存字节序 == 规格的字节流，
  *   这也是 rvz_fetch() 敢把 (u8 *)g_rvz_words 直接喂给 CRC 的原因。
+ *
+ * ★ v2 的常量写在**本文件**里而不是 scope_v1.h：头文件是寄存器面契约
+ *   （idx26..33 的形状），块长/位宽上限属于编解码实现，规格 §11 才是它的出处。
  * ========================================================================== */
+#define RVZ2_VERSION    0x02U   /* 流头 b2 */
+#define RVZ2_BLOCKS     64U     /* 块数（1024/16） */
+#define RVZ2_BLOCK_LEN  16U     /* 每块样本数 */
+#define RVZ2_W_MAX      9U      /* 非逃逸块的位宽上限（w > 9 必须逃逸） */
+#define RVZ2_ESC_BITS   12U     /* 逃逸块 = 16 个 12 bit 原值 */
+#define RVZ2_ESC_FLAG   0x80U   /* 块头 bit7 */
+#define RVZ2_ESC_SIZE   24U     /* 16*12/8 字节 */
 #if SCOPE_RVZIP_EN || defined(SCOPE_HOST_TEST)
 static u32 crc32_le(const u8 *p, u32 n)
 {
@@ -599,7 +614,7 @@ static s32 rvz_unzz(u32 r)
  *   -3 块数（b3 != 0x20）           -4 长度（nbytes 不够 / 头里的 N != n）
  *   -5 位宽（某块 w > 14，或该块负载越出 nbytes）
  * 解出来的样本按规格 §4.3 钳 12 位：v[i] = (预测 + d) & 0xFFF。 */
-static int rvz_decode(const u8 *in, u32 nbytes, u16 *out, u32 n)
+static int rvz_decode_v1(const u8 *in, u32 nbytes, u16 *out, u32 n)
 {
     u32 pos, b, j, i, bitpos, w, bit, r, nstream;
     s32 d, prev, prev2, val;
@@ -646,6 +661,84 @@ static int rvz_decode(const u8 *in, u32 nbytes, u16 *out, u32 n)
         pos += 4U * w;
     }
     return 0;
+}
+
+/* RVZ-v2 解压（规格 §11）：16 样本/块、64 块、块头 1 字节
+ *   H = {escape[7], reserved[6:4]=0, nbits[3:0]}
+ *   非逃逸：nbits = w (0..9)，负载 2*w 字节 = 16 个残差 × w 位（LSB-first）
+ *   逃逸  ：nbits = 12，负载 24 字节 = 16 个 12 bit **原值**（不走预测）
+ * 残差/预测定义与 v1 逐位相同（§4.3），所以同一样本的两条流解出来完全一样。
+ * 返回 0 / -1..-5（与 v1 同一套负码；-5 还覆盖"块头保留位非 0 / 非法位宽"）。 */
+static int rvz_decode_v2(const u8 *in, u32 nbytes, u16 *out, u32 n)
+{
+    u32 pos, b, j, i, bitpos, w, bit, r, nstream, esc, wb, need, h;
+    s32 d, prev, prev2, val;
+
+    if ((nbytes < 8U) || (n == 0U)) { return -4; }
+    if ((in[0] != 0x52U) || (in[1] != 0x5AU)) { return -1; }   /* "RZ" */
+    if (in[2] != RVZ2_VERSION) { return -2; }
+    if (in[3] != (u8)RVZ2_BLOCKS) { return -3; }
+    nstream = (u32)in[4] | ((u32)in[5] << 8);                   /* b4..b5 = N 小端 */
+    if (nstream != n) { return -4; }
+
+    pos = 8U;
+    for (b = 0U; b < RVZ2_BLOCKS; b++) {
+        if (pos >= nbytes) { return -4; }
+        h = (u32)in[pos++];
+        if ((h & 0x70U) != 0U) { return -5; }       /* 保留位必须为 0 */
+        esc = ((h & RVZ2_ESC_FLAG) != 0U) ? 1U : 0U;
+        w   = h & 0x0FU;
+        if (esc != 0U) {
+            if (w != RVZ2_ESC_BITS) { return -5; }
+            need = RVZ2_ESC_SIZE;
+        } else {
+            if (w > RVZ2_W_MAX) { return -5; }
+            need = 2U * w;
+        }
+        if ((pos + need) > nbytes) { return -4; }
+        wb = (esc != 0U) ? RVZ2_ESC_BITS : w;
+
+        for (j = 0U; j < RVZ2_BLOCK_LEN; j++) {
+            i = (b * RVZ2_BLOCK_LEN) + j;
+            if (i >= n) { break; }
+            /* 残差/原值 r_j 从 bitpos = j*wb 开始，低位先（与 v1 同一句） */
+            bitpos = j * wb;
+            r = 0U;
+            for (bit = 0U; bit < wb; bit++) {
+                u32 bp = bitpos + bit;
+
+                if ((((u32)in[pos + (bp >> 3)]) >> (bp & 7U)) & 1U) {
+                    r |= (1U << bit);
+                }
+            }
+            if (esc != 0U) {
+                out[i] = (u16)(r & 0xFFFU);        /* 逃逸块：就是原值 */
+            } else if (i == 0U) {
+                out[0] = (u16)(r & 0xFFFU);        /* i==0：r 就是无符号 v[0] */
+            } else if (i == 1U) {
+                d = rvz_unzz(r);
+                out[1] = (u16)(((s32)out[0] + d) & 0xFFF);
+            } else {
+                d    = rvz_unzz(r);
+                prev = (s32)out[i - 1U];
+                prev2 = (s32)out[i - 2U];
+                val  = (2 * prev) - prev2 + d;     /* p = 2*v[i-1] - v[i-2] */
+                out[i] = (u16)(val & 0xFFF);
+            }
+        }
+        pos += need;
+    }
+    return 0;
+}
+
+/* 版本分派（规格 §11.1）：b2 == 2 → v2，其余一律按 v1 走（老流继续能解）。
+ * 放在两个实现之后，rvz_fetch()/host 自测只认这一个入口。 */
+static int rvz_decode(const u8 *in, u32 nbytes, u16 *out, u32 n)
+{
+    if ((nbytes >= 3U) && (in[2] == RVZ2_VERSION)) {
+        return rvz_decode_v2(in, nbytes, out, n);
+    }
+    return rvz_decode_v1(in, nbytes, out, n);
 }
 #endif /* SCOPE_RVZIP_EN || SCOPE_HOST_TEST */
 
@@ -716,6 +809,78 @@ static u32 rvz_encode(const u16 *v, u32 n, u8 *out, u32 cap)
             }
         }
         pos += 4U * w;
+    }
+    while ((pos & 3U) != 0U) {             /* 末尾补 0x00 到 4 字节对齐 */
+        if (pos >= cap) { return 0U; }
+        out[pos++] = 0x00U;
+    }
+    return pos;
+}
+
+/* ---------------------------------------------------------------------------
+ * v2 参考编码器（规格 §11）：host 的假软核用它把"当前帧"压成 v2 流。
+ * 与 sim/gen_rv_zip.py 的 rvz2_encode()、软核程序（prog_zip.hex）三边逐字节一致：
+ *   §11.5 的 5 组向量（name len crc32hex）就是两边各自打出来、互相钉死的锚点。
+ * 只在 SCOPE_HOST_TEST 里编（板子上压流是软核的活）。
+ * ------------------------------------------------------------------------- */
+static u32 rvz2_encode(const u16 *v, u32 n, u8 *out, u32 cap)
+{
+    u32 rs[RVZ2_BLOCK_LEN];
+    u32 pos, b, j, i, w, maxr, r, bit, bitpos, bp, val, base;
+
+    if ((n != RV_ZIP_NS_REQUIRED) || (cap < 8U)) { return 0U; }
+    out[0] = 0x52U;                        /* 'R' */
+    out[1] = 0x5AU;                        /* 'Z' */
+    out[2] = (u8)RVZ2_VERSION;             /* version = 2 */
+    out[3] = (u8)RVZ2_BLOCKS;              /* block count = 0x40 */
+    out[4] = (u8)(n & 0xFFU);              /* N = 1024 小端 */
+    out[5] = (u8)((n >> 8) & 0xFFU);
+    out[6] = 0x00U;                        /* reserved */
+    out[7] = 0x00U;
+    pos = 8U;
+
+    for (b = 0U; b < RVZ2_BLOCKS; b++) {
+        maxr = 0U;
+        for (j = 0U; j < RVZ2_BLOCK_LEN; j++) {
+            i = (b * RVZ2_BLOCK_LEN) + j;
+            r = rvz_residual(v, i);
+            rs[j] = r;
+            if (r > maxr) { maxr = r; }
+        }
+        w = 0U;
+        while ((w < 31U) && (((u32)1U << w) <= maxr)) { w++; }
+
+        if (w > RVZ2_W_MAX) {                            /* 逃逸块（规格 §11.2） */
+            if ((pos + 1U + RVZ2_ESC_SIZE) > cap) { return 0U; }
+            out[pos++] = (u8)(RVZ2_ESC_FLAG | RVZ2_ESC_BITS);
+            for (j = 0U; j < RVZ2_ESC_SIZE; j++) { out[pos + j] = 0x00U; }
+            base = b * RVZ2_BLOCK_LEN;
+            for (j = 0U; j < RVZ2_BLOCK_LEN; j++) {
+                val    = (u32)v[base + j] & 0xFFFU;       /* 原值，不是残差 */
+                bitpos = j * RVZ2_ESC_BITS;
+                for (bit = 0U; bit < RVZ2_ESC_BITS; bit++) {
+                    if (((val >> bit) & 1U) != 0U) {
+                        bp = bitpos + bit;
+                        out[pos + (bp >> 3)] |= (u8)(1U << (bp & 7U));
+                    }
+                }
+            }
+            pos += RVZ2_ESC_SIZE;
+        } else {
+            if ((pos + 1U + (2U * w)) > cap) { return 0U; }
+            out[pos++] = (u8)w;                          /* 块头 = w（bit7=0） */
+            for (j = 0U; j < (2U * w); j++) { out[pos + j] = 0x00U; }
+            for (j = 0U; j < RVZ2_BLOCK_LEN; j++) {
+                bitpos = j * w;
+                for (bit = 0U; bit < w; bit++) {
+                    if (((rs[j] >> bit) & 1U) != 0U) {
+                        bp = bitpos + bit;
+                        out[pos + (bp >> 3)] |= (u8)(1U << (bp & 7U));
+                    }
+                }
+            }
+            pos += 2U * w;
+        }
     }
     while ((pos & 3U) != 0U) {             /* 末尾补 0x00 到 4 字节对齐 */
         if (pos >= cap) { return 0U; }
@@ -948,7 +1113,7 @@ static void host_fifo_fill(u32 n);
  *                     16 位字同口径）；未武装时的弹出（= fifo_flush_stale() 丢掉的陈旧
  *                     样本）一个也不录 —— 这就是"arm 必须在 flush 之后"的可观测效果；
  *   · 冻结          → 第 1024 个**被弹出的**样本落盘那一刻（host_zip_freeze()）；
- *   · 压缩          → rvz_encode()（§2c，照规格 §4 的 C 参考实现）；
+ *   · 压缩          → rvz2_encode()（§2c，照规格 §11 的 C 参考实现；v2 流）；
  *   · 发布          → idx30/31/32 的可见效果（res_done/pub_cnt/res_len/res_crc）。
  * 对 ARM（= 同一份 frame_grab/rvz_fetch 代码）可见的效果与真硬件一致；固件不多一个分支。
  * ★ 老位流：g_host_zip_ver = 0 ⇒ idx33 读 0、整段不动作 ⇒ 固件必须报 rvz=none。
@@ -1028,7 +1193,7 @@ static void host_zip_freeze(void)
         v[i] = (u16)((g_host_tap[i] >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK);
     }
     if (g_host_zip_badcmp != 0U) { v[0] = (u16)((v[0] + 1U) & SCOPE_ADC_MASK); }
-    nbytes = rvz_encode(v, HOST_ZIP_TAP_N, buf, (u32)sizeof(buf));
+    nbytes = rvz2_encode(v, HOST_ZIP_TAP_N, buf, (u32)sizeof(buf));   /* 假软核发 v2 */
     if (nbytes == 0U) { return; }
     crc = crc32_le(buf, nbytes);
     len = nbytes / 4U;
@@ -3863,19 +4028,29 @@ static u32 ets_align_period(u32 inc)
     return (1UL << (32U - v));                   /* v=27..31 ⇒ P = 32..2 */
 }
 
-/* 把"下一个样本序号"挪到与 idx0 同 residue。0 = 成功（或不需要对齐）；-1 = 超时。
+/* 把"下一个样本序号"挪到与 idx0 同 residue，**并把对齐后的序号一起返回**。
+ * 0 = 成功（或不需要对齐）；-1 = 超时。
  * 每轮：取一次 next（FIFO 已空）→ residue 对了就走；不对就等一个样本并把它丢掉。
- * 最多丢 P−1 个（P ≤ 64），加 ETS_IDX_TRIES 的重试预算，坏位流下必定退出。 */
-static int ets_align_start(u32 idx0, u32 p)
+ * 最多丢 P−1 个（P ≤ 64），加 ETS_IDX_TRIES 的重试预算，坏位流下必定退出。
+ *
+ * ★★ v3.11（2026-12-01 夜，真板回归抓到的）：这里**必须**把对齐时的 `nx` 直接交给
+ *   调用方当 `idxk`，**绝不能再调一次 `ets_next_index()`**。原因：`ets_align_start`
+ *   里那次 `ets_next_index` 与"真正弹第一个样本"之间还会来样本；若中间重读一次，
+ *   新到的 1 个样本会让 `nx` 加 1 ⇒ residue 从 0 变 1 ⇒ `(idxk−idx0)·inc` 变成
+ *   ±1/4 周期。真板症状极好认：**相邻 bin 交替跳 ±半周期**（`# ETS` 里
+ *   `period_bins=4 zero≈500 rms≈1270`，实现在修前一次上板就是这样），因为 residue
+ *   在 0/2 之间来回。而"对齐时那个 nx"本身是稳的：之后再来的样本只会排在新样本
+ *   后面，我们弹的第一个仍然是 `nx`（FIFO 是先入先出）。 */
+static int ets_align_start(u32 idx0, u32 p, u32 *out)
 {
     u32 tries;
 
-    if (p <= 1U) { return 0; }
+    if (p <= 1U) { if (out != NULL) { return ets_next_index(out); } return 0; }
     for (tries = 0U; tries < (ETS_ALIGN_PMAX + ETS_IDX_TRIES); tries++) {
         u32 nx = 0U;
 
         if (ets_next_index(&nx) != 0) { return -1; }
-        if (((nx - idx0) % p) == 0U) { return 0; }
+        if (((nx - idx0) % p) == 0U) { if (out != NULL) { *out = nx; } return 0; }
         /* 还没对齐：等来一个样本，弹掉它（等价于把起点往前挪一格） */
         {
             u32 guard = 0U;
@@ -5288,7 +5463,7 @@ static int deep_capture(void)
  *   排空/读序号失败走**已有的** `ok = 0` 分支（`504 ets_timeout`），不新增错误码。
  *
  * 收尾：`# ETS phases=256 span=4 samples period_bins=<n> rms=<m> zero=<z> awg=<0|1>
- *                step=<s> delta=<d> dN=<n> nlast=<k>`
+ *                step=<s> delta=<d> p=<p> dN=<n> drop=<x> nlast=<k>`
  *   phases      实际扫过的相位步数（诚实报；将来若降级会变小）
  *   span        视图覆盖的采样间隔数（4；` samples` 是它的单位后缀，不是 key=value）
  *   period_bins 过零点估出的周期（单位 bin；0 = 数不出一个完整周期）
@@ -5298,15 +5473,31 @@ static int deep_capture(void)
  *   step        v3.8：每步的相位增量（= inc/256；AWG 29106 时 4194304）
  *   delta       v3.8：**标称**的一帧增量（= step − 1024·inc；v3.9 起只是诊断量）
  *   dN          v3.9：实测的帧推进量 = 最后一帧的 idxk − idx0。不丢样本时 =
- *               1024×(phases−1) = 261120；真板上略大于它，差的就是丢掉的样本数
+ *               1024×(phases−1) = 261120；真板上大于它，差的就是非帧内样本（见 drop）
+ *   drop        v3.10：**非帧内样本量** = dN − 1024×(phases−1)。dN 是 ADC_CNT 之差，
+ *               而 ADC_CNT 在 cap_now 每拍 +1（FIFO 满/块门控/触发都不影响，
+ *               board/xadc_sampler.sv:585）⇒ 帧边界上排空/对齐/溢出丢的样本全在 dN 里。
+ *               宿主假硬件不丢样本 ⇒ drop=0；真板 AWG 29106 那档 = 6120。
  *   nlast       最后一帧 frame_grab 拿到的样本数（1024 = 帧是满的）
+ *
+ * ★★ v3.10：帧间样本账目（只记账，**不改**扫描 —— period_bins=1024/zero=2 已验证）
+ *   dN = 1024×(phases−1) + Σgap, gap_k = 排空 + 对齐 + 溢出；真板 267240 = 261120 + 6120,
+ *   6120 = 24×255（core_w5ai / AWG 29106 200 128 tri，连跑三次逐位相同）。
+ *     · 溢出 (c) = 0：扫描期间 FIFO 从空开始、按转换节拍"等一个弹一个"，帧间只攒 ~24 个
+ *       ⇒ full/wr_ovf 一次都不成立。反证：溢出丢的样本照样计进 ADC_CNT（xadc_sampler.sv:585），
+ *       每个边界至少多 1024 个转换 ⇒ dN ≥ 522240 ≫ 267240。
+ *     · 排空 (a) = 21–24 个/帧（5355…6120）：帧间开销 ≈0.2 ms（取 4 bin + 喂狗 + tick +
+ *       排空 ~20 个的 MMIO）× 116.4 kSa/s；v3.8 实测 20 个/帧、dN=266220
+ *       （docs/上板记录_v1.md §17.5），v3.9 补的 4 个 = 排空时新到的 + 对齐。
+ *     · 对齐 (b) = 0–3 个/帧（≤765）：ets_align_start 把 residue 凑成 p=4 的倍数，
+ *       于是 (a)+(b) 被量化成恒定 24 ⇒ 267240 三次逐位相同（溢出 0）。
  * ========================================================================== */
 static u32 isqrt_u64(u64 v);       /* 定义在 §11.11 的 FFT 段；这里先声明 */
 
 static int ets_capture(void)
 {
     u32 k, i, n, phases, t0, rms, zc, period_bins, mn, mx, mid, ok, step, delta;
-    u32 inc, idx0, idxk, dN, align_p;
+    u32 inc, idx0, idxk, dN, drop, align_p;
     u64 sum2;
     u8  flags = (u8)SCOPE_FLAG_ETS;
 
@@ -5370,9 +5561,9 @@ static int ets_capture(void)
             /* 上一帧刚取完 ⇒ 这一帧的起点必须重新量（每帧正好 1024 个不成立），
              * 然后**对齐 residue** —— 见 ets_align_start 的头注释：推进量不是 P 的
              * 倍数时补偿量会变成 ±1/P 个周期的台阶（本板 P=4 ⇒ ±256 bin）。 */
-            if (ets_fifo_empty() != 0)                 { ok = 0U; break; }
-            if (ets_align_start(idx0, align_p) != 0)   { ok = 0U; break; }
-            if (ets_next_index(&idxk) != 0)            { ok = 0U; break; }
+            if (ets_fifo_empty() != 0)                      { ok = 0U; break; }
+            /* ★ v3.11：对齐把序号一起带回来，**不要再重读**（重读会让 residue 翻掉） */
+            if (ets_align_start(idx0, align_p, &idxk) != 0)  { ok = 0U; break; }
         } else {
             idxk = idx0;              /* 第 0 帧就是原点：off_0 = 0 */
         }
@@ -5474,10 +5665,10 @@ static int ets_capture(void)
     uart_puts(" delta=");
     uart_put_u32(delta);
     /* ★ v3.9：`dN` = 最后一帧的 idxk − idx0 = "第 255 帧的首样本比第 0 帧晚了多少个
-     * 采样"。不丢样本时它正好 = 1024×(phases−1) = 261120；真板上**略大于**它，
-     * 差值就是这 255 个帧边界上被 FIFO 满丢掉的样本数（丢的样本照样计进 ADC_CNT）。
+     * 采样"。不丢样本时它正好 = 1024×(phases−1) = 261120；真板上大于它，差值就是
+     * 这 255 个帧边界上的**非帧内样本**（见下面的 `drop=`：排空 + 对齐 + 溢出）。
      * 诊断口径：dN < 261120 说明帧起点退化了（排空/读序号有问题）；dN 远大于 261120
-     * 说明丢样本很多（帧间开销太长 / FIFO 太小），而对齐本身仍然是对的。 */
+     * 说明帧间开销很长（每个边界 ~24 个转换 ≈ 0.2 ms），而对齐本身仍然是对的。 */
     /* ★ v3.9：`p=` = 本档的 residue 对齐周期（`2^(32−v2(inc))`，`inc=2^30` 时是 4）。
      * 对齐之后 (idxk−idx0) 恒为 p 的倍数 ⇒ 补偿项恒 0 ⇒ 网格只由 `k·step` 决定。
      * `p=1` 表示这一档不需要（或做不到）对齐（inc 是奇数 / p 超过 64）。 */
@@ -5485,6 +5676,13 @@ static int ets_capture(void)
     uart_put_u32(align_p);
     uart_puts(" dN=");
     uart_put_u32(dN);
+    /* ★ v3.10（只追加，位置固定）：账目闭合量 —— `dN` 里"不是帧内那 1024 个"的样本数。
+     * 恒等式（见头注释的帧间账目）：dN == 1024×(phases−1) + drop。
+     * 宿主假硬件不丢样本 ⇒ drop=0；真板 AWG 29106 那档 6120 = 24×255，其中溢出 0，
+     * 其余是 ets_fifo_empty()/ets_align_start() 主动丢掉的（每边界 21–24 + 0–3）。 */
+    drop = dN - (SCOPE_ETS_GRAB * (phases - 1U));
+    uart_puts(" drop=");
+    uart_put_u32(drop);
     /* ★ 诊断字段（W5A 定位用）：最后一帧 frame_grab() 到底给了多少个样本。
      *   =1024 ⇒ 帧是满的，问题在别处（比如 idx71 没落到 DDS）；
      *   <1024 ⇒ 帧起点相隔 1024±j，ETS 的 bin 映射必错（fifo_drain 空转超时）。 */
@@ -9554,6 +9752,14 @@ int main(void)
             }
             bad += hcheck("W1 FMT3 payload == softcore RVZ stream (byte for byte)",
                           (wantlen != 0U) && (okpay != 0U));
+            /* 软核的流必须是 v2（规格 §11）：52 5A 02 40。这一条把"板子发的到底是
+             * 哪一版"从推断变成判据 —— ARM 两种都能解，所以只有流头能证明。 */
+            bad += hcheck("W7-v2 softcore stream header = 52 5A 02 40 (ver 2, 64 blocks)",
+                          (wantlen >= 8U)
+                          && (((const u8 *)g_rvz_words)[0] == 0x52U)
+                          && (((const u8 *)g_rvz_words)[1] == 0x5AU)
+                          && (((const u8 *)g_rvz_words)[2] == 0x02U)
+                          && (((const u8 *)g_rvz_words)[3] == 0x40U));
         }
         hsend("STAT");
         bad += hcheck("W1 STAT fmt=3 after a real RVZ frame",
@@ -9603,7 +9809,7 @@ int main(void)
             y[0] = 0U;
             z[0] = 0x00U;                            /* 魔数坏 */
             r1 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
-            z[0] = 0x52U; z[2] = 0x02U;              /* 版本坏 */
+            z[0] = 0x52U; z[2] = 0x03U;              /* 版本坏（0x02 现在是合法 v2） */
             r2 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
             z[2] = 0x01U; z[3] = 0x1FU;              /* 块数坏 */
             r3 = rvz_decode(z, 8U, y, RV_ZIP_NS_REQUIRED);
@@ -9616,15 +9822,104 @@ int main(void)
                           && (r4 == -4) && (r5 == -5));
         }
 
-        /* ---- (4) 规格 §9 的 5 组向量：打印 `name len crc32hex` ----
-         * 格式与 Python（sim/gen_rv_zip.py 落盘的 sim/zip_vectors.txt）**完全一致**：
-         * 空格分隔、len = 字节数、CRC 小写 8 位十六进制。lead 拿两份输出逐行对拆。
+        /* ---- (3b) v2 解码路径（规格 §11）：分派 / 互解 / 逃逸块 / 全零块 / 负码 ----
+         * 假软核现在发的是 v2 流（host_zip_freeze → rvz2_encode），所以上面那些
+         * "rvz=ok" 判据走的已经是 rvz_decode_v2()。这里再把单点边界钉死：
+         *   · 同一批 tri100 样本，v1 流（792 B）与 v2 流（448 B）都解回原值；
+         *   · dc：首块 w=12 ⇒ 逃逸块 H=0x8C、24 B 原值、其余 63 个块头全 0、共 96 B；
+         *   · 全 0：64 个块头全 0（bits=0），8+64 = 72 B；
+         *   · 负码 -1..-5 在 v2 侧逐条成立（含逃逸位宽 != 12、块头保留位 != 0）。 */
+        {
+            u8  vb[2048];
+            u8  z2[16];
+            u16 vv[RV_ZIP_NS_REQUIRED];
+            u16 vd[RV_ZIP_NS_REQUIRED];
+            u16 vd1[RV_ZIP_NS_REQUIRED];
+            u32 i, n1, n2, okc = 1U, okz = 1U;
+            int c1, c2, c3, c4, c5, c6, c7;
+
+            for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                u32 t = i % 100U;
+                u32 h = (t < 50U) ? t : (100U - t);
+
+                vv[i] = (u16)(200U + ((3600U * h) / 50U));
+            }
+            n1 = rvz_encode(vv, RV_ZIP_NS_REQUIRED, vb, (u32)sizeof vb);
+            if ((n1 == 0U) || (rvz_decode(vb, n1, vd1, RV_ZIP_NS_REQUIRED) != 0)) {
+                okc = 0U;
+            }
+            n2 = rvz2_encode(vv, RV_ZIP_NS_REQUIRED, vb, (u32)sizeof vb);
+            if ((n2 == 0U) || (rvz_decode(vb, n2, vd, RV_ZIP_NS_REQUIRED) != 0)) {
+                okc = 0U;
+            }
+            for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                if ((vd[i] != vv[i]) || (vd1[i] != vv[i])) { okc = 0U; }
+            }
+            bad += hcheck("W7-v2 v1/v2 cross: tri100 792 B (v1) / 448 B (v2) both decode back",
+                          (okc != 0U) && (n1 == 792U) && (n2 == 448U));
+
+            for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) { vv[i] = 2048U; }
+            n2 = rvz2_encode(vv, RV_ZIP_NS_REQUIRED, vb, (u32)sizeof vb);
+            if ((n2 != 96U) || (vb[8] != 0x8CU)) { okz = 0U; }
+            for (i = 1U; i < RVZ2_BLOCKS; i++) {         /* 后面 63 个块头 bits=0 */
+                if (vb[32U + i] != 0x00U) { okz = 0U; }
+            }
+            if (rvz_decode(vb, n2, vd, RV_ZIP_NS_REQUIRED) != 0) { okz = 0U; }
+            for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                if (vd[i] != 2048U) { okz = 0U; }
+            }
+            for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) { vv[i] = 0U; }
+            n2 = rvz2_encode(vv, RV_ZIP_NS_REQUIRED, vb, (u32)sizeof vb);
+            if ((n2 != 72U) || (vb[8] != 0x00U)) { okz = 0U; }
+            for (i = 8U; i < 72U; i++) {
+                if (vb[i] != 0x00U) { okz = 0U; }
+            }
+            bad += hcheck("W7-v2 escape block (H=0x8C / 24 B raw / 96 B) + zero block (72 B)",
+                          okz != 0U);
+
+            for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                vv[i] = (u16)((i * 4U) & 0xFFFU);
+            }
+            n2 = rvz2_encode(vv, RV_ZIP_NS_REQUIRED, vb, (u32)sizeof vb);
+            memcpy(z2, vb, 16U); z2[0] = 0x00U;                    /* 魔数 */
+            c1 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            memcpy(z2, vb, 16U); z2[2] = 0x03U;                    /* 版本 */
+            c2 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            memcpy(z2, vb, 16U); z2[3] = 0x20U;                    /* 块数 */
+            c3 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            memcpy(z2, vb, 16U); z2[4] = 0x00U; z2[5] = 0x02U;     /* N=512 */
+            c4 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            memcpy(z2, vb, 16U); z2[8] = 0x0AU;                    /* 非逃逸 w=10 */
+            c5 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            memcpy(z2, vb, 16U); z2[8] = 0x8BU;                    /* 逃逸 w=11 */
+            c6 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            memcpy(z2, vb, 16U); z2[8] = 0x10U;                    /* 块头保留位 */
+            c7 = rvz_decode(z2, n2, vd, RV_ZIP_NS_REQUIRED);
+            bad += hcheck("W7-v2 rvz_decode reports -1..-5 (+escape width, +reserved bits)",
+                          (c1 == -1) && (c2 == -2) && (c3 == -3) && (c4 == -4)
+                          && (c5 == -5) && (c6 == -5) && (c7 == -5));
+        }
+
+        /* ---- (4) 规格 §9（v1）/ §11.5（v2）的 5 组向量：打印 `name len crc32hex` ----
+         * 格式与 Python（sim/gen_rv_zip.py）**完全一致**：空格分隔、len = 字节数、
+         * CRC 小写 8 位十六进制。v1 的 5 行与 sim/zip_vectors.txt 逐行对拆；
+         * v2 的 5 行（前缀 `v2-`）与 gen_rv_zip.py --selftest 打出来的那 5 行对拆，
+         * 而且这里把 len+CRC32 直接钉成常量 —— 软核程序（prog_zip.hex）在
+         * tb_rv_zip_prog 里逐字比对过 Python，所以这条判据同时钉住了三边。
          * 同时自己做一遍 encode→decode 往返：C 侧自洽，Python 侧只要字节一致就等价。 */
         {
             u8  vb[2048];
+            u8  vb2[2048];
             u16 vv[RV_ZIP_NS_REQUIRED];
             u16 vd[RV_ZIP_NS_REQUIRED];
-            u32 k, i, nb, cc, s, ok5 = 1U;
+            u32 k, i, nb, cc, nb2, cc2, s, ok5 = 1U, ok5b = 1U;
+            static const u32 v2_want_len[5] = {
+                80U, 112U, 448U, 1608U, 96U
+            };
+            static const u32 v2_want_crc[5] = {
+                0xFEDAC5EBUL, 0x9E4289BAUL, 0x146B7B0DUL, 0x45EF8D4CUL,
+                0xEBB0CFC4UL
+            };
 
             for (k = 0U; k < 5U; k++) {
                 switch (k) {
@@ -9668,9 +9963,22 @@ int main(void)
                         if (vd[i] != vv[i]) { ok5 = 0U; }
                     }
                 }
+                nb2 = rvz2_encode(vv, RV_ZIP_NS_REQUIRED, vb2, (u32)sizeof vb2);
+                cc2 = crc32_le(vb2, nb2);
+                printf("v2-%s %u %08x\n", vec_name[k], (unsigned)nb2, (unsigned)cc2);
+                if ((nb2 != v2_want_len[k]) || (cc2 != v2_want_crc[k])
+                    || (rvz_decode(vb2, nb2, vd, RV_ZIP_NS_REQUIRED) != 0)) {
+                    ok5b = 0U;
+                } else {
+                    for (i = 0U; i < RV_ZIP_NS_REQUIRED; i++) {
+                        if (vd[i] != vv[i]) { ok5b = 0U; }
+                    }
+                }
             }
             bad += hcheck("W7 spec-9 vectors: 5 lines + encode/decode round-trip",
                           ok5 != 0U);
+            bad += hcheck("W7-v2 spec-11.5 vectors: 5 lines match Python (len+CRC32) + round-trip",
+                          ok5b != 0U);
         }
 
         /* ---- (5) NS != 1024：tap 根本不会冻结 ⇒ rvz=skip（规格 §3.2 的前提）---- */
@@ -9830,7 +10138,9 @@ int main(void)
         u32 raw_rms, pub0, wr0, z;
         const u32 pay_bytes = (SCOPE_ETS_BINS * 12U) / 8U;   /* 1536 */
         const u32 frame_bytes = SCOPE_PKT_OVERHEAD + pay_bytes;   /* 1549 */
-        char ets[128];
+        /* ★ v3.10：多了 ` drop=` 字段（最多 6+10 B）⇒ 行缓冲 128→192、尾部上界同步放宽；
+         *   "payload 之后只有短短一行"这条语义不变（192 远小于一帧 1549 B）。 */
+        char ets[192];
         u8  f5 = 0U;
 
         hsend("TRG 0");
@@ -9855,7 +10165,7 @@ int main(void)
         ets[0] = '\0';
         bad += hcheck("W5A CAP+FMT5: 1536 B payload + '# ETS phases=256 span=4' trailer",
                       (g_tx_bytes > frame_bytes)
-                      && (g_tx_bytes < (frame_bytes + 128U))
+                      && (g_tx_bytes < (frame_bytes + 192U))
                       && (hline_after("# ETS phases=", ets, (u32)sizeof ets) != 0)
                       && (strstr(ets, "# ETS phases=256 span=4 samples") != NULL));
         bad += hcheck("W5A FMT5 flags: PACK12|ETS set, ENV/RVZ clear, ns field 1024",
@@ -9901,6 +10211,20 @@ int main(void)
             bad += hcheck("W5A dN = 1024*(phases-1) on the host fake (no drops)",
                           (hfield_in(ets, " dN=", &dn) == 0)
                           && (dn == (SCOPE_ETS_GRAB * (SCOPE_ETS_PHASES - 1U))));
+        }
+        /* ★ v3.10：`drop=` 是"非帧内样本量"，账目必须闭合，且宿主假硬件不丢样本。
+         * 这条把三件事钉在一起（只追加，不改上面那条 dN 判据）：
+         *   ① 收尾行真的带 ` drop=`，位置在 ` dN=` 之后（hfield_in 按名字取，不靠顺序）；
+         *   ② 恒等式 dN == 1024×(phases−1) + drop 在真实的 dN/drop 上成立；
+         *   ③ 假硬件（每帧正好 1024 个转换）⇒ drop 必须是 0，不能把"没记账"藏进去。 */
+        {
+            u32 dn = 0U, dr = 1U;
+
+            bad += hcheck("W5A dN == 1024*(phases-1) + drop, drop=0 on the host fake",
+                          (hfield_in(ets, " dN=", &dn) == 0)
+                          && (hfield_in(ets, " drop=", &dr) == 0)
+                          && (dr == 0U)
+                          && (dn == ((SCOPE_ETS_GRAB * (SCOPE_ETS_PHASES - 1U)) + dr)));
         }
         {
             const u32 probe_k[4] = { 0U, 1U, 127U, SCOPE_ETS_PHASES - 1U };

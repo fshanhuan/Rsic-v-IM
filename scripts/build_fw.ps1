@@ -4,6 +4,16 @@
 #
 #   usage:  powershell -NoProfile -File scripts\build_fw.ps1
 #           powershell -NoProfile -File scripts\build_fw.ps1 -Host
+#           powershell -NoProfile -File scripts\build_fw.ps1 -FastBaud
+#
+#   -FastBaud adds -DSCOPE_UART_FAST_BAUD=2 (CD=6 / BAUDGEN=8) to the compiler
+#   lines, so the console runs at 1,843,200 baud -- the only fast rate measured
+#   on the board (sw\ps\scope_v1.h section 9d).  After flashing such an ELF the
+#   PC side MUST match, otherwise every byte is garbage:
+#       python tools\capture.py --fast ...        (or --baud 1843200)
+#       python tools\scope_serial.py --baud 1843200 ...
+#   Without -FastBaud nothing changes: the macro stays 0 (115200) and the command
+#   lines are exactly the ones used before this switch existed.
 #
 # What it does
 #   Compiles and links (exactly as the bring-up bench script did):
@@ -36,7 +46,11 @@ param(
     # The PowerShell automatic variable $Host is read-only, so the switch is
     # named HostTest and exposed as -Host through this alias.
     [Alias('Host')]
-    [switch] $WithHostTest
+    [switch] $WithHostTest,
+
+    # Fast console lane: puts -DSCOPE_UART_FAST_BAUD=2 on the ARM compiler lines
+    # and on the host cl line (see the usage block above).
+    [switch] $FastBaud
 )
 
 $ErrorActionPreference = 'Continue'
@@ -108,10 +122,19 @@ if (Test-Path -LiteralPath $elf -PathType Leaf) {
 }
 
 $common = @('-mcpu=cortex-a9', '-mfloat-abi=soft', '-marm')
+# -FastBaud adds exactly one -D and nothing else.  $baudDef is empty for the
+# default build, so its command lines (and the ELF they produce) are byte-for-byte
+# the same as before this switch existed.  No -U is needed: the header's default
+# is already SCOPE_UART_FAST_BAUD=0.
+$baudDef = @()
+if ($FastBaud) {
+    $baudDef = @('-DSCOPE_UART_FAST_BAUD=2')
+    Write-Output '[build_fw] baud: FAST (-DSCOPE_UART_FAST_BAUD=2 -> 1843200); the PC side must use --fast or --baud 1843200'
+}
 $ccArgs = @('-std=c99', '-Os', '-g', '-ffreestanding', '-fno-builtin',
             '-fno-common', '-fno-stack-protector', '-ffunction-sections',
             '-fdata-sections', '-Wall', '-Wextra',
-            '-Isw\ps', '-Isw\ps\port') + $common +
+            '-Isw\ps', '-Isw\ps\port') + $common + $baudDef +
           @('-c', 'sw\ps\scope_v1.c', '-o', "$out\scope_v1.o")
 
 Write-Output ('[build_fw] CC   sw\ps\scope_v1.c -> ' + "$out\scope_v1.o")
@@ -130,7 +153,7 @@ if ($ccRc -ne 0) {
 $estArgs = @('-std=c99', '-Os', '-g', '-ffreestanding', '-fno-builtin',
              '-fno-common', '-fno-stack-protector', '-ffunction-sections',
              '-fdata-sections', '-Wall', '-Wextra',
-             '-Isw\ps') + $common +
+             '-Isw\ps') + $common + $baudDef +
            @('-c', 'sw\ps\estim.c', '-o', "$out\estim.o")
 
 Write-Output ('[build_fw] CC   sw\ps\estim.c -> ' + "$out\estim.o")
@@ -256,7 +279,11 @@ if ($WithHostTest) {
         $includeDir = Join-Path $root 'sw\ps'
         $sourceFile = Join-Path $root 'sw\ps\scope_v1.c'
         $estimFile  = Join-Path $root 'sw\ps\estim.c'
-        $clLine = 'cl /nologo /utf-8 /W3 /DSCOPE_HOST_TEST /I"' + $includeDir + '" "' +
+        # Same lane as the ARM build: -FastBaud must reach the host compiler too,
+        # or the host self-test would validate a different baud constant.
+        $hostBaudDef = ''
+        if ($FastBaud) { $hostBaudDef = ' /DSCOPE_UART_FAST_BAUD=2' }
+        $clLine = 'cl /nologo /utf-8 /W3 /DSCOPE_HOST_TEST' + $hostBaudDef + ' /I"' + $includeDir + '" "' +
                   $sourceFile + '" "' + $estimFile + '" /Fe"' + $hostExe +
                   '" /link /OUT:"' + $hostExe + '"'
         # Same command the bench script ran: activate vcvars64, then one cl line.

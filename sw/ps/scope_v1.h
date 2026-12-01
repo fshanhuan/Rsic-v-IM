@@ -929,39 +929,56 @@ typedef signed long long   s64;
 #define SCOPE_UART_CLK_HZ  86400000UL
 
 /* -----------------------------------------------------------------------------
- * 9d. ★ v3.3（W1 链路）：1.6 Mbaud = **编译期开关，默认关**
+ * 9d. ★ v3.3（W1 链路）：快档 = **编译期开关，默认关**（0 = 115200）
  * -----------------------------------------------------------------------------
- * 为什么默认关：1.6 M 是"可选构建"，不是新的缺省。115200 仍是交付口径 ——
- * 夹具、accept.py、现场 PC、老位流全都按 115200 建链；把缺省改掉等于一次性
- * 推翻整条验证链（而且改错一个字节，连 banner 都收不到，看起来像板子坏了）。
+ * 为什么默认关：快档是"可选构建"，不是新的缺省。115200 仍是交付口径 ——
+ *   夹具、accept.py、现场 PC、老位流全都按 115200 建链；把缺省改掉等于一次性
+ *   推翻整条验证链（而且改错一个字节，连 banner 都收不到，看起来像板子坏了）。
  *
- * 数值（两个口共用同一路 86.4 MHz 参考时钟，所以 CD/BAUDGEN 必须共用一套）：
+ * 数值（两个口共用同一路参考时钟，所以 CD/BAUDGEN 必须共用一套）：
  *   baud = CLK / (CD * (BAUDGEN + 1))
- *   115200  : CD=6, BAUDGEN=124  ⇒ 86.4e6 / (6*125)  =   115200   误差 0
- *   1600000 : CD=6, BAUDGEN=8    ⇒ 86.4e6 / (6*9)    =  1600000   误差 0
- *   3456000 : CD=5, BAUDGEN=4    ⇒ 86.4e6 / (5*5)    =  3456000   误差 0
- * ★ 档位取值：0 = 115200（缺省） / **1 = 3.456 Mbaud（"快"档）** / 2 = 1.6 Mbaud（中间档）。
- *   3.456 M 是"快档"的缺省选择（2026-12-01 W6 侦察复核，见 docs/决策_PL_UART命令通道.md §9）：
- *   控制台 COM13 是 FTDI FT2232H（上限 12 Mbaud），单口 3.456 M = 345.6 KB/s；
- *   1.6 M 更像"保守快档"（老一些的 USB-TTL 也能吃），所以留作 2。
- * ★ 快档下 PC 侧**必须同步** `--baud 3456000`（capture/live_capture/
- *   jtag_shell/scope_serial 都有这个参数），否则收到的全是乱码。
- * ★ 每字节 8N1 = 10 bit：115200 ⇒ 86.8 µs / 11.5 KB/s，1.6 M ⇒ 6.25 µs / 160 KB/s，
- *   3.456 M ⇒ 2.89 µs / 345.6 KB/s。理论线路时间见 docs/协议_v1.md §4.5。
+ *
+ *   档位  CD  BAUDGEN   实际 baud   能不能用
+ *   0      6    124       115200    默认档（交付口径）：任何主机/工具都能用
+ *   1      6      8      1843200    废弃别名（= 档 2）：原 3.456 M 那组 CD=5 跑不起来，
+ *                                  现在三宏与档 2 相同，只为旧构建参数不造坏 ELF
+ *   2      6      8      1843200    **唯一实测可用**：真板 28 个候选速率逐一试读，
+ *                                  只有它读出 # VER / # PLCHK / # STAT
+ *
+ * ★ 档 1 是 2026-12-01 白天的"1.6 M"口径：按 86.4 MHz 算 86.4e6/(6×9) 正好
+ *   真板上 CD=6/BAUDGEN=8 的**实测线路速率是 1,843,200**（不是算术上的 1.6 M），
+ *   （= 档 2 的标定值）⇒ 档 1 只留作"算术 vs 实测"的对照，**新代码一律用档 2**。
+ *   档 1/档 2 分频逐位相同，唯一区别是 SCOPE_UART_BAUD 的标定值（它只进 STAT 的
+ *   duty=/gap= 与 banner，不影响链路本身；档 1 的 1.6 M 会让 duty 偏 15%）。
+ * ★ 3.456 M 档**算术上不可达**（原档 1 就是它，已据此改掉）：
+ *   86.4e6 / 3.456e6 = 25 = 5×5 ⇒ 需要 CD=5，而 Cadence UART 要求 CD ≥ 6
+ *   ⇒ 在 CD ≥ 6 的约束下 3.456 M 没有整数格点。
+ * ★ 快档下 PC 侧**必须同步**，否则收到的全是乱码：
+ *     tools/capture.py --fast                 （等价 --baud 1843200；显式 --baud 优先）
+ *     tools/scope_serial.py --baud 1843200
+ *   而且板子里必须是 `scripts/build_fw.ps1 -FastBaud` 编出来的 ELF ——
+ *   那个开关只加一个 -DSCOPE_UART_FAST_BAUD=2，其他编译参数一个不动。
+ * ★ 每字节 8N1 = 10 bit：115200 ⇒ 86.8 µs / 11.5 KB/s；1,843,200 ⇒ 5.4 µs /
+ *   184.3 KB/s（16 倍）。理论线路时间见 docs/协议_v1.md §4.5。
  * ★ duty=/gap= 两个 STAT 字段用的就是 SCOPE_UART_BAUD，所以切档后
  *   它们的百分比/毫秒仍然自洽（换了宏，不是换了公式）。
  * -------------------------------------------------------------------------- */
 #ifndef SCOPE_UART_FAST_BAUD
-#define SCOPE_UART_FAST_BAUD 0    /* 0=115200（交付口径） 1=3.456M（快） 2=1.6M（中） */
+#define SCOPE_UART_FAST_BAUD 0    /* 0=115200（默认） 1=1.6M 名义档（不可靠） 2=1,843,200（唯一实测可用） */
 #endif
 #if (SCOPE_UART_FAST_BAUD < 0) || (SCOPE_UART_FAST_BAUD > 2)
-#error "SCOPE_UART_FAST_BAUD must be 0 (115200), 1 (3456000) or 2 (1600000)"
+#error "SCOPE_UART_FAST_BAUD must be 0 (115200), 1 (1600000, unreliable) or 2 (1843200, measured)"
 #endif
 
 #if SCOPE_UART_FAST_BAUD == 1
-#define SCOPE_UART_CD      5U
-#define SCOPE_UART_BAUDGEN 4U        /* 86.4e6 / (5 * 3.456e6) - 1 = 4 */
-#define SCOPE_UART_BAUD    3456000UL /* 实际线路速率：CLK/(CD*(BAUDGEN+1)) */
+/* 档 1：**已废弃的别名，等同档 2**。原来这里是 CD=5/BAUDGEN=4/3,456,000，而本板
+ *   Cadence UART 要求 CD ≥ 6 ⇒ 那组值从来跑不起来（3.456 M 在 CD≥6 下无整数格点）。
+ *   现在三个宏与档 2 逐位相同，唯一目的是让旧的 `-DSCOPE_UART_FAST_BAUD=1` 构建
+ *   **不至于造出一颗坏 ELF**；`SCOPE_UART_BAUD` 也给成实测值，否则 STAT 的
+ *   duty=/gap= 会偏 15%。**新代码请用档 2。** */
+#define SCOPE_UART_CD      6U
+#define SCOPE_UART_BAUDGEN 8U
+#define SCOPE_UART_BAUD    1843200UL
 #elif SCOPE_UART_FAST_BAUD == 2
 /* ★★ 实测标定（2026-12-01 深夜，真板）：这组值（CD=6, BAUDGEN=8）出来的
  *   **实际线路速率是 1,843,200 baud**，不是注释里按 86.4 MHz 算的 1.6 M。

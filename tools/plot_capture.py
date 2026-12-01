@@ -20,10 +20,21 @@ Output:
     --csv  seq,ns,ch,idx,value,code            (one row per payload word)
     --png  >= 1200 px wide, one panel per frame, caption with min/max/mean
 
+★ FMT 5 = ETS 放大视图（flags bit5 = SCOPE_FLAG_ETS = 0x20，见 scope_v1.h）:
+  `FMT 5` 的 1024 个值不是"一帧采样"，而是 **256 个相位步 × 4 个采样间隔**
+  重建出来的**一个周期**。所以这种帧不按"帧内样本序号"画，而是按 **bin 序号
+  0..1023** 画：横轴整个宽度 = 一个完整周期（AWG 29106 Hz 时 4.000 采样/周期
+  ⇒ 1024 bin）。这类帧交给 `render_ets_png()`：>=1600 px 宽、bin 轴、并把
+  `# ETS` 收尾行的 `period_bins / rms / zero / awg` 打在图上（这几个字段固件
+  只写在文本里，所以从同一份抓包的 `cap_*.txt` 里抠出来）。
+
 usage:
     python tools/plot_capture.py artifacts/logs/cap_20261129_153907.bin \
         --frames 4 --csv artifacts/demo/scope_raw.csv \
         --png artifacts/demo/scope_raw.png
+    # FMT 5 单帧放大视图 + 三连测对比图（同一函数、同一坐标）
+    python tools/plot_capture.py --bin artifacts/logs/cap_20261201_192745.bin \
+        --out docs/图/ets_1024.png --compare-out docs/图/ets_1024_x3.png
     python tools/plot_capture.py --selftest     # offline: no board, no Qt, no PNG
 
 exit codes: 0 ok / 2 bad input (missing, unreadable, not a capture) /
@@ -71,13 +82,23 @@ if _HERE not in sys.path:
 import protocol  # noqa: E402  tools/protocol.py: the one frame decoder (FMT 1/2/3)
 
 TOOL = "plot_capture.py"
-TOOL_VER = "0.2.0"
+TOOL_VER = "0.3.0"
 
 ADC_HEADER_REL = os.path.join("sw", "ps", "scope_v1.h")
 ADC_SHIFT_DEFAULT = 4          # SCOPE_ADC_SHIFT，见 scope_v1.h
 ADC_MASK_DEFAULT = 0x0FFF      # SCOPE_ADC_MASK
 SOF = protocol.SOF
 FRAME_OVERHEAD = protocol.OVERHEAD   # 13 = 11 B 头 + 2 B CRC16（三档共用）
+
+# --- FMT 5 / ETS 放大视图 ----------------------------------------------------
+# scope_v1.h: SCOPE_FLAG_ETS 0x20U / SCOPE_FLAG_PACK12 0x08U，FMT 5 的 payload
+# 就是 1024 点 12 bit 打包（所以 flags 实测 0x28）。protocol.py 只定义了 bit0..4
+# 的 FLAG_*，bit5 是固件侧的帧型标记，这里补一个（有就用 protocol 的，没有用 0x20）。
+FLAG_ETS = getattr(protocol, "FLAG_ETS", 0x20)
+ETS_BINS = 1024                     # 一个完整周期的 bin 数（256 相位步 × 4 采样）
+ETS_SPP = 4                         # samples-per-period，`# ETS` 行的 span=
+ETS_NOTE = ("1024 bin = 4 个采样间隔 = 1 个周期"
+            "（AWG 29106 Hz，4.000 采样/周期）")
 
 # 渲染配色（tab10 前 8 色，白底可读；逐帧循环使用）
 PALETTE = (
@@ -280,7 +301,79 @@ def load_capture(path):
 
 
 # ---------------------------------------------------------------------------
-# 2b. 整段字节 -> 帧（只在这里调用 tools/protocol.py 的 decode_frame）
+# 2b. `# ETS` 收尾行（FMT 5 的 period_bins / rms / zero / awg 只写在文本里）
+# ---------------------------------------------------------------------------
+
+_ETS_LINE_RE = re.compile(r"#\s*ETS\b([^\r\n]*)")
+_ETS_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=-?\d+$")
+
+
+def parse_ets_lines(text):
+    """把一段文本里所有 `# ETS k=v k=v ...` 收尾行解析成 dict 列表。
+
+    `.txt` 是字节流的有损 utf-8 解码，`# ETS` 行往往贴在一条"二进制垃圾 + 收尾行"
+    的长行尾部，所以这里整段正则扫、而不是逐行 startswith。只收
+    `name=<整数>` 形状的 token，前面的垃圾字节自然被丢掉；收尾行原文另存一份在
+    `_raw`（图上的"收尾行原文"就是它，含 `samples` 这种不带 `=` 的词）。
+    """
+    out = []
+    for m in _ETS_LINE_RE.finditer(text):
+        fields = {}
+        for tok in m.group(1).split():
+            if _ETS_TOKEN_RE.match(tok):
+                key, val = tok.split("=", 1)
+                fields[key] = int(val)
+        if not fields:
+            continue
+        fields["_raw"] = ("# ETS" + m.group(1)).rstrip()
+        out.append(fields)
+    return out
+
+
+def read_ets_lines(cap):
+    """从同一份抓包的 `.txt` 里取 `# ETS` 行。返回 (lines, note)。"""
+    if not cap.txt_path:
+        return [], "no sibling .txt: # ETS fields (period_bins/rms/zero/awg) unavailable"
+    try:
+        with open(cap.txt_path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as exc:
+        return [], "cannot read %s: %s" % (os.path.basename(cap.txt_path), exc)
+    lines = parse_ets_lines(text)
+    if not lines:
+        return [], ("no '# ETS' line in %s (firmware >= v3.9 prints it after each "
+                    "FMT 5 CAP)" % os.path.basename(cap.txt_path))
+    return lines, ""
+
+
+ETS_FIELDS = ("period_bins", "rms", "zero", "awg")
+
+
+def ets_field_brief(line):
+    """`# ETS` dict -> 图上那一行 `period_bins=.. rms=.. zero=.. awg=..`。"""
+    if not line:
+        return "period_bins=? rms=? zero=? awg=? (no # ETS line)"
+    return "  ".join("%s=%s" % (k, line.get(k, "?")) for k in ETS_FIELDS)
+
+
+def ets_line_raw(line):
+    """`# ETS` dict -> 收尾行原文形状（优先用 `_raw`，否则按键序重拼）。"""
+    if not line:
+        return ""
+    raw = line.get("_raw")
+    if raw:
+        return raw
+    return "# ETS " + " ".join("%s=%d" % (k, v) for k, v in line.items()
+                               if isinstance(v, int))
+
+
+def is_ets(flags):
+    """帧头 flags 的 bit5 = FMT 5 ETS 重建视图。"""
+    return bool(int(flags) & FLAG_ETS)
+
+
+# ---------------------------------------------------------------------------
+# 2c. 整段字节 -> 帧（只在这里调用 tools/protocol.py 的 decode_frame）
 # ---------------------------------------------------------------------------
 
 def scan_frames(data, max_ns=protocol.MAX_NS_HARD):
@@ -363,6 +456,11 @@ class Series(object):
         # SCOPE_FLAG_ENV = bit0；包络帧的 payload 是 MIN/MAX 交错
         return bool(self.flags & 0x01)
 
+    @property
+    def ets(self):
+        # SCOPE_FLAG_ETS = bit5（FMT 5）：1024 bin = 一个完整周期
+        return is_ets(self.flags)
+
     @classmethod
     def from_values(cls, seq, ns, ch, flags, values, shift=0, mask=ADC_MASK_DEFAULT):
         vals = [int(v) for v in values]
@@ -422,6 +520,22 @@ def flatten(series):
     return out
 
 
+def adjacent_rms(codes):
+    """相邻 bin 差分的 rms（码）——`# ETS` 的 `rms=` 就是这个量的固件口径。
+
+    这是"网格连续不连续"的判据：<2% vpp（vpp~2074 时 <41 码）算收敛。
+    """
+    if len(codes) < 2:
+        return 0.0
+    total = 0
+    n = 0
+    for a, b in zip(codes, codes[1:]):
+        d = int(b) - int(a)
+        total += d * d
+        n += 1
+    return math.sqrt(total / float(n))
+
+
 # ---------------------------------------------------------------------------
 # 5. CSV
 # ---------------------------------------------------------------------------
@@ -456,15 +570,23 @@ def write_csv(path, series):
 _FONT_CACHE = {}
 
 
-def _font(size, bold=False):
-    """找一个能渲染拉丁数字的 TrueType 字体；都没有就用 Pillow 内置位图字体。"""
-    key = (size, bold)
+def _font(size, bold=False, cjk=False):
+    """找一个能渲染拉丁数字的 TrueType 字体；都没有就用 Pillow 内置位图字体。
+
+    cjk=True 时优先中文字体（图上的注释是中文；msyh.ttc / simhei.ttf 在 Windows
+    上都有），找不到就退回拉丁字体——文字会缺字但不会崩，图照样出得来。
+    """
+    key = (size, bold, cjk)
     if key in _FONT_CACHE:
         return _FONT_CACHE[key]
     from PIL import ImageFont
 
-    names = ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf") if bold else \
-            ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf")
+    if cjk:
+        names = ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc") if bold else \
+                ("msyh.ttc", "msyhl.ttc", "simhei.ttf", "simsun.ttc")
+    else:
+        names = ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf") if bold else \
+                ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf")
     font = None
     for name in names:
         for base in ("", os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")):
@@ -491,7 +613,7 @@ def _blend(color, ratio):
 
 
 def _flag_text(flags):
-    """帧 flag 位 -> 短标签（SCOPE_FLAG_ENV/TRIG/OVF，见 scope_v1.h §6）。"""
+    """帧 flag 位 -> 短标签（SCOPE_FLAG_ENV/TRIG/OVF/PACK12/RVZ/ETS，见 scope_v1.h §6）。"""
     if not flags:
         return ""
     names = []
@@ -501,9 +623,17 @@ def _flag_text(flags):
         names.append("TRIG")
     if flags & 0x04:
         names.append("OVF")
-    if flags & ~0x07:
-        names.append("0x%02X" % (flags & ~0x07))
+    if flags & 0x08:
+        names.append("PACK12")
+    if flags & 0x10:
+        names.append("RVZ")
+    if flags & FLAG_ETS:
+        names.append("ETS")
+    known = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | FLAG_ETS
+    if flags & ~known:
+        names.append("0x%02X" % (flags & ~known))
     return "   flags=0x%02X(%s)" % (flags, "|".join(names) if names else "?")
+
 
 
 def render_png(path, series, title=None, footer=(), width=1400, panel_h=200):
@@ -625,6 +755,177 @@ def render_png(path, series, title=None, footer=(), width=1400, panel_h=200):
 
 
 # ---------------------------------------------------------------------------
+# 6b. PNG（FMT 5 / ETS 放大视图专用：横轴 = bin 0..1023 = 一个完整周期）
+# ---------------------------------------------------------------------------
+
+def render_ets_png(path, series, ets_lines=None, title=None, subtitle=None,
+                   footer=(), width=1800, panel_h=340, bins=ETS_BINS,
+                   dpi=144, note=ETS_NOTE):
+    """画 FMT 5（ETS）帧：每帧一个面板、**所有面板共用同一坐标**。
+
+    和 `render_png()` 的区别（这是这个函数存在的理由）：
+      - 横轴是 **bin 序号 0..1023**，不是一个周期里的"第几个样本"——FMT 5 的
+        1024 个值本来就是 ETS 重建的一个周期（256 相位步 × 4 采样间隔）；
+      - 面板标题带 `# ETS` 收尾行的 `period_bins / rms / zero / awg`（固件只把
+        这四个字段写进 .txt，所以调用方用 `read_ets_lines()` 读好传进来）；
+      - 默认 1800 px 宽 × 多面板、144 dpi：1024 点三角波要看得清一个 bin 的
+        台阶，1600×600 是下限，这里给得更宽裕。
+
+    单帧调用 = 一张放大视图；三帧调用 = 三连测对比图（同一函数、同一坐标，
+    所以"三帧几乎逐位一致"在图上是可判的，不是嘴上说的）。返回 (w, h)。
+    """
+    if not series:
+        raise ValueError("no ETS frames to draw")
+    from PIL import Image, ImageDraw
+
+    width = max(1600, int(width))
+    left, right = 124, 44
+    label_h, gap = 48, 62          # 两行面板说明 / x 刻度 + 轴标题
+    top = 168
+    footer_h = (26 * len(footer) + 10) if footer else 0
+    height = top + len(series) * (label_h + panel_h + gap) + footer_h + 34
+
+    img = Image.new("RGB", (width, height), BG)
+    d = ImageDraw.Draw(img)
+
+    f_title = _font(26, bold=True, cjk=True)
+    f_sub = _font(15, cjk=True)
+    f_cap = _font(14, cjk=True)
+    f_key = _font(15, bold=True, cjk=True)
+    f_tick = _font(13)
+    f_foot = _font(13, cjk=True)
+
+    head = title or "EES-331 FMT 5 (ETS 放大视图): %s" % os.path.basename(str(path))
+    sub = subtitle or note
+    d.text((left, 20), head, font=f_title, fill=INK)
+    d.rectangle([left - 8, 56, left + 8, 130], fill=_blend(PALETTE[0], 0.82))
+    d.text((left + 18, 54), sub, font=f_sub, fill=INK)
+    d.text((left + 18, 80),
+           "横轴 = bin 序号 0..%d（%d bin = 一个完整周期，bin 间距 = 1/4 个采样间隔）；"
+           "纵轴 = 12 位 ADC 码 (0..4095)" % (bins - 1, bins),
+           font=f_sub, fill=MUTED)
+    d.text((left + 18, 108),
+           "面板标题里的 period_bins / rms / zero / awg 取自同一份抓包的 `# ETS` "
+           "收尾行；rms_adj = 本帧相邻 bin 差分 rms（固件 rms 的离线复算）",
+           font=f_sub, fill=MUTED)
+
+    # 共用 y 范围：三帧是同一路 ADC 的同一档 AWG，必须能直接比高低
+    all_codes = flatten(series)
+    lo, hi = min(all_codes), max(all_codes)
+    if hi - lo < 8:
+        mid = (lo + hi) / 2.0
+        lo, hi = int(mid - 4), int(mid + 4)
+    pad = max(1, int(round((hi - lo) * 0.08)))
+    ymin, ymax = lo - pad, hi + pad
+
+    # 固定 bin 刻度：每 128 bin 一条（1024/8），最后一个 bin 单独标出来
+    xticks = [k for k in range(0, bins, 128)]
+    if (bins - 1) not in xticks:
+        xticks.append(bins - 1)
+
+    for pi, s in enumerate(series):
+        color = PALETTE[pi % len(PALETTE)]
+        base_y = top + pi * (label_h + panel_h + gap)
+        plot_y0 = base_y + label_h
+        plot_y1 = plot_y0 + panel_h
+        px0, px1 = left, width - right
+        pw, ph = float(px1 - px0), float(plot_y1 - plot_y0)
+        codes = s.codes
+        nx = max(1, min(bins, len(codes)))
+
+        line = None
+        if ets_lines:
+            if pi < len(ets_lines):
+                line = ets_lines[pi]
+        stats = basic_stats(codes)
+        rms_adj = adjacent_rms(codes)
+        period = line.get("period_bins") if line else None
+        d.rectangle([px0 - 20, base_y + 6, px0 - 8, base_y + 18], fill=color)
+        d.text((px0, base_y + 1),
+               "frame %d/%d   seq=%d   ns=%d   ch=%d   flags=0x%02X(%s)   "
+               "min=%d   max=%d   mean=%.1f   rms_adj=%.1f   bins=%d%s"
+               % (pi + 1, len(series), s.seq, s.ns, s.ch, s.flags,
+                  "|".join(_flag_names(s.flags)) or "?", stats["min"], stats["max"],
+                  stats["mean"], rms_adj, nx,
+                  "   period_bins=%s" % period if period is not None else ""),
+               font=f_cap, fill=INK)
+        d.text((px0, base_y + 25), ets_field_brief(line), font=f_key, fill=color)
+
+        d.rectangle([px0, plot_y0, px1, plot_y1], fill=PANEL, outline=AXIS)
+        for k in range(5):
+            gy = ymin + (ymax - ymin) * k / 4.0
+            y = plot_y1 - (gy - ymin) / float(ymax - ymin) * ph
+            d.line([(px0, y), (px1, y)], fill=GRID)
+            d.text((px0 - 10, y), "%d" % int(round(gy)), font=f_tick,
+                   fill=MUTED, anchor="rm")
+        for idx in xticks:
+            x = px0 + (idx / float(max(1, bins - 1))) * (pw - 1)
+            d.line([(x, plot_y0), (x, plot_y1)], fill=GRID)
+            d.text((x, plot_y1 + 5), str(idx), font=f_tick, fill=MUTED, anchor="ma")
+
+        def to_x(i, _px0=px0, _pw=pw):
+            if bins <= 1:
+                return _px0
+            return _px0 + (i / float(bins - 1)) * (_pw - 1)
+
+        def to_y(code, _plot_y1=plot_y1, _ph=ph):
+            return _plot_y1 - (code - ymin) / float(ymax - ymin) * _ph
+
+        pts = [(to_x(i), to_y(c)) for i, c in enumerate(codes[:nx])]
+        if len(pts) == 1:
+            d.ellipse([pts[0][0] - 2, pts[0][1] - 2, pts[0][0] + 2, pts[0][1] + 2],
+                      fill=color)
+        else:
+            d.line(pts, fill=color, width=2, joint="curve")
+
+        # 峰/谷标出来：人眼核对"三角波、峰 ≈2887、谷 ≈523"要靠它
+        imax = max(range(nx), key=lambda i: codes[i])
+        imin = min(range(nx), key=lambda i: codes[i])
+        for i, tag in ((imax, "peak"), (imin, "valley")):
+            cx, cy = to_x(i), to_y(codes[i])
+            d.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=color)
+            tx = min(max(cx + 8, px0 + 4), px1 - 4)
+            ty = cy - 20 if tag == "peak" else cy + 6
+            ty = min(max(ty, plot_y0 + 2), plot_y1 - 18)
+            d.text((tx, ty), "%s %d @ bin %d" % (tag, codes[i], i),
+                   font=f_tick, fill=color)
+
+        d.text(((px0 + px1) / 2.0, plot_y1 + 26),
+               "bin 序号（0..%d，一个完整周期；每格 128 bin = 一个 256 相位块）"
+               % (bins - 1), font=f_sub, fill=MUTED, anchor="ma")
+
+    if footer:
+        fy = top + len(series) * (label_h + panel_h + gap) + 2
+        for line in footer:
+            d.text((left, fy), str(line), font=f_foot, fill=MUTED)
+            fy += 26
+
+    folder = os.path.dirname(os.path.abspath(path))
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    img.save(path, "PNG", dpi=(dpi, dpi))
+    return width, height
+
+
+def _flag_names(flags):
+    """flags -> ["PACK12","ETS",...]，给面板标题用（短，不带 0xNN）。"""
+    out = []
+    if flags & 0x01:
+        out.append("ENV")
+    if flags & 0x02:
+        out.append("TRIG")
+    if flags & 0x04:
+        out.append("OVF")
+    if flags & 0x08:
+        out.append("PACK12")
+    if flags & 0x10:
+        out.append("RVZ")
+    if flags & FLAG_ETS:
+        out.append("ETS")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 7. CLI
 # ---------------------------------------------------------------------------
 
@@ -691,11 +992,12 @@ def _wave_ramp(n=protocol.RVZ_NS, step=3):
 
 
 def selftest():
-    """FMT 2 / FMT 3 的离线往返自测。
+    """FMT 2 / FMT 3 / FMT 5(ETS) 的离线自测。
 
     帧由 `protocol.encode_frame(..., encoding="pack12"/"rvz")` 生成，再由
     `protocol.decode_frame`（经 scan_frames）解回，**逐点**与原始样本比对；
-    顺带验三档混流、坏 CRC 重同步、尾部半帧、FMT 1 不回归。
+    顺带验三档混流、坏 CRC 重同步、尾部半帧、FMT 1 不回归，以及 FMT 5 的
+    bit5 识别 / `# ETS` 收尾行解析（图上那四个字段的唯一来源）。
     最后一行固定 `== RESULT: n pass / 0 fail ==`。
     """
     results = []
@@ -769,11 +1071,63 @@ def selftest():
           len(got) == 1 and got[0]["values"] == tri and got[0]["encoding"] == "raw",
           "len=%d ns=%d" % (len(f1), got[0]["ns"] if got else -1))
 
+    # --- FMT 5 / ETS：flags bit5 识别 + `# ETS` 收尾行解析 ---
+    s_ets = Series.from_values(1, protocol.RVZ_NS, 0,
+                               FLAG_ETS | protocol.FLAG_PACK12, tri)
+    s_pack = Series.from_values(1, protocol.RVZ_NS, 0, protocol.FLAG_PACK12, tri)
+    check("flags bit5 (0x%02X) marks a FMT 5 ETS frame" % FLAG_ETS,
+          s_ets.ets and not s_pack.ets and s_ets.flags == 0x28,
+          "0x28->ets=%s  0x08->ets=%s" % (s_ets.ets, s_pack.ets))
+
+    sample = (u"1796124418.033356\t\x00\x01 garbage bytes"
+              u"# ETS phases=256 span=4 samples period_bins=1024 rms=23 zero=2 "
+              u"awg=1 step=4194304 delta=4194304 p=4 dN=267240 nlast=1024\r\n")
+    parsed = parse_ets_lines(sample)
+    check("# ETS closing line -> period_bins/rms/zero/awg",
+          len(parsed) == 1
+          and [parsed[0].get(k) for k in ETS_FIELDS] == [1024, 23, 2, 1],
+          "%s" % ([parsed[0].get(k) for k in ETS_FIELDS] if parsed else "no line"))
+    check("# ETS raw line keeps the firmware key order",
+          bool(parsed) and ets_line_raw(parsed[0]).startswith(
+              "# ETS phases=256 span=4 samples period_bins=1024"),
+          ets_line_raw(parsed[0]) if parsed else "")
+
+    # --- 相邻 bin 差分 rms（`# ETS rms=` 的离线复算）：三角波 step=5 -> ~5 ---
+    check("adjacent_rms(tri step=5) == 5.0", abs(adjacent_rms(tri) - 5.0) < 0.2,
+          "%.3f" % adjacent_rms(tri))
+
     ok = sum(1 for r in results if r)
     fail = len(results) - ok
     say("-" * 66)
     say("== RESULT: %d pass / %d fail ==" % (ok, fail))
     return 0 if fail == 0 else 1
+
+
+def _ets_selection(sel, n):
+    """`--ets-frame 0|2|all` -> 索引列表；越界返回 None。"""
+    text = str(sel).strip().lower()
+    if text == "all":
+        return list(range(n))
+    k = int(text)
+    if k < 0 or k >= n:
+        return None
+    return [k]
+
+
+def _ets_footer(cap, series, lines, crc_bad, truncated, rule, selection, total):
+    """ETS 图的底部说明：数据来自哪个文件、收尾行原文、轴口径。"""
+    name = os.path.basename(cap.bin_path or cap.path)
+    out = ["data  : %s   (%d ETS frame(s) drawn, selection=%s of %d)"
+           % (name, len(series), selection, total)]
+    for k, line in enumerate(lines):
+        if line:
+            out.append("收尾行 %d: %s" % (k, ets_line_raw(line)))
+    out.append("figure: x = bin 0..%d = ONE period (4.000 samples/period, AWG 29106 Hz)"
+               % (ETS_BINS - 1))
+    out.append("adc   : %s" % rule)
+    out.append("crc   : %d crc-bad dropped, %d truncated tail skipped"
+               % (crc_bad, truncated))
+    return out
 
 
 def main(argv=None):
@@ -783,30 +1137,56 @@ def main(argv=None):
                     "(Pillow only, no Qt, no matplotlib).")
     parser.add_argument("capture", nargs="?", help="cap_*.bin or cap_*.txt (sibling "
                                                   ".txt/.bin supplies the header/frames)")
+    parser.add_argument("--bin", dest="bin_path", default=None, metavar="CAP.BIN",
+                        help="same as the positional capture path (named form; useful "
+                             "when the path is a long artifacts/logs/cap_*.bin)")
     parser.add_argument("--frames", type=int, default=4, metavar="N",
                         help="frames to export/draw, 0 = all (default: %(default)s)")
     parser.add_argument("--csv", dest="csv_path", default=None, metavar="OUT.CSV",
                         help="write one row per sample: seq,ns,ch,idx,value,code")
     parser.add_argument("--png", dest="png_path", default=None, metavar="OUT.PNG",
                         help="write the stacked-panel PNG")
+    parser.add_argument("--out", dest="out_path", default=None, metavar="OUT.PNG",
+                        help="alias for --png; on a FMT 5 capture this draws the "
+                             "ETS (bin-axis) figure instead of the generic one")
+    parser.add_argument("--ets", action="store_true",
+                        help="draw only frames whose flags carry bit5 (FMT 5/ETS); "
+                             "auto-enabled when every parsed frame is an ETS frame")
+    parser.add_argument("--ets-frame", dest="ets_frame", default="0", metavar="N|all",
+                        help="which ETS frame --out draws, 0-based, 'all' = every "
+                             "frame (default: %(default)s)")
+    parser.add_argument("--compare-out", dest="compare_path", default=None,
+                        metavar="OUT.PNG",
+                        help="also draw every ETS frame into ONE shared-axis PNG "
+                             "(three-run consistency check)")
     parser.add_argument("--title", default=None, help="PNG heading (default: file name)")
     parser.add_argument("--selftest", action="store_true",
                         help="offline self-test: FMT 2 / FMT 3 round-trip through "
-                             "tools/protocol.py (no board, no Qt, no PNG)")
+                             "tools/protocol.py plus the ETS helpers (no board, no "
+                             "Qt, no PNG)")
     args = parser.parse_args(argv)
 
     if args.selftest:
         return selftest()
 
-    if not args.capture:
-        say("error: a capture path is required (or use --selftest)")
+    capture_path = args.bin_path or args.capture
+    if not capture_path:
+        say("error: a capture path is required (positional or --bin), or use --selftest")
+        return 2
+    png_path = args.out_path or args.png_path
+    if args.out_path and args.png_path and \
+            os.path.abspath(args.out_path) != os.path.abspath(args.png_path):
+        say("error: --png and --out name different files; they are the same output")
         return 2
     if args.frames < 0:
         say("error: --frames must be >= 0 (0 = all)")
         return 2
+    if args.ets_frame.lower() not in ("all",) and not re.match(r"^-?\d+$", args.ets_frame):
+        say("error: --ets-frame takes a 0-based index or 'all', got %r" % args.ets_frame)
+        return 2
 
     try:
-        cap = load_capture(args.capture)
+        cap = load_capture(capture_path)
     except CaptureError as exc:
         say("error: %s" % exc)
         return 2
@@ -835,6 +1215,17 @@ def main(argv=None):
 
     used = good if args.frames == 0 else good[:args.frames]
     series = series_from_frames(used, shift, mask_hdr)
+    if args.ets:
+        # 只要 ETS 帧（flags bit5）：混合抓包里把 FMT 1/2/3 帧滤掉再画
+        keep = [i for i, s in enumerate(series) if s.ets]
+        if not keep:
+            say("error: --ets given but none of the %d used frame(s) carries flags "
+                "bit5 (0x%02X)" % (len(series), FLAG_ETS))
+            return 1
+        used = [used[i] for i in keep]
+        series = [series[i] for i in keep]
+    ets_series = [s for s in series if s.ets]
+    draw_ets = bool(ets_series) and (args.ets or len(ets_series) == len(series))
     codes = flatten(series)
     stats = basic_stats(codes)
 
@@ -852,6 +1243,10 @@ def main(argv=None):
     say("[fmt    ] %s  (payload bytes: %s)"
         % ("/".join(sorted(set(f["encoding"] for f in used))),
            "/".join(str(x) for x in sorted(set(f["payload_len"] for f in used)))))
+    if ets_series:
+        say("[ets    ] flags bit5 (0x%02X) on %d/%d frame(s) -> FMT 5 ETS view: "
+            "x axis = bin 0..%d, whole axis = ONE period (%s)"
+            % (FLAG_ETS, len(ets_series), len(series), ETS_BINS - 1, ETS_NOTE))
     say("[samples] %d" % stats["n"])
     say("[codes  ] min=%d max=%d mean=%.2f std=%.2f span=%d  (0x%03X..0x%03X)"
         % (stats["min"], stats["max"], stats["mean"], stats["std"], stats["span"],
@@ -878,22 +1273,81 @@ def main(argv=None):
         say("[csv    ] %s (%d rows, %d frames)"
             % (os.path.abspath(args.csv_path), rows, len(series)))
 
-    if args.png_path:
-        footer = _fmt_span(cap, good, series)
-        footer += build_link_lines(cap, good, bin_bytes)
-        footer.append("adc   : %s" % rule)
-        footer.append("crc   : %d crc-bad dropped, %d truncated tail skipped"
-                      % (crc_bad, truncated))
+    ets_lines = []
+    if draw_ets:
+        ets_lines, ets_note = read_ets_lines(cap)
+        if ets_note:
+            say("[ets    ] %s" % ets_note)
+        if len(ets_lines) != len(ets_series):
+            say("[ets    ] warning: %d frame(s) vs %d '# ETS' line(s); per-panel "
+                "fields may not line up" % (len(ets_series), len(ets_lines)))
+        for k, s in enumerate(ets_series):
+            line = ets_lines[k] if k < len(ets_lines) else None
+            say("[ets    ] frame %d: seq=%d %s" % (k, s.seq, ets_field_brief(line)))
+
+    if args.png_path or args.out_path:
+        png_path = args.out_path or args.png_path
         try:
-            w, h = render_png(args.png_path, series,
-                              title=args.title or "EES-331 capture: %s"
-                              % os.path.basename(cap.path),
-                              footer=footer)
+            if draw_ets:
+                chosen_idx = _ets_selection(args.ets_frame, len(ets_series))
+                if chosen_idx is None:
+                    say("error: --ets-frame %r out of range (have %d ETS frame(s)); "
+                        "use 0..%d or 'all'"
+                        % (args.ets_frame, len(ets_series), len(ets_series) - 1))
+                    return 2
+                chosen = [ets_series[i] for i in chosen_idx]
+                chosen_lines = [ets_lines[i] if i < len(ets_lines) else None
+                                for i in chosen_idx]
+                footer = _ets_footer(cap, chosen, chosen_lines, crc_bad, truncated,
+                                     rule, args.ets_frame, len(ets_series))
+                w, h = render_ets_png(png_path, chosen, chosen_lines,
+                                      title=args.title or
+                                      "EES-331 FMT 5 (ETS 放大视图): %s"
+                                      % os.path.basename(cap.path),
+                                      footer=footer)
+            else:
+                if args.out_path:
+                    say("[ets    ] no ETS frame in this capture: --out falls back to "
+                        "the generic (sample-index) figure")
+                footer = _fmt_span(cap, good, series)
+                footer += build_link_lines(cap, good, bin_bytes)
+                footer.append("adc   : %s" % rule)
+                footer.append("crc   : %d crc-bad dropped, %d truncated tail skipped"
+                              % (crc_bad, truncated))
+                w, h = render_png(png_path, series,
+                                  title=args.title or "EES-331 capture: %s"
+                                  % os.path.basename(cap.path),
+                                  footer=footer)
         except (OSError, ValueError) as exc:
-            say("error: cannot write PNG %s: %s" % (args.png_path, exc))
+            say("error: cannot write PNG %s: %s" % (png_path, exc))
             return 2
-        say("[png    ] %s (%d x %d px, %d panel(s))"
-            % (os.path.abspath(args.png_path), w, h, len(series)))
+        say("[png    ] %s (%d x %d px, %d panel(s), %s)"
+            % (os.path.abspath(png_path), w, h, len(chosen if draw_ets else series),
+               "ETS bin axis, 144 dpi" if draw_ets else "sample-index axis"))
+
+    if args.compare_path:
+        if not ets_series:
+            say("error: --compare-out needs at least one ETS frame (flags bit5)")
+            return 1
+        if not ets_lines:
+            ets_lines, ets_note = read_ets_lines(cap)
+            if ets_note:
+                say("[ets    ] %s" % ets_note)
+        all_idx = list(range(len(ets_series)))
+        compare_lines = [ets_lines[i] if i < len(ets_lines) else None for i in all_idx]
+        footer = _ets_footer(cap, ets_series, compare_lines, crc_bad, truncated,
+                             rule, "all", len(ets_series))
+        try:
+            w, h = render_ets_png(args.compare_path, ets_series, compare_lines,
+                                  title=args.title or
+                                  "EES-331 FMT 5 (ETS) x%d: %s"
+                                  % (len(ets_series), os.path.basename(cap.path)),
+                                  footer=footer)
+        except (OSError, ValueError) as exc:
+            say("error: cannot write PNG %s: %s" % (args.compare_path, exc))
+            return 2
+        say("[png    ] %s (%d x %d px, %d panels, shared axes)"
+            % (os.path.abspath(args.compare_path), w, h, len(ets_series)))
 
     return 0
 

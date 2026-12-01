@@ -482,7 +482,7 @@ module tb_rv_zip_prog;
                  len, len * 4, crc, st2);
         $display("       one frame = %0d clocks (idx28 -> idx30), pushes=%0d",
                  frame_words, push_cnt);
-        $display("       writes: idx26=%0d idx28=%0d idx29=%0d idx30=%0d (期望 1024/1/198/1)",
+        $display("       writes: idx26=%0d idx28=%0d idx29=%0d idx30=%0d (期望 1024/1/112/1)",
                  cnt26, cnt28, cnt29, cnt30);
         check("每帧写 1024 次 idx26（每样本一次）", cnt26 == 32'd1024);
         check("每帧只写 1 次 idx28（声明取走这一帧）", cnt28 == 32'd1);

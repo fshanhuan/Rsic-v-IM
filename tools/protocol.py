@@ -14,7 +14,8 @@
      crc16: CCITT-FALSE, init=0xFFFF, poly=0x1021, 覆盖 ver..payload 末尾
   4. 二进制档新两档（v3.3 / W1 链路，docs/协议_v1.md §3.5/§3.6）：
         FMT 2  flags.bit3=1  payload = ceil(12*ns/8) 字节，12 bit **LSB-first** 打包
-        FMT 3  flags.bit4=1  payload = RVZ-v1 压缩流（4*len 字节，长度自带）
+        FMT 3  flags.bit4=1  payload = RVZ 压缩流（4*len 字节，长度自带；版本字节
+               区分 v1（32 样本块）与 v2（16 样本块 + 逃逸））
         两档的 ns 字段都仍是**样本数**（1024），CRC16 的位置随 payload 长度移动。
 
 本模块不 import Qt、不打开串口、不碰文件系统；被 scope_serial.py / board_flash.py 共用。
@@ -45,7 +46,7 @@ FLAG_ENV = 0x01       # bit0 包络（MIN/MAX 交错）
 FLAG_TRIG = 0x02      # bit1 触发帧
 FLAG_OVF = 0x04       # bit2 溢出
 FLAG_PACK12 = 0x08    # bit3 FMT 2：payload 是 12 bit LSB-first 打包
-FLAG_RVZ = 0x10       # bit4 FMT 3：payload 是 RVZ-v1 压缩流
+FLAG_RVZ = 0x10       # bit4 FMT 3：payload 是 RVZ 压缩流（v1 或 v2，看流头版本字节）
 
 # RVZ-v1（规格 §4，三边逐位一致）
 RVZ_MAGIC = b"RZ"     # 0x52 0x5A
@@ -55,6 +56,15 @@ RVZ_BLOCK_LEN = 32
 RVZ_W_MAX = 14
 RVZ_NS = 1024
 RVZ_HDR_LEN = 8       # "RZ" ver blocks N(2) reserved(2)
+
+# RVZ-v2（规格 §11）：块 32→16 + 块内逃逸；流头同构，只换版本/块数
+RVZ_VERSION_V2 = 0x02
+RVZ2_BLOCKS = 64
+RVZ2_BLOCK_LEN = 16
+RVZ2_W_MAX = 9        # 非逃逸块的位宽上限（w > 9 必须走逃逸）
+RVZ2_ESC_BITS = 12    # 逃逸块 = 16 个 12 bit 原值
+RVZ2_ESC_FLAG = 0x80  # 块头 bit7 = 逃逸
+RVZ2_ESC_SIZE = RVZ2_BLOCK_LEN * RVZ2_ESC_BITS // 8   # 24 B
 
 FS_HW = 115740        # H1: fclk/312 = 36111110/312，写死必须带注释
 FCLK = 36111110
@@ -93,10 +103,10 @@ class BadCRC(FrameError):
 
 
 class RvzError(FrameError):
-    """RVZ-v1 流不成立。`code` = 规格 §4 的五个负码（与固件 rvz_decode 逐条对应）：
-      -1 魔数（不是 'R''Z'）   -2 版本（!= 1）   -3 块数（!= 32）
+    """RVZ 流不成立。`code` = 规格 §4/§11 的五个负码（与固件 rvz_decode 逐条对应）：
+      -1 魔数（不是 'R''Z'）   -2 版本（不是 1 / 2）   -3 块数（v1!=32 / v2!=64）
       -4 长度（头太短 / N != 1024 / 某块负载越界）
-      -5 块位宽（w > 14）
+      -5 位宽（v1: w > 14；v2: 块头保留位非 0、非逃逸 w > 9、逃逸块 w != 12）
     与固件不同的是：**Python 侧也会在"帧边界"用这些码**（FMT 3 的 payload 长度
     是自描述的，解析它的时候就要先验魔数/版本/块数/位宽，见 rvz_payload_size()）。
     """
@@ -247,11 +257,13 @@ def rvz_encode(values):
 
 
 def rvz_payload_size(buf, offset=0):
-    """按 RVZ-v1 的自描述结构算出 payload 总字节数（帧边界解析用）。
+    """按 RVZ 流自己的自描述结构算出 payload 总字节数（帧边界解析用）。
 
     FMT 3 的帧头**没有** payload 长度字段（ns 仍是样本数），所以接收侧必须先
-    解析压缩流自己的 8 字节头 + 32 个块头才知道 CRC16 落在哪。这也是本格式
+    解析压缩流自己的 8 字节头 + 每个块的头才知道 CRC16 落在哪。这也是本格式
     能"零额外开销"的原因：长度信息本来就在流里。
+    **版本字节决定布局**：0x01 = v1（32 块，1 字节 w + 4w 字节），
+    0x02 = v2（64 块，1 字节块头 + 2w 或 24 字节）。
     数据不够抛 NeedMoreData；流头不成立抛 RvzError(-1..-5)。
     """
     view = memoryview(buf)
@@ -260,8 +272,16 @@ def rvz_payload_size(buf, offset=0):
         raise NeedMoreData("need %d bytes for RVZ header" % RVZ_HDR_LEN)
     if view[offset] != RVZ_MAGIC[0] or view[offset + 1] != RVZ_MAGIC[1]:
         raise RvzError(-1, "got %02X %02X" % (view[offset], view[offset + 1]))
-    if view[offset + 2] != RVZ_VERSION:
-        raise RvzError(-2, "ver %d" % view[offset + 2])
+    ver = view[offset + 2]
+    if ver == RVZ_VERSION:
+        return _rvz_size_v1(view, offset, avail)
+    if ver == RVZ_VERSION_V2:
+        return _rvz_size_v2(view, offset, avail)
+    raise RvzError(-2, "ver %d" % ver)
+
+
+def _rvz_size_v1(view, offset, avail):
+    """v1 的块表（32 块 × {1 字节 w + 4w 字节}）。"""
     if view[offset + 3] != RVZ_BLOCKS:
         raise RvzError(-3, "blocks %d" % view[offset + 3])
     n = view[offset + 4] | (view[offset + 5] << 8)
@@ -285,12 +305,59 @@ def rvz_payload_size(buf, offset=0):
     return total
 
 
-def rvz_decode(payload, n=RVZ_NS):
-    """RVZ-v1 解码：payload 是整条压缩流（含 8 字节头），返回 n 个 12 位样本。
+def _rvz_size_v2(view, offset, avail):
+    """v2 的块表（64 块 × {1 字节块头 + 2w 或 24 字节}）。"""
+    if view[offset + 3] != RVZ2_BLOCKS:
+        raise RvzError(-3, "blocks %d" % view[offset + 3])
+    n = view[offset + 4] | (view[offset + 5] << 8)
+    if n != RVZ_NS:
+        raise RvzError(-4, "N=%d != %d" % (n, RVZ_NS))
+    pos = offset + RVZ_HDR_LEN
+    for b in range(RVZ2_BLOCKS):
+        if pos + 1 > len(view):
+            raise NeedMoreData("need 1 byte for block header")
+        h = view[pos]
+        pos += 1
+        need = _rvz2_block_payload(h, b)
+        if pos + need > len(view):
+            raise NeedMoreData("need %d bytes for block payload" % need)
+        pos += need
+    total = pos - offset
+    total = (total + 3) & ~3        # 8+64+偶数 = 偶数，最多补 2 个 0
+    if offset + total > len(view):
+        raise NeedMoreData("need %d bytes for RVZ padding" % (offset + total))
+    return total
 
-    严格照规格 §4：任何一条不成立都抛 RvzError，不做"尽量解码"。
+
+def _rvz2_block_payload(h, b=-1):
+    """v2 块头字节 -> 该块负载字节数；块头不合法抛 RvzError(-5)。"""
+    if h & 0x70:
+        raise RvzError(-5, "block %d header 0x%02X reserved bits" % (b, h))
+    w = h & 0x0F
+    if h & RVZ2_ESC_FLAG:
+        if w != RVZ2_ESC_BITS:
+            raise RvzError(-5, "block %d escape w=%d != %d" % (b, w, RVZ2_ESC_BITS))
+        return RVZ2_ESC_SIZE
+    if w > RVZ2_W_MAX:
+        raise RvzError(-5, "block %d w=%d > %d" % (b, w, RVZ2_W_MAX))
+    return 2 * w
+
+
+def rvz_decode(payload, n=RVZ_NS):
+    """RVZ 解码（版本字节分派）：payload 是整条压缩流（含 8 字节头）。
+
+    v1 → _rvz_decode_v1，v2 → _rvz_decode_v2；任何一条不成立都抛 RvzError。
     """
     buf = bytes(payload)
+    if len(buf) < 3:
+        raise RvzError(-4, "stream %d B < 3 B header" % len(buf))
+    if buf[2] == RVZ_VERSION_V2:
+        return _rvz_decode_v2(buf, n)
+    return _rvz_decode_v1(buf, n)
+
+
+def _rvz_decode_v1(buf, n=RVZ_NS):
+    """RVZ-v1 解码（规格 §4）。"""
     if len(buf) < RVZ_HDR_LEN:
         raise RvzError(-4, "stream %d B < %d B header" % (len(buf), RVZ_HDR_LEN))
     if buf[0:2] != RVZ_MAGIC:
@@ -333,6 +400,182 @@ def rvz_decode(payload, n=RVZ_NS):
     return out
 
 
+# ---- FMT 3：RVZ-v2（规格 §11，块 32→16 + 块内逃逸）---------------------------
+# 字节流：
+#   b0..b1  "RZ"   b2 ver=2   b3 blocks=0x40   b4..b5 N=1024 小端   b6..b7 reserved=0
+#   64 个块，每块：1 字节块头 H = {escape[7], reserved[6:4]=0, nbits[3:0]}
+#     非逃逸（H = 0x0w，w=0..9）：16 个残差，各 w 位，LSB-first，2*w 字节
+#     逃逸  （H = 0x8C，nbits 必须 = 12）：16 个**原值** v（0..4095），各 12 位，
+#           LSB-first，24 字节 —— 用于"位宽 > 9"的块，最坏情况从 14 bit 降到 12 bit
+#   末尾补 0x00 到 4 字节对齐（8+64+偶数 ⇒ 最多补 2 个）
+# 残差定义与 v1 完全相同（§4.3，全局样本号 i），所以 v1↔v2 只是打包方式不同。
+
+def rvz2_block_widths(values):
+    """v2 的 64 个块位宽：0..9 = 正常块，12 = 逃逸块（块内 max 残差 > 9 bit）。"""
+    vals = [int(v) & 0xFFF for v in values]
+    if len(vals) != RVZ_NS:
+        raise BadLength("RVZ 要求 %d 点，实际 %d" % (RVZ_NS, len(vals)))
+    out = []
+    for b in range(RVZ2_BLOCKS):
+        maxr = 0
+        for j in range(RVZ2_BLOCK_LEN):
+            r = rvz_residual(vals, b * RVZ2_BLOCK_LEN + j)
+            if r > maxr:
+                maxr = r
+        w = maxr.bit_length()
+        out.append(w if w <= RVZ2_W_MAX else RVZ2_ESC_BITS)
+    return out
+
+
+def rvz2_encode(values):
+    """RVZ-v2 参考编码器（Python 侧；与软核程序 / 固件 host 编码器三边一致）。"""
+    vals = [int(v) & 0xFFF for v in values]
+    if len(vals) != RVZ_NS:
+        raise BadLength("RVZ 要求 %d 点，实际 %d" % (RVZ_NS, len(vals)))
+    out = bytearray(RVZ_MAGIC)
+    out.append(RVZ_VERSION_V2)
+    out.append(RVZ2_BLOCKS)
+    out += struct.pack("<H", RVZ_NS)
+    out += b"\x00\x00"
+    for b in range(RVZ2_BLOCKS):
+        i0 = b * RVZ2_BLOCK_LEN
+        rs = [rvz_residual(vals, i0 + j) for j in range(RVZ2_BLOCK_LEN)]
+        w = max(rs).bit_length()
+        if w > RVZ2_W_MAX:                       # 逃逸：整块发 12 bit 原值
+            out.append(RVZ2_ESC_FLAG | RVZ2_ESC_BITS)
+            chunk = 0
+            for j in range(RVZ2_BLOCK_LEN):
+                chunk |= vals[i0 + j] << (RVZ2_ESC_BITS * j)
+            out += chunk.to_bytes(RVZ2_ESC_SIZE, "little")
+        else:
+            out.append(w)
+            chunk = 0
+            for j, r in enumerate(rs):
+                chunk |= r << (j * w)
+            out += chunk.to_bytes(2 * w, "little")
+    while len(out) % 4:
+        out.append(0x00)
+    return bytes(out)
+
+
+def _rvz_decode_v2(buf, n=RVZ_NS):
+    """RVZ-v2 解码（规格 §11）。"""
+    if len(buf) < RVZ_HDR_LEN:
+        raise RvzError(-4, "stream %d B < %d B header" % (len(buf), RVZ_HDR_LEN))
+    if buf[0:2] != RVZ_MAGIC:
+        raise RvzError(-1, "got %02X %02X" % (buf[0], buf[1]))
+    if buf[2] != RVZ_VERSION_V2:
+        raise RvzError(-2, "ver %d" % buf[2])
+    if buf[3] != RVZ2_BLOCKS:
+        raise RvzError(-3, "blocks %d" % buf[3])
+    nstream = buf[4] | (buf[5] << 8)
+    if nstream != n:
+        raise RvzError(-4, "N=%d != %d" % (nstream, n))
+
+    out = [0] * n
+    pos = RVZ_HDR_LEN
+    for b in range(RVZ2_BLOCKS):
+        if pos >= len(buf):
+            raise RvzError(-4, "block %d header missing" % b)
+        h = buf[pos]
+        pos += 1
+        need = _rvz2_block_payload(h, b)          # 非法块头抛 -5
+        if pos + need > len(buf):
+            raise RvzError(-4, "block %d payload %d B over stream" % (b, need))
+        esc = bool(h & RVZ2_ESC_FLAG)
+        w = h & 0x0F
+        chunk = int.from_bytes(buf[pos:pos + need], "little") if need else 0
+        for j in range(RVZ2_BLOCK_LEN):
+            i = b * RVZ2_BLOCK_LEN + j
+            if i >= n:
+                break
+            if esc:                              # 原值直取
+                out[i] = (chunk >> (RVZ2_ESC_BITS * j)) & 0xFFF
+                continue
+            r = (chunk >> (j * w)) & ((1 << w) - 1) if w else 0
+            if i == 0:
+                out[0] = r & 0xFFF
+            elif i == 1:
+                out[1] = (out[0] + rvz_unzz(r)) & 0xFFF
+            else:
+                p = 2 * out[i - 1] - out[i - 2]
+                out[i] = (p + rvz_unzz(r)) & 0xFFF
+        pos += need
+    return out
+
+
+# ---- v2 帧长对比用的三档合成数据（规格 §11.4）-------------------------------
+# 只用整数/确定性噪声（LCG + 3 个均匀数求和），所以每次跑出来逐点相同，
+# 也方便 C/host 侧照抄。目标不是"造好看的数据"，而是**先让 v1 复现真板实测
+# 帧长**（1060–1096 / 608 / 1704 B），再在同一批样本上量 v2。
+
+RVZ_SIM_FS = 115740.0        # H1 采样率（fclk/312）
+
+
+def _lcg_noise(seed, n, sigma):
+    """确定性近似高斯噪声：3 个 LCG 均匀数之和 - 1.5，σ = sigma。"""
+    out = []
+    s = seed & 0xFFFFFFFF
+    for _ in range(n):
+        acc = 0
+        for _ in range(3):
+            s = (s * 1103515245 + 12345) & 0xFFFFFFFF
+            acc += (s >> 8) & 0xFFFF
+        out.append((acc / 65535.0 - 1.5) * 2.0 * sigma)
+    return out
+
+
+def rvz_sim_awg_triangle(f=1000.0, amp=1500.0, mid=2048.0, noise=14.5,
+                         dac_bits=8, seed=1):
+    """档 1：AWG 1 kHz 三角 → 8 bit DAC → ADC 自环（真板 1060–1096 B）。
+
+    DAC 只有 8 位 ⇒ 16 个 ADC 码一个台阶；模拟通路噪声 σ=noise 把二阶差分
+    抬到 ±30…60（规格 §4.4 的归因）。这两项就是 v1 到不了 800 B 的全部原因。
+    """
+    rnd = _lcg_noise(seed, RVZ_NS, noise)
+    full = (1 << dac_bits) - 1
+    out = []
+    for i in range(RVZ_NS):
+        ph = (f * i / RVZ_SIM_FS) % 1.0
+        s = 1.0 - 4.0 * abs(ph - 0.5)                  # -1..1 三角
+        code = int(round((s + 1.0) * 0.5 * full))      # 8 bit DAC 码
+        x = (code / float(full)) * 2.0 * amp - amp + mid + rnd[i]
+        out.append(max(0, min(4095, int(round(x)))))
+    return out
+
+
+def rvz_sim_quiet(sigma=1.2, seed=7):
+    """档 2：安静通道（AWG off，只有噪声；真板 608 B）。"""
+    rnd = _lcg_noise(seed, RVZ_NS, sigma)
+    return [max(0, min(4095, int(round(2048.0 + rnd[i])))) for i in range(RVZ_NS)]
+
+
+def rvz_sim_sine(n=RVZ_NS, cycles=9.5, amp=2047, mid=2048):
+    """纯数字满幅正弦（9.5 周期，与 sim/gen_rv_zip.py 的 vec_sine 同源）。"""
+    import math
+
+    out = []
+    for i in range(n):
+        x = mid + amp * math.sin(2.0 * math.pi * cycles * i / n)
+        out.append(max(0, min(4095, int(round(x)))))
+    return out
+
+
+def rvz_sim_triangle_29k(amp=2000.0, mid=2048.0, seed=3):
+    """档 3：29.1 kHz 三角（4 采样/周期）—— v1 的最差档（真板 1704 B）。
+
+    4 个采样点就是一个周期 ⇒ 二阶差分恒为 ±2*2*amp，几乎所有块都被顶到 12–13 bit。
+    """
+    return rvz_sim_awg_triangle(f=29106.0, amp=amp, mid=mid, noise=0.0, seed=seed)
+
+
+def rvz_frame_sizes(values):
+    """(v1 字节, v2 字节, v2 逃逸块数, v2 块位宽表)。对比表/自测共用。"""
+    widths = rvz2_block_widths(values)
+    return (len(rvz_encode(values)), len(rvz2_encode(values)),
+            sum(1 for w in widths if w == RVZ2_ESC_BITS), widths)
+
+
 # ---- 二进制档 --------------------------------------------------------------
 
 def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None,
@@ -342,13 +585,13 @@ def encode_frame(values, seq=0, ch=0, flags=0, ver=FRAME_VER, env=None, crc=None
     values : 可迭代 int（0..4095）。ENV 帧时是交错的 min,max,min,max,...
     env    : True/False 强制置/清 FLAG_ENV；None 表示由调用方自己给 flags。
     crc    : 给一个错误 CRC 用于造坏帧（自测/故障注入用）；None 表示正确计算。
-    encoding: "raw"（FMT 1，LE16，缺省）/ "pack12"（FMT 2）/ "rvz"（FMT 3）。
-              后两档会按契约置上 FLAG_PACK12/FLAG_RVZ 并清掉 FLAG_ENV。
+    encoding: "raw"（FMT 1，LE16，缺省）/ "pack12"（FMT 2）/
+              "rvz"（FMT 3，v2 —— 现在板子发的）/ "rvz1"（FMT 3，v1 兼容旧流）。
     """
-    if encoding == "rvz":
+    if encoding in ("rvz", "rvz1"):
         vals = [int(v) & 0x0FFF for v in values]
         ns = len(vals)
-        payload = rvz_encode(vals)
+        payload = rvz_encode(vals) if encoding == "rvz1" else rvz2_encode(vals)
         flags |= FLAG_RVZ
         flags &= ~FLAG_ENV
     elif encoding == "pack12":
@@ -407,7 +650,7 @@ def decode_frame(buf, offset=0, max_ns=MAX_NS_HARD, check_crc=True):
     if is_rvz:
         if ns != RVZ_NS:
             raise BadLength("RVZ 帧的 ns 必须是 %d，实际 %d" % (RVZ_NS, ns))
-        # 长度自描述：解析 8 字节头 + 32 个块头才知道 CRC16 在哪。
+        # 长度自描述：解析 8 字节头 + 每个块的头才知道 CRC16 在哪（v1/v2 都在流里）。
         plen = rvz_payload_size(view, offset + HDR_LEN)
     elif is_pack12:
         plen = (ns * 12 + 7) // 8
@@ -913,7 +1156,7 @@ def _selftest():
     good = bytearray(rvz_encode(vec_ramp()))
     codes = []
     bad_magic = bytearray(good); bad_magic[0] = 0x00
-    bad_ver = bytearray(good); bad_ver[2] = 0x02
+    bad_ver = bytearray(good); bad_ver[2] = 0x03   # 0x02 现在是合法的 v2
     bad_blocks = bytearray(good); bad_blocks[3] = 0x1F
     bad_n = bytearray(good); bad_n[4] = 0x00; bad_n[5] = 0x02
     bad_w = bytearray(good[:8]); bad_w.append(0x0F)   # 第一块 w=15
@@ -936,6 +1179,131 @@ def _selftest():
         trunc_ok = True
     check("RVZ 长度自描述（size==len，截断->NeedMoreData）", size_ok and trunc_ok)
 
+    # ------------------------------------------------------------------
+    # RVZ-v2（规格 §11）：块 32→16 + 块内逃逸（w > 9 ⇒ 整块 12 bit 原值）
+    #   ① 5 组向量的 v2 字节流锚点（len + CRC32 + SHA256，与固件 host 编码器同源）；
+    #   ② v1/v2 互解：同一批随机/三角/正弦样本，两条流各自解回原值；
+    #   ③ 块头边界：bits=0 全零块、逃逸块、块头保留位/非法位宽、只有流头没有块；
+    #   ④ 三档代表帧帧长对比（先让 v1 复现真板实测，再在同一批样本上量 v2）。
+    # ------------------------------------------------------------------
+    v2_vectors = [
+        ("ramp", vec_ramp, 80, 0xFEDAC5EB,
+         "6f09642f4293b88b6ad0652a5f82e49b8b06def978036e6ba607a7b2345b93cb"),
+        ("square", vec_square, 112, 0x9E4289BA,
+         "e4d5467b2e73117353e2e9140e0397c156182a0db6044b5a121f172a00b38d78"),
+        ("tri100", vec_tri100, 448, 0x146B7B0D,
+         "15089b7c8ef8b82248568765e052fcaf02fbcdee374e02ca084c63f35724fd8e"),
+        ("lcg", vec_lcg, 1608, 0x45EF8D4C,
+         "cf1c94061e0434a638667d73119d9156cad8379fdf5117402194f8e55f3c1860"),
+        ("dc", vec_dc, 96, 0xEBB0CFC4,
+         "113741bb6e7b92ed5d0a49f9cbe51cf1e13e8ab7c8ceb009f34633100504c1cd"),
+    ]
+    v2_round = True
+    for name, gen, want_len, want_crc, want_sha in v2_vectors:
+        src = gen()
+        stream2 = rvz2_encode(src)
+        got_crc = crc32_ieee(stream2)
+        ok = ((len(stream2) == want_len) and (got_crc == want_crc)
+              and (hashlib.sha256(stream2).hexdigest() == want_sha))
+        v2_round = v2_round and (rvz_decode(stream2) == src)
+        check("RVZ-v2 向量 %-6s（len+CRC32+SHA256）" % name, ok,
+              "len=%d crc=%08x" % (len(stream2), got_crc))
+    check("RVZ-v2 5 组向量编码->解码往返", v2_round)
+    check("RVZ-v2 流头 8 字节 = 52 5A 02 40 00 04 00 00",
+          rvz2_encode(vec_dc())[:8] == b"\x52\x5a\x02\x40\x00\x04\x00\x00")
+
+    # v1 <-> v2：同一批样本两条流都解回原值（"格式升级不改残差定义"）
+    cross_ok = True
+    cross_src = [("随机(LCG)", rnd), ("三角 tri100", vec_tri100()),
+                 ("正弦 9.5 周期", rvz_sim_sine()),
+                 ("自环三角", rvz_sim_awg_triangle())]
+    for _tag, src in cross_src:
+        cross_ok = (cross_ok and (rvz_decode(rvz_encode(src)) == src)
+                    and (rvz_decode(rvz2_encode(src)) == src))
+    check("v1/v2 互解（随机/三角/正弦/自环三角四条样本，两条流各自解回原值）",
+          cross_ok, "n=%d" % len(cross_src))
+
+    # 逃逸块：dc 的第 0 块残差 = v[0] = 2048（12 bit）⇒ 必逃逸；其余 63 块全零
+    dc_s = rvz2_encode(vec_dc())
+    check("v2 逃逸块（dc 首块 H=0x8C / 24 B 原值 / 后面 63 个 bits=0 / 共 96 B）",
+          dc_s[8] == (RVZ2_ESC_FLAG | RVZ2_ESC_BITS) and len(dc_s) == 96
+          and set(dc_s[33:]) == {0x00}
+          and rvz_decode(dc_s) == vec_dc(),
+          "H0=0x%02X len=%d" % (dc_s[8], len(dc_s)))
+
+    # bits=0 全零块：v[] 全 0 ⇒ 64 个块头全 0、没有负载、8+64 = 72 B
+    zero_s = rvz2_encode([0] * RVZ_NS)
+    check("v2 bits=0 全零块（64 个头字节全 0，8+64 = 72 B）",
+          len(zero_s) == 72 and set(zero_s[8:]) == {0x00}
+          and rvz_decode(zero_s) == [0] * RVZ_NS,
+          "len=%d" % len(zero_s))
+
+    # 块头/流头边界 + 负码（与固件 rvz_decode_v2 的 -1..-5 逐条对应）
+    good2 = bytearray(rvz2_encode(vec_ramp()))
+    codes2 = []
+    bads2 = []
+    b = bytearray(good2); b[0] = 0x00;                    bads2.append(b)   # -1 魔数
+    b = bytearray(good2); b[2] = 0x03;                    bads2.append(b)   # -2 版本
+    b = bytearray(good2); b[3] = 0x20;                    bads2.append(b)   # -3 块数
+    b = bytearray(good2); b[3] = 0x00;                    bads2.append(b)   # -3 块数 0
+    b = bytearray(good2); b[4] = 0x00; b[5] = 0x02;       bads2.append(b)   # -4 N
+    b = bytearray(good2); b[8] = 0x0A;                    bads2.append(b)   # -5 w=10
+    b = bytearray(good2); b[8] = 0x8B;                    bads2.append(b)   # -5 逃逸 w=11
+    b = bytearray(good2); b[8] = 0x10;                    bads2.append(b)   # -5 保留位
+    for blob_ in bads2:
+        try:
+            rvz_decode(bytes(blob_))
+            codes2.append(0)
+        except RvzError as exc:
+            codes2.append(exc.code)
+    check("RVZ-v2 负码 -1..-5（含块头保留位/非法位宽/块数 0）",
+          codes2 == [-1, -2, -3, -3, -4, -5, -5, -5], str(codes2))
+
+    # 只有 8 字节流头（一块也没有）：取长度 -> NeedMoreData；解码 -> -4
+    head_only = rvz2_encode(vec_dc())[:8]
+    no_blocks_ok = False
+    try:
+        rvz_payload_size(head_only)
+    except NeedMoreData:
+        no_blocks_ok = True
+    try:
+        rvz_decode(head_only)
+        head_code = 0
+    except RvzError as exc:
+        head_code = exc.code
+    check("v2 块头边界（0 块：只有流头 -> NeedMoreData，解码 -4）",
+          no_blocks_ok and head_code == -4)
+
+    # v2 长度自描述
+    s2_self = rvz2_encode(vec_tri100())
+    size2_ok = rvz_payload_size(s2_self) == len(s2_self)
+    trunc2_ok = False
+    try:
+        rvz_payload_size(s2_self[:-1])
+    except NeedMoreData:
+        trunc2_ok = True
+    check("RVZ-v2 长度自描述（size==len，截断->NeedMoreData）",
+          size2_ok and trunc2_ok)
+
+    # ---- 三档代表帧：v1 复现真板实测，再看 v2 --------------------------
+    print("  -- 三档代表帧（合成数据）--")
+    print("  %-24s %7s %7s %8s %5s" % ("档", "v1 B", "v2 B", "Δ", "逃逸块"))
+    tiers = [
+        ("1 kHz 三角自环", rvz_sim_awg_triangle(), 1060, 1096),
+        ("安静通道", rvz_sim_quiet(), 588, 628),
+        ("29 kHz 三角(4 采样/周)", rvz_sim_triangle_29k(), 1690, 1720),
+    ]
+    v1_real_ok = True
+    for name, vals, lo, hi in tiers:
+        s1, s2, esc, _ws = rvz_frame_sizes(vals)
+        print("  %-24s %7d %7d %+7.1f%% %5d" % (name, s1, s2,
+                                                 100.0 * (s2 - s1) / s1, esc))
+        v1_real_ok = v1_real_ok and (lo <= s1 <= hi)
+    check("三档合成数据的 v1 帧长复现真板实测（1064 / 608 / 1704）", v1_real_ok)
+    check("v2 最坏情况 = 8+64+64*24 = 1608 B（lcg 64 块全逃逸）",
+          len(rvz2_encode(vec_lcg())) == 8 + RVZ2_BLOCKS
+          + RVZ2_BLOCKS * RVZ2_ESC_SIZE)
+
     # FMT 2 成帧 + 流解析
     f2 = encode_frame(samples, seq=21, encoding="pack12")
     frame2, used2 = decode_frame(f2)
@@ -955,7 +1323,14 @@ def _selftest():
           and ev[0]["frame"]["is_rvz"] and ev[0]["frame"]["ns"] == RVZ_NS,
           "kinds=%s payload=%d" % (kinds, ev[0]["frame"]["payload_len"]
                                    if ev else -1))
-    check("FMT3 帧长 = 13 + 4*len", len(f3) == OVERHEAD + len(rvz_encode(samples)))
+    check("FMT3 帧长 = 13 + 4*len", len(f3) == OVERHEAD + len(rvz2_encode(samples)))
+
+    # FMT 3 的 v1 流仍然能解（版本字节分派；老固件/老软核程序照样通）
+    f3v1 = encode_frame(samples, seq=24, encoding="rvz1")
+    fr1, used1 = decode_frame(f3v1)
+    check("FMT3 v1 兼容（encoding='rvz1'）仍能解码",
+          used1 == len(f3v1) and fr1["values"] == samples
+          and fr1["payload_len"] == len(rvz_encode(samples)))
 
     # ENV 与帧型位互斥：同时出现必须判坏帧（而不是猜一个宽度）
     clash = bytearray(encode_frame([1, 2, 3, 4], seq=23, env=True))

@@ -42,6 +42,10 @@ EES-331 真板上跑通，档案 22 项判据 **19/22 已真板 PASS**；#4/#6 �
 | 3（上板） | EES-331 板卡、Vivado 2025.2 + `xsdb`、位流 + ELF | 位流/ELF 在 `artifacts/`，**不在 git 里**，要先用 `fpga/build_min.tcl` 重新综合；`--xsdb` 或 `$env:XSDB` 指到 `xsdb.bat` |
 | 5 的仿真 / 固件段（可选） | `iverilog` + `vvp`、`arm-none-eabi-gcc` | `$env:IVERILOG` / `$env:VVP` / `$env:ARM_GCC`；缺了那几行只是 SKIP，SKIP 不算 PASS |
 
+**本机 git（2026-12-01 实测）**：`E:\Git\cmd\git.exe` 的 DLL 全部缺失，一跑就
+`0xC0000135`（`STATUS_DLL_NOT_FOUND`）。在本仓库一律用 **`D:\tools\MinGit\cmd\git.exe`**；
+要恢复系统 git，重装 Git for Windows（只补 `git.exe` 不解决问题）。
+
 ```powershell
 # 1. 装依赖（只装 Python 包；iverilog / ARM gcc / Vivado / xsdb 只有可选步骤才需要）
 python -m pip install pyserial
@@ -210,8 +214,8 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 - 位流 `artifacts/core_e5/.../impl_1/soc_min_wrapper.bit`，4,045,691 B，
   **WNS 3.817 / WHS 0.029 / 0 failing，DRC 0 Errors**
 - 固件 **21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
-  host 自测 **296 项** PASS、ARM **0 warning**
-- 门禁 `scripts\offline_gate.ps1` **32 项**、`diag/test_raw_replay.py` 32 项、
+  host 自测 **354 ok / 0 FAIL**、ARM **0 warning**
+- 门禁 `scripts\offline_gate.ps1` **33 项**、`diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项
 - **W7 软核卸载（RVZ-v1 帧压缩）已在离线全绿**：PL 里那颗 RISC-V 现在能把一整帧
   1024 个样本压成 88…792 B（`sim/tb_rv_zip_prog.sv` 23 项），ARM 只读结果、解压、
