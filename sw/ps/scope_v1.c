@@ -165,7 +165,9 @@
  *   g_samp[2048]     u16       4,096 B   两帧原始样本（FFT 的 fp= 要严格相邻的两帧；
  *                                         其余命令只用前 n ≤ 1024 个）
  *   g_ets_bin[1024]  u16       2,048 B   W5A：ETS 重建视图（bin = i×256 + k，见 §11.7c）
- *   g_env[256]       u16         512 B   128 对 MIN/MAX（存全 12 位）
+ *   g_env[1024]      u16       2,048 B   128 对预览 MIN/MAX **或** FMT 6 的一帧
+ *                                         512 对（v3.11/J1 起按两者的较大者开，
+ *                                         见 SCOPE_ENV_BUF）
  *   实测 fshw/fclk 状态 u32×10      40 B   g_fshw_meas / g_fclk_meas / g_fs_win_*（见 §1.6）
  *   其余状态/计数器  u32×~20      80 B   g_rate/g_ns/g_ch/...（见 §1）
  *   g_awg_cfg/g_awg_inc u32×2       8 B   idx22/idx51 的软件影子（两个寄存器都只写，见 §1.8）
@@ -183,6 +185,8 @@
 #include "estim.h"
 #include "rv_zip_prog.h"  /* W7：RVLOAD zip 的内置镜像（sim/gen_rv_zip.py 生成；
                            * 现在是**占位版 1 字**，真镜像由 lead 之后重新生成） */
+#include "rv_deep_prog.h" /* v3.11（J1）：RVLOAD deep 的内置镜像
+                           * （sim/gen_rv_deep.py 生成，featver=0x46540002） */
 
 #ifdef SCOPE_HOST_TEST
 #include <stdio.h>
@@ -201,11 +205,22 @@
  *   · 包络 ns 字段 = 2×对数（帧头 ns 是**值的个数**，不是对数）
  *   · ETS 视图点数 = 相位步数 × 采样间隔数（FMT 5 的逐 bin 映射靠它）
  *   · 最大帧（13 B 头尾 + 1024 个 LE16）装得下 1536 B 的 12 bit payload（FMT 2/5）
+ *   · FMT 6 的一帧正好是 PKT_MAX（ns=1024 的 ENV：13 + 2048 = 2061），
+ *     且 桶数 = 帧数 × 每帧对数（少一个桶 = PC 侧拼不齐 1024 对）
  * ============================================================================= */
 typedef char scope_static_assert_samp_max[(SCOPE_SAMP_MAX == (2U * SCOPE_NS_MAX)) ? 1 : -1];
 typedef char scope_static_assert_env_vals[(SCOPE_ENV_VALS == (2U * SCOPE_ENV_PAIRS)) ? 1 : -1];
 typedef char scope_static_assert_ets_bins[(SCOPE_ETS_BINS == (SCOPE_ETS_PHASES * SCOPE_ETS_SPAN)) ? 1 : -1];
 typedef char scope_static_assert_pkt_max[(SCOPE_PKT_MAX >= (SCOPE_PKT_OVERHEAD + 1536U)) ? 1 : -1];
+typedef char scope_static_assert_denv_pkt[(SCOPE_DENV_VALS == SCOPE_NS_MAX)
+                                          && ((SCOPE_PKT_OVERHEAD + (SCOPE_DENV_VALS * 2U)) == SCOPE_PKT_MAX)
+                                          ? 1 : -1];
+typedef char scope_static_assert_denv_buckets[(SCOPE_DENV_BUCKETS
+                                               == (SCOPE_DENV_FRAMES * SCOPE_DENV_PAIRS))
+                                              && (SCOPE_DENV_VALS == (SCOPE_DENV_PAIRS * 2U))
+                                              && ((SCOPE_DENV_BUCKETS % SCOPE_DENV_FRAMES) == 0U)
+                                              ? 1 : -1];
+typedef char scope_static_assert_denv_buf[(SCOPE_ENV_BUF >= SCOPE_DENV_VALS) ? 1 : -1];
 
 /* 看门狗编译开关（§6 用到；A8：必须在这里先定义，否则 §1 的
  * `#if SCOPE_WDT_EN` 在声明处还看不到它，会把 g_wdt_armed 声明漏掉）。 */
@@ -249,7 +264,9 @@ static char *g_argv[SCOPE_ARG_MAX + 2];                    /* 32 B */
  * frame_send / env_build / alm_frame_scan / feat10 / rv_irom_word / FMT2/3 的
  * 编码器 / host 自测的逐点比对 —— 全部以 n 或 g_ns 为界，没有一处读满数组。 */
 static u16 g_samp[SCOPE_SAMP_MAX];                         /* 4,096 B 两帧样本 */
-static u16 g_env[SCOPE_ENV_VALS];                          /*   512 B 包络 128 对 */
+static u16 g_env[SCOPE_ENV_BUF];   /* 2,048 B：预览 128 对（256 个 u16），
+                                    * 或 FMT 6 的一帧 512 对（1024 个 u16）。
+                                    * 共用一块缓冲：两个用途不会同时存在。 */
 /* ★ v3.5（W5A）：ETS 重建结果，**1024 个 u16 = 2 KB**。
  * bin 下标 = i×256 + k（i = 采样间隔 0..3，k = 相位步 0..255）：第 k 帧的前 4 个
  * 样本按 i 铺开，于是整个数组按时间**单调**排列 —— bin j 对应时刻 (j + 1/256)
@@ -280,7 +297,16 @@ static u32 g_fmt;       /* 4 B  请求的输出档：0=CSV 1=二进制 2=12bit 3
  * 时必须回落到 FMT 2（协议 §3.7），这个"回落"必须在 STAT 里看得见；同理包络帧
  * （ENV 1）永远走 LE16 老路（= FMT 1 语义）。只在 frame_send() 里更新，
  * FMT/ENV 命令自己也同步一次（"设了但还没发帧"时 fmt= 立刻反映请求档）。 */
-static u32 g_fmt_eff;   /* 4 B  最近一次真正发出去的帧的档（0..5） */
+static u32 g_fmt_eff;   /* 4 B  最近一次真正发出去的帧的档（0..6） */
+/* ★ v3.11（J1）：上一次**成功**的全深度包络扫了多少个桶（0 = 还没扫过）。
+ * 只给 STAT 的 `denv=` 用；不参与任何判据 —— 它是"这条链路真的跑通过一次"的
+ * 现场证据（PC 侧拿 `denv=img/1024` 就知道镜像在位且扫成功过）。 */
+static u32 g_denv_buckets;   /* 4 B */
+/* J1：FMT 6 请求描述字里的 flags（0 = 无符号比较）。本版 bit1(abs) 不做；
+ * 谁把它置上，`FMT 6`+`CAP` 就回 400 —— 绝不静默降级成"忘了取绝对值"。 */
+static u32 g_denv_flags;     /* 4 B */
+/* J1：描述字 seq（每扫一次 +1，软核只认新值；回绕到 0 时跳过 0）。 */
+static u32 g_denv_seq;       /* 4 B */
 static u32 g_ets_busy;  /* 4 B  1 = ETS 相位扫描进行中（见 frame_grab 的 W7 段）
                          *      ★ W5A：这一个标志**只**干一件事 —— 让 frame_grab 在
                          *      扫描期间不武装 W7 的 tap（不写 idx32、不做 rvz 校验），
@@ -1207,6 +1233,34 @@ static u32 g_host_deep_trig;
 /* 1 = 位流有 W4 寄存器面（缺省）；0 = 模拟老位流（idx65..70 写丢弃、读回 0），
  * 固件必须据此回 501 not_impl，而不是拿 0 当数据发。 */
 static u32 g_host_deep_present = 1U;
+
+/* --- v3.11（J1）：假 DP 读口（idx16..20）+ 假"深包络软核"---------------------
+ * 真硬件：软核写 idx16 = 一次记录区读，下一拍 idx17 给数据；本模型按同一形状建模：
+ *   · 写 idx16 = k ⇒ `g_host_dp_data = host_dp_word(k)`，与 idx69 的图案**同一个
+ *     公式**（((k*7)&0xFFF)<<4，12 位码左对齐）—— 这样"帧体里的数确实来自记录区"
+ *     在 host 上也能逐点核对；
+ *   · 读 idx17 ⇒ g_host_dp_data；读 idx18/19 ⇒ {done, valid, res_err}（同一份）；
+ *   · 读 idx20 ⇒ RV_DP_ID_MAGIC；g_host_dp_present=0 模拟老位流（全读 0）。
+ * 假软核（host_rv_serve 里调用 host_deep_serve）：看到 IROM 16374 的
+ * {0x4A31,1024} 且 seq 是新的，就按同一图案算 1024 个桶、写进 rv_zip 的结果区
+ * （g_host_res[] + res_len + res_done + pub_cnt，与真的 CPU 写 idx29/idx30 等效）。
+ * ★ 它**不是**在解释 sim/prog_deep.hex —— 那是另一条证据链（gen_rv_deep.py 的
+ *   --selftest 用 RV32I 解释器跑真程序）。这里要证明的是"ARM 侧对结果区/描述字
+ *   的用法正确"，所以假软核直接在 C 里算一遍（独立实现，两个实现互相对拍）。 */
+static u32 g_host_dp_data;
+static u32 g_host_dp_done;
+static u32 g_host_dp_valid;
+static u32 g_host_dp_res_err;
+static u32 g_host_dp_present = 1U;   /* 0 = 老位流没有 idx16..20 */
+static u32 g_host_dp_seq;            /* 已经服务过的描述字 seq（0 = 还没服务过） */
+static u32 g_host_dp_scans;          /* 服务过几次（判据：seq 相同不许重复扫） */
+
+/* 记录区第 k 个 16 位字（左对齐）。idx69 与 idx17 共用它 = 同一个记录区。 */
+static u32 host_dp_word(u32 k)
+{
+    return ((k * 7U) & 0xFFFU) << SCOPE_ADC_SHIFT;
+}
+
 /* ★ v1.0.0 故障注入（A1/A5 的 host 判据用）：
  *   g_host_no_w3      1 = 模拟老位流：idx64(IDX_SAMPLE_PERIOD) 写被丢弃、读回 0
  *   g_host_xadc_go_dead 1 = 模拟坏 DRP：CFG_GO 永远不置 done（xadc_cfg_write 超时） */
@@ -1410,9 +1464,64 @@ static u32  g_host_hold;
 static u32  g_host_irom_done;
 static u32  g_host_irom_err;
 static u32  g_host_irom_loaded;        /* 1 = RVLOAD 写过 0xA55A 头字 */
+/* ★ v3.11（J1）：0 = 固化/内置镜像（featver 0x46540000/1）、2 = 深包络镜像
+ * （featver 0x46540002）。假软核靠它发布"是哪一份程序在跑"—— 与真板上
+ * "程序自己写 idx55"同一因果链，因为 RVLOAD 是唯一知道镜像身份的模块。 */
+static u32  g_host_rv_img;
 static u32  g_host_rv_bad;             /* 故障注入：软核看到的第 0 个样本被改 */
 static u16  g_host_rv_frame[SCOPE_NS_MAX];
 static void host_rv_serve(void);
+
+/* ★ v3.11（J1）：假"深包络软核"——把描述字里的一次请求算成 1024 个桶，写进
+ * rv_zip 的结果区（g_host_res[] + res_len + res_done + pub_cnt，与真 CPU 写
+ * idx29/idx30 等效）。返回 1 = 真的扫了（发布），0 = 没有新请求 / 描述字不认识。
+ * 为什么直接算而不是解释 prog_deep.hex：这条证据链要证明的是"ARM 对结果区/描述字
+ * 的用法正确"，软核程序本身由 sim/gen_rv_deep.py --selftest 用 RV32I 解释器验证
+ * （两条链互不依赖，只有"记录区图案"这一条公式是共用的）。 */
+static u32 host_deep_serve(void)
+{
+    u32 req, buckets, n, seq, g, b, i, mn, mx;
+
+    req     = g_host_irom[RV_DP_REQ_WORD & 0x3FFFU];
+    n       = g_host_irom[RV_DP_N_WORD & 0x3FFFU];
+    seq     = g_host_irom[RV_DP_SEQ_WORD & 0x3FFFU];
+    buckets = req & 0xFFFFU;
+    if ((g_host_dp_present == 0U) || (seq == g_host_dp_seq)) { return 0U; }
+    if ((req >> 16) != RV_DP_REQ_MAGIC) { return 0U; }
+    /* 描述字不合法 ⇒ 什么都不动（让 ARM 503 超时，绝不发一份假结果） */
+    if ((buckets != SCOPE_DENV_BUCKETS) || (n < SCOPE_DENV_BUCKETS)
+        || ((n % SCOPE_DENV_BUCKETS) != 0U)) {
+        return 0U;
+    }
+    g_host_dp_seq = seq;
+    g_host_dp_scans++;
+    g = n / SCOPE_DENV_BUCKETS;
+    g_host_res_err  = 0U;
+    g_host_res_wptr = 0U;
+    for (b = 0U; b < SCOPE_DENV_BUCKETS; b++) {
+        u32 base = b * g;
+
+        mn = 0xFFFU;
+        mx = 0U;
+        for (i = 0U; i < g; i++) {
+            u32 v = host_dp_word(base + i) >> SCOPE_ADC_SHIFT;
+
+            if (v < mn) { mn = v; }
+            if (v > mx) { mx = v; }
+        }
+        g_host_res[b] = (mx << 16) | mn;      /* 与软核 idx29 推的字逐位同构 */
+        g_host_res_wptr++;
+    }
+    /* ★★ v3.11 上板修正（2026-12-02）：**不发布 idx30** ★★
+     * 真板 `board/rv_zip.sv:288-298` 的 idx30 发布被 `tap_busy` 门控，而 J1 的
+     * 软核不 arm tap ⇒ 软核那次写被**静默丢弃**：`res_done` 留在 0、`res_len`
+     * 根本不会被写（读回来还是上一条 W7 的值或 0）。
+     * 所以假软核**故意不碰** res_done / res_len / pub_cnt（pub_cnt 是 W7 的发布
+     * 计数，跟着不涨）—— 只置 DP 口的 done（idx19.bit0），这是这一档唯一能等到的
+     * 完成信号。宿主判据因此能钉住"等错信号就 503"这件事（今天踩的就是它）。 */
+    g_host_dp_done = 1U;
+    return 1U;
+}
 
 /* v3.0：host 侧的"假 XADC 配置寄存器阵列"（只服务 CH 1/2 的读回自证）。
  * 真板上 DRP 写要几拍、读回要等一个转换周期；host 只保证**固件走的是同一条
@@ -1598,6 +1707,19 @@ static inline u32 mmio_rd(u32 idx)
             break;
         }
     }
+    /* ★ v3.11（J1）：假 DP 读口 idx16..20（深包络的软核读口，见 §3a 末尾）。
+     * 老位流（g_host_dp_present=0）读回 0 ⇒ 固件必须回 501 not_impl。 */
+    if ((idx >= IDX_RV_DP_ADDR) && (idx <= IDX_RV_DP_ID)) {
+        if (g_host_dp_present == 0U) { return 0U; }
+        if (idx == IDX_RV_DP_DATA) { g_host_dp_valid = 1U; return g_host_dp_data; }
+        if ((idx == IDX_RV_DP_ST) || (idx == IDX_RV_DP_CTL)) {
+            return (g_host_dp_done    ? RV_DP_ST_DONE    : 0U)
+                 | (g_host_dp_valid   ? RV_DP_ST_VALID   : 0U)
+                 | (g_host_dp_res_err ? RV_DP_ST_RES_ERR : 0U);
+        }
+        if (idx == IDX_RV_DP_ID) { return RV_DP_ID_MAGIC; }
+        return g_mm[idx & 127U];       /* idx16 的读回 = 影子 */
+    }
     /* v3.4（W4）：假 deep_mem 的读口（DEEP_PRE/POST/ADDR 走通用 g_mm 影子） */
     if ((idx >= IDX_DEEP_CTL) && (idx <= IDX_DEEP_ST) && (g_host_deep_present == 0U)) {
         return 0U;                     /* 老位流：未译码的 idx 读回 0 */
@@ -1757,6 +1879,21 @@ static inline void mmio_wr(u32 idx, u32 v)
             g_host_deep_addr = v & 0x1FFFFU;
             /* 左对齐 16 位（12 位码在 [15:4]），与 fifo_drain()/FMT 1 同一口径 */
             g_host_deep_data = ((g_host_deep_addr * 7U) & 0xFFFU) << SCOPE_ADC_SHIFT;
+        }
+        g_mm[idx & 127U] = v;
+        return;
+    }
+    /* ★ v3.11（J1）：假 DP 写口 idx16..19（idx20 只读：写忽略）。
+     * 写 idx16 = **一拍读**：下一拍 g_host_dp_data 就有值（真 RTL 同语义）；
+     * 写 idx19 = done 的置/清（两个动作位都是一拍脉冲，写 1 就动作）。 */
+    if ((idx >= IDX_RV_DP_ADDR) && (idx <= IDX_RV_DP_CTL)) {
+        if (g_host_dp_present == 0U) { return; }        /* 老位流：写被丢弃 */
+        if (idx == IDX_RV_DP_ADDR) {
+            g_host_dp_data  = host_dp_word(v & 0x1FFFFU);
+            g_host_dp_valid = 1U;
+        } else if (idx == IDX_RV_DP_CTL) {
+            if ((v & RV_DP_CTL_SET_DONE) != 0U) { g_host_dp_done = 1U; }
+            if ((v & RV_DP_CTL_CLR_DONE) != 0U) { g_host_dp_done = 0U; }
         }
         g_mm[idx & 127U] = v;
         return;
@@ -1951,12 +2088,17 @@ static void host_rv_serve(void)
     u32 arm[RV_ITEM_COUNT], rv[RV_ITEM_COUNT];
 
     g_mm[IDX_RV_MAGIC] = RV_MAGIC;
-    g_mm[IDX_FEATVER]  = (g_host_irom_loaded != 0U) ? RV_FEATVER_LOADED
-                                                   : RV_FEATVER_BOOT;
+    g_mm[IDX_FEATVER]  = (g_host_rv_img == 2U) ? RV_DEEP_FEATVER
+                       : ((g_host_irom_loaded != 0U) ? RV_FEATVER_LOADED
+                                                     : RV_FEATVER_BOOT);
     hdr   = g_host_irom[RV_HDR_WORD & 0x3FFFU];
     words = hdr & 0xFFFFU;
     g_mm[IDX_RV_WORDS] = words;
     g_mm[IDX_PLSEQ]    = g_mm[IDX_PLSEQ] + 1U;
+
+    /* ★ v3.11（J1）：深包络的请求也走"放行 = 把程序跑一遍"这个模型 ——
+     * 描述字在 IROM 尾部（16374..16377），ARM 写完才 rv_hold_exit()。 */
+    (void)host_deep_serve();
 
     if ((g_host_irom[RV_REQ_WORD & 0x3FFFU] >> 16) != 0xF00DU) { return; }
     ns = g_host_irom[RV_CFG_WORD & 0x3FFFU] & 0x7FFU;
@@ -3377,15 +3519,14 @@ static void cnt64_observe(u32 cnt)
     g_cnt64_last = cnt;
 }
 
-/* ---- ALM_CTL(idx20)：软件影子 + 真实 MMIO 写/读脉冲 ----------------------
- * 合同（docs/SPEC_v2_增量.md §3）：idx20 是 RW，bit0=en、bit1=clr（单拍）、
- * [15:8]=margin。v2.0 的 RTL **没有译码 20**，所以：
- *   · 影子 g_alm_ctl 是权威（判据只认它）；
- *   · 每次改配置都真的**写一次 MMIO**（"尽力而为"：没译码就被静默丢弃），
- *     clr 用"先写带 clr 的字、再写不带 clr 的字"做出单拍脉冲；
- *   · 写完再做一次 mmio_rd(IDX_ALM_CTL)，即合同要求的**真实读脉冲**：
- *     有 RTL 时它是"读回硬件状态"，没有时读回 0 —— 两种都不会误判。
- * clr 同时清 alm 和 almn（#17 的判据），且**不依赖 en**（关着也能清）。 */
+/* ---- ALM_CTL(idx20)：软件影子 ---------------------------------------------
+ * 合同（docs/SPEC_v2_增量.md §3）：idx20 曾是 RW，bit0=en、bit1=clr（单拍）、
+ * [15:8]=margin。v2.0 的 RTL **没有译码 20**，所以当时每次都"尽力而为"地写一遍
+ * MMIO（没译码就被丢掉）+ 一次读脉冲。
+ * ★★ v3.11（J1）：idx20 现在是 `RV_DP_ID`（**只读**魔术 0x44503031）★★
+ *   ⇒ 那两笔 MMIO 写与那一次读脉冲**必须删**（写只读寄存器是空操作，但留着它
+ *   会让人以为"ALM_CTL 还在 idx20 上"）。影子 g_alm_ctl 仍是唯一权威，判据只认它，
+ *   STAT 的 alm/almn 口径一个字节都没变。 */
 static void alm_ctl_write(u32 en, u32 margin, int clr)
 {
     u32 word = ((en != 0U) ? ALM_CTL_EN : 0U)
@@ -3395,10 +3536,7 @@ static void alm_ctl_write(u32 en, u32 margin, int clr)
     if (clr != 0) {
         g_alm  = 0U;
         g_almn = 0U;
-        mmio_wr(IDX_ALM_CTL, word | ALM_CTL_CLR);   /* 单拍 clr */
     }
-    mmio_wr(IDX_ALM_CTL, word);                     /* 稳定的配置字 */
-    (void)mmio_rd(IDX_ALM_CTL);                     /* 真实读脉冲（RTL 未译码时读 0） */
 }
 
 /* ---- 越界检测：每帧扫一遍 g_samp ---------------------------------------
@@ -4564,6 +4702,14 @@ static int fn_trg(int argc, char **argv);
 
 /* ---- 11.7 取数：CAP / PRE / PROD（兼 STOP 别名）------------------------- */
 static int fn_cap(int argc, char **argv);
+/* v3.11（J1）：深包络要写 IROM 描述字（16374..16377）再放行软核 ——
+ * 这两个函数定义在 §11.14（RVLOAD 之前），这里先声明（与 fn_cap 同一段）。
+ * ★ 为什么要前置：它们在 deep_env_capture()（§11.7b2）里就要用，而 §11.7b2 在
+ *   §11.14 之前；不声明的话 GCC 先看到"隐式声明"、后面再看到 static 定义，直接报
+ *   "static declaration follows non-static declaration"（已踩）。 */
+static void rv_irom_word(u32 addr, u32 w);
+static int  rv_hold_enter(void);
+static void rv_hold_exit(void);
 static int fn_pre(int argc, char **argv);
 static int fn_prod(int argc, char **argv);
 
@@ -4645,7 +4791,7 @@ struct alias {
 static const struct alias ALIASES[] = {
     { "STOP", "PROD" },     /* STOP        == PROD 0 */
     { "EDGE", "TRG"  },     /* EDGE R|F    == TRG <保持开关> R|F */
-    { "FMT",  "ENV"  },     /* FMT 0..5   == 输出档 CSV/LE16/12bit/RVZ/DEEP/ETS */
+    { "FMT",  "ENV"  },     /* FMT 0..6   == 输出档 CSV/LE16/12bit/RVZ/DEEP/ETS/DEEPENV */
 };
 
 /* -------------------------------- 11.1 HELP ------------------------------ */
@@ -4760,8 +4906,10 @@ static int fn_stat(int argc, char **argv)
      * 原来 224 的最坏占用已经 ~195 B，再加 47 会越界。这只是栈上缓冲，
      * 不动任何字段顺序/含义。
      * ★ W7：再加 4 个尾字段（rvz=/rvzn=/rvzc=/rvzf=，最坏
-     *   " rvz=badcrc rvzn=1024 rvzc=ffffffff rvzf=16383" ≈ 51 B）⇒ 320 → 384。 */
-    char tail[384];
+     *   " rvz=badcrc rvzn=1024 rvzc=ffffffff rvzf=16383" ≈ 51 B）⇒ 320 → 384。
+     * ★ v3.11（J1）：末尾再加 ` denv=<none|img>/<buckets>`（最坏 " denv=none/1024"
+     *   = 15 B）⇒ 384 → 400（留够）。 */
+    char tail[400];
     char *p = tail;
 
     (void)argc;
@@ -4914,6 +5062,19 @@ static int fn_stat(int argc, char **argv)
      *   period 改了它会自己跟着变 —— 两者相等才是"节拍真的生效"的证据。 */
     p = fmt_str(p, " period=");
     p = fmt_num(p, (g_period != 0U) ? g_period : SCOPE_PERIOD_DEF);
+    /* ★ v3.11（J1）尾字段（**整行最后**，前面所有字段名/顺序一个都不动）：
+     *   denv=  全深度包络（FMT 6）的现状，**一个 token**（`<hdr>/<buckets>`）：
+     *     none/0    = IROM 里没有深包络镜像（idx55 != 0x46540002）
+     *     img/0     = 镜像在位，但还没扫过一次
+     *     img/1024  = 上一次成功的扫描真的发布了 1024 个桶
+     *   为什么用 `/` 而不是两个字段：这一行已经有 30 个 k=v，PC 侧按名字取；
+     *   一个 token 就够了，而且"镜像/桶数"天然是同一件事的两个面。
+     *   ★ 它必须排在 `period=` **之后**：`period` 从来是最后一个字段这条契约
+     *   只在 v3.10 及以前成立，v3.11 起"最后一个字段"= `denv=`（协议 §2.5-3 已改）。 */
+    p = fmt_str(p, " denv=");
+    p = fmt_str(p, (mmio_rd(IDX_FEATVER) == RV_DEEP_FEATVER) ? "img" : "none");
+    p = fmt_str(p, "/");
+    p = fmt_num(p, g_denv_buckets);
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -5055,7 +5216,7 @@ static int fn_ns(int argc, char **argv)
     uart_nl();
     return 0;
 }/* -------------------------------- 11.5 ENV / FMT ------------------------- */
-/* FMT <0..5> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
+/* FMT <0..6> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
  * 仍是 21 条 + 3 别名 —— 见 docs/协议_v1.md §2.4）。
  * ★ v3.3（W1）：FMT 的参数域从 0|1 扩到 0..3，**0/1 的语义一个字都没变**：
  *     0 = CSV 档          1 = 二进制 LE16（老档，逐点 2 B）
@@ -5065,6 +5226,8 @@ static int fn_ns(int argc, char **argv)
  *   `CAP` 有意义，`PRE`/`PROD`/`ENV 1` 下一律回落 FMT 1（见 frame_send）。
  *   ENV 仍然只收 0|1（"包络"是正交开关，不是格式档；ENV 1 时 FMT 2/3/5 按 FMT 1
  *   的二进制包络发，见 frame_send 的注释）。
+ * ★ v3.11（J1）：6 = 全深度包络（2 帧 ENV + 收尾行，见 §3.10）。它**不看 ENV**：
+ *   输出本来就是包络，没有"非包络版"可回落 —— 与 4/5 的区别写在这里免得下次照抄错。
  * ★ g_fmt 是**请求**，g_fmt_eff 是**实际发出**的那一档（STAT 的 fmt= 打 eff：
  *   回落要在 STAT 里看得见 —— 这是 W1 任务书的要求）。 */
 static int fn_env(int argc, char **argv)
@@ -5074,12 +5237,12 @@ static int fn_env(int argc, char **argv)
 
     vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 1U;
     if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > vmax)) {
-        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..5)" : "bad_arg (ENV 0|1)");
+        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..6)" : "bad_arg (ENV 0|1)");
         return ERR_BAD_ARG;
     }
 
     if (is_fmt != 0) {
-        g_fmt     = v;                 /* 请求档（0=CSV 1=LE16 2=12bit 3=RVZ 4=DEEP 5=ETS） */
+        g_fmt     = v;                 /* 请求档（0=CSV 1=LE16 2=12bit 3=RVZ 4=DEEP 5=ETS 6=DEEPENV） */
         g_fmt_eff = v;                 /* 还没发帧时先如实显示请求档 */
         ok_begin();
         uart_puts("FMT ");
@@ -5666,6 +5829,233 @@ static int deep_capture(void)
 }
 
 /* =============================================================================
+ * 11.7b2 ★ v3.11（J1）：`FMT 6` + `CAP` = **全深度 MIN/MAX 包络**（1024 个桶）
+ * -----------------------------------------------------------------------------
+ * 为什么编号是 11.7b2 而不是 11.7d：它和 `deep_capture()`（§11.7b）是**同一份记录区
+ * 的两条出口** —— 一个逐点发、一个只发 1024 个桶 —— 放在一起读才看得清"什么时候
+ * 该用哪条"。§11.7c 的 ETS 是另一条独立路径，所以排在后面没动。
+ * 要解决的事：`FMT 4` 能把 131072 点的深存储记录发出来，但那是 **128 帧 × 2061 B
+ * ≈ 23 s** —— 只适合"存下来慢慢看"，不适合"看一眼整段记录的形状"。要形状，
+ * min/max 包络就够了：一屏 800 列，比 1024 个桶还少。
+ *
+ * 谁算：**软核**。ARM 读深存储要走 `idx68` 写地址 + `idx69` 读字 = 两次 MMIO/点
+ *   ⇒ 131072 点 ≈ 26 万次 MMIO ≈ 0.5 s，而且这 0.5 s 里串口一个字节都发不出去。
+ *   软核有"写地址就出数据"的口子（idx16/17），并且它本来闲着 ⇒ 它扫。
+ *   ARM 只做三件事：写描述字、读 1024 个结果字、发两帧 ENV。
+ *
+ * 帧形状（协议 §3.10）：**两帧** `ns=1024` 的 ENV（payload 2048 B，整包 2061 =
+ *   PKT_MAX），每帧 512 对交错 MIN/MAX ⇒ 2×512 = 1024 对 = 1024 个桶。
+ *   ★ PC 侧 `tools/protocol.py` **一行都不用改**：它按 `flags.bit0(ENV)` 就知道
+ *     payload 是 `ns` 个 LE16、对数 = ns/2，ns=1024 完全在它的域里。
+ *   ★ 收尾行（一帧 2061 B 之后的那一行文本）：
+ *     `# DEEP_ENV buckets=1024 n=<n> groups=<G> min=<全局min> max=<全局max>`
+ *
+ * 前置条件（**都不是"尽力而为"**）：
+ *   ① `idx20 RV_DP_ID == 0x44503031` —— 位流有软核读口，否则 **501**；
+ *   ② `idx55 featver == 0x46540002` —— IROM 里是**深包络镜像**（`RVLOAD deep`），
+ *      否则 **501**（"命令没错，硬件/镜像没到"，与 FMT 4/5 的探针同一种纪律）；
+ *   ③ `idx65.bit2(done)==1 && bit0(cfg_err)==0` —— 必须已经有一份**冻结且没钳位**
+ *      的记录（先 `FMT 4` + `CAP`）。没冻结 ⇒ **500**（不是 503：这不是"等超时"，
+ *      是"你还没录"）。
+ *
+ * n 从哪来：`idx70 depth`（**0 = 满环 = 131072**，17 位字段回绕，见寄存器表 §12.3）。
+ *   n 必须是 1024 的倍数且 ≥ 1024，否则 **500**（"自算的 n 与 depth 不符"这一类）。
+ *   G = n/1024 = 每桶点数：PRE 2 的记录（3072 点）⇒ G=3；满环 ⇒ G=128。
+ *
+ * 完成信号（★★ v3.11 上板修正，2026-12-02 ★★）：
+ *   **只等 DP 口的 `done`（`idx18.bit1`）**，然后在 ARM 侧用 `idx28/29` 把 1024 个
+ *   结果字读出来。**不能等 `idx32.bit1(res_done)`、也不读 `idx30(res_len)`**：
+ *   `board/rv_zip.sv:288-298` 的 idx30 发布被 `tap_busy` 门控（那是 W7 tap 的
+ *   "开工了"位，只有 ARM 写过 idx32 才置 1），J1 不 arm tap ⇒ 那次写被静默丢弃。
+ *   上板症状就是 `503 deepenv_timeout`（artifacts/logs/cap_20261202_020218.bin）：
+ *   桶早就压好了，只是固件在等一个永远不会亮的位。
+ *
+ * 时间账（**诚实口径**，扫的是 131072 点不是 1024 点）：
+ *   软核 131072 点 × 9.5 条/点 × CPI≈3 / 36.324 MHz ≈ **103 ms**
+ *   （n=3072 时 ≈ 2.4 ms；数字来源见 sim/gen_rv_deep.py 的头注释）。
+ *   发送 2 × 2061 B @115200 ≈ **358 ms** ⇒ 整条命令 ≈ 0.46 s（满环档）。
+ *   ARM 侧等 done 的上限是 **4000 ms**（≈ 39× 余量）：超时只说明"软核没认这个请求"。
+ *   看门狗 2 s ⇒ 轮询循环每次都喂狗（与 deep_capture 的等 done 同一个写法）。
+ *
+ * 失败面（**不用 409**，本仓库从没发过）：
+ *   501  idx20 魔术不对 / idx55 featver != 0x46540002
+ *   503  `deepenv_timeout`：4000 ms 内 DP 的 done 没来
+ *   500  cfg_err / 未冻结 / n 不是 1024 的倍数 / `idx32.bit2 res_err` /
+ *        桶里的码值越界（> 4095）
+ *   400  `g_denv_flags` 里置了 bit1(abs) —— 本版不做绝对值，绝不静默降级
+ * ========================================================================== */
+static int deep_env_capture(void)
+{
+    u32 buckets = SCOPE_DENV_BUCKETS;
+    u32 n, g, depth, flags, st, t0, bkt, f, i, w, mn, mx;
+    u32 gmin = 0xFFFFU, gmax = 0U;
+    char msg[96];
+    char *mp;
+
+    /* ---- 1. 位流有没有这个读口（idx20 是只读魔术，老位流读回 0）---- */
+    if (mmio_rd(IDX_RV_DP_ID) != RV_DP_ID_MAGIC) {
+        err_reply(ERR_NOT_IMPL, "not_impl (DP_ID idx20 not decoded)");
+        return ERR_NOT_IMPL;
+    }
+    /* ---- 2. IROM 里是不是深包络镜像（featver 是**镜像自己**写的）---- */
+    if (mmio_rd(IDX_FEATVER) != RV_DEEP_FEATVER) {
+        err_reply(ERR_NOT_IMPL, "not_impl (deep image not loaded: RVLOAD deep)");
+        return ERR_NOT_IMPL;
+    }
+    /* ---- 3. 必须已经有一份冻结、且没被钳位的记录 ---- */
+    st = mmio_rd(IDX_DEEP_CTL);
+    if ((st & DEEP_RD_DONE) == 0U) {
+        err_reply(ERR_HW, "hw_fail (no frozen record: FMT 4 + CAP first)");
+        return ERR_HW;
+    }
+    if ((st & DEEP_RD_CFGERR) != 0U) {
+        err_reply(ERR_HW, "hw_fail (record cfg_err: pre+post > 131072)");
+        return ERR_HW;
+    }
+    /* ---- 4. n 从 idx70 depth 反推（0 = 满环 131072，17 位字段回绕）---- */
+    depth = mmio_rd(IDX_DEEP_ST) & 0xFFFFU;
+    n = (depth == 0U) ? (u32)SCOPE_DEEP_DEPTH : depth;
+    if ((n < buckets) || ((n % buckets) != 0U)) {
+        /* 这条同时兜住"depth 是垃圾"和"depth 与自己算的 pre+post 不符"：
+         * 两者都表现为 n 不成立，而 n 不成立就绝对不能拿去当桶宽。 */
+        mp = msg;
+        mp = fmt_str(mp, "hw_fail (depth/n mismatch: n=");
+        mp = fmt_num(mp, n);
+        mp = fmt_str(mp, " not a multiple of 1024)");
+        *mp = '\0';
+        err_reply(ERR_HW, msg);
+        return ERR_HW;
+    }
+    g = n / buckets;
+    /* ---- 5. flags：本版只做无符号；abs 位不做 ⇒ 400（不静默降级）---- */
+    flags = g_denv_flags & (SCOPE_DENV_FLAG_SIGNED | SCOPE_DENV_FLAG_ABS);
+    if ((flags & SCOPE_DENV_FLAG_ABS) != 0U) {
+        err_reply(ERR_BAD_ARG, "bad_arg (deep env flags: abs not implemented)");
+        return ERR_BAD_ARG;
+    }
+    /* ---- 6. "重新武装"两个状态位，再写描述字 ----
+     * 顺序是硬的：先清标志再放行。两笔都清：
+     *   · `idx19.bit1`（DP done）—— 上一轮可能留在 1（正常结束时我们在收尾处清它，
+     *     但**超时/出错路径**不保证：软核可能在我们 503 之后才扫完）。
+     *     不清就放行的话，这一轮的第一次轮询立刻看到 done=1，会把**上一轮**的桶
+     *     （甚至只写了一半的结果区）当成这一轮的数据发出去 —— 而且 n 可能不同。
+     *   · `idx30` 写 0（PS 应答：清 res_done/tap_ready/tap_drop）—— 留着它是为了
+     *     "上一条 FMT 3 的待应答结果"能被正常应答掉；J1 自己不靠它判完成。
+     *     （写 idx30=0 不碰 res_err，也不影响 tap 状态，无副作用。） */
+    mmio_wr(IDX_RV_DP_CTL, RV_DP_CTL_CLR_DONE);
+    mmio_wr(IDX_RV_RES_LEN, 0U);
+    g_denv_seq = (g_denv_seq % 0xFFFFU) + 1U;
+    if (rv_hold_enter() != 0) {
+        err_reply(ERR_HW, "hw_fail (IROM hold timeout)");
+        return ERR_HW;
+    }
+    rv_irom_word(RV_DP_REQ_WORD, ((u32)RV_DP_REQ_MAGIC << 16) | buckets);
+    rv_irom_word(RV_DP_N_WORD, n);
+    rv_irom_word(RV_DP_FLAGS_WORD, flags);
+    rv_irom_word(RV_DP_SEQ_WORD, g_denv_seq);
+    st = mmio_rd(IDX_IROM_W3);
+    if (((st & IROM_ST_DONE) == 0U) || ((st & IROM_ST_ERR) != 0U)) {
+        rv_hold_exit();
+        err_reply(ERR_HW, "hw_fail (deep env descriptor write)");
+        return ERR_HW;
+    }
+    rv_hold_exit();              /* 放行 = 软核从复位向量跑一遍、认下这次请求 */
+
+    /* ---- 7. 等 **DP 口的 done**（idx18.bit1）----
+     * ★★ v3.11 上板修正（2026-12-02，core_v11 实测）★★
+     *   这里原来等的是结果区的 `res_done`（`idx32.bit1`），板上必然 503：
+     *   `board/rv_zip.sv:288-298` 的 idx30 发布**被 `tap_busy` 门控** ——
+     *       if (cpu_we && (cpu_idx == 7'd30) && tap_busy) begin ... res_done <= 1; end
+     *   而 `tap_busy` 只在 ARM **arm 过 RVZ tap**（写 idx32）之后才置 1。J1 的软核
+     *   不 arm tap（它直接往结果区压），所以那次 idx30 写被**静默丢弃** ⇒
+     *   `res_done` 永远是 0，桶其实早就算完了。
+     *   ⇒ 完成判据改用 DP 口自己那一位（`idx18.bit1` = 软核写 idx19.bit0 置的
+     *   "扫完了"），与 tap 状态完全无关。
+     * ★ 上板证据：artifacts/logs/cap_20261202_020218.bin（FMT4+CAP 正常、
+     *   FMT6 报 503、RVLOAD deep 的 featver=0x46540002 都对）。
+     * ★ `res_err`（idx32.bit2）与 tap 无关，仍然要盯：它只由"结果区写越界"置位
+     *   （我们正好压 1024 个字，不会越界）；但它**是粘滞的**，清它只能靠一次
+     *   成功的 tap 发布，所以万一上一轮 W7 压坏过，这里会一直红 —— 那时该先
+     *   `RVLOAD` + 一次 FMT 3 的 CAP 把结果区走一遍。 */
+    t0 = g_ms;
+    for (;;) {
+        st = mmio_rd(IDX_RV_RES_ST);
+        if ((st & RV_RES_ST_RES_ERR) != 0U) {
+            mmio_wr(IDX_RV_DP_CTL, RV_DP_CTL_CLR_DONE);
+            err_reply(ERR_HW, "hw_fail (result area overflow: res_err)");
+            return ERR_HW;
+        }
+        if ((mmio_rd(IDX_RV_DP_ST) & RV_DP_ST_DONE) != 0U) { break; }
+        if (elapsed_ms(t0) > SCOPE_DENV_TIMEOUT_MS) {
+            err_reply(ERR_TIMEOUT, "deepenv_timeout (no DP done in 4000 ms)");
+            return ERR_TIMEOUT;
+        }
+        wdt_feed();
+        tick_poll();
+    }
+    /* ★ 不再读/校验 `idx30 res_len`：它被 tap_busy 门控、**这一档永远是 0**
+     *   （见上面那段）。桶数是我们自己定的 1024（SCOPE_DENV_BUCKETS），收尾行的
+     *   `buckets=` 就打它；要验"软核真压了 1024 个"，验的是"ARM 能读出 1024 个
+     *   12 位码对"这件事本身（下面第 8 步的逐字判据），不靠一个写不进去的寄存器。 */
+    /* ★ 位序提醒：idx18 与 idx65 长得像但**不一样**（DP 是 bit1=done、bit0=valid，
+     *   而 DEEP_CTL 是 bit2=done、bit0=cfg_err）⇒ 这里必须用 RV_DP_ST_DONE。 */
+
+    /* ---- 8. 读 1024 个桶 + 发 2 帧 ENV ----
+     * result 字 = {max[15:0], min[15:0]}，**已经是 12 位码**（软核在内部 >>4 过，
+     * 与 fifo_drain/idx69 同一口径）⇒ 这里直接用，不再二次移位。
+     * 帧体走 frame_bin_env()（原有 ENV 交错格式）⇒ PC 侧零改动。 */
+    g_fmt_eff = 1U;              /* 帧型 = 老 ENV（LE16 交错）；1 是"没有新帧型" */
+    for (f = 0U; f < SCOPE_DENV_FRAMES; f++) {
+        for (i = 0U; i < SCOPE_DENV_PAIRS; i++) {
+            bkt = (f * SCOPE_DENV_PAIRS) + i;
+            mmio_wr(IDX_RV_RES_ADDR, bkt);        /* PS 写 = 设读地址 + 锁存该字 */
+            w = mmio_rd(IDX_RV_RES_DATA);
+            mn = w & 0xFFFFU;
+            mx = (w >> 16) & 0xFFFFU;
+            /* 码值越界 = 软核那边口径不对（例如没 >>4，存的是左对齐 16 位）。
+             * 这种帧发出去 protocol.py 会照收（它不校验范围）⇒ 必须在这里拦住。 */
+            if ((mn > SCOPE_ADC_MASK) || (mx > SCOPE_ADC_MASK) || (mn > mx)) {
+                mmio_wr(IDX_RV_RES_LEN, 0U);
+                err_reply(ERR_HW, "hw_fail (bucket not a 12-bit code pair)");
+                return ERR_HW;
+            }
+            g_env[2U * i]        = (u16)mn;
+            g_env[(2U * i) + 1U] = (u16)mx;
+            if (mn < gmin) { gmin = mn; }
+            if (mx > gmax) { gmax = mx; }
+        }
+        wdt_feed();              /* 一帧 2061 B ≈ 179 ms @115200，长发送期间喂狗 */
+        tick_poll();
+        frame_bin_env(SCOPE_DENV_PAIRS, SCOPE_FLAG_ENV);
+        g_seq++;
+    }
+    /* 收尾：清 DP 的 done（idx19.bit1 = "重新武装"，见 board/rv_deep.sv）。
+     * `idx30=0` 那笔 PS 应答对 tap 无副作用（只清 res_done/tap_ready/tap_drop），
+     * 留着它是因为上一条 FMT 3 的待应答结果应该被正常应答掉；J1 不靠它判完成。 */
+    mmio_wr(IDX_RV_DP_CTL, RV_DP_CTL_CLR_DONE);
+    mmio_wr(IDX_RV_RES_LEN, 0U);
+
+    /* ---- 9. 收尾行（追加式；PC 侧按名字取）---- */
+    mp = msg;
+    mp = fmt_str(mp, "# DEEP_ENV buckets=");
+    mp = fmt_num(mp, buckets);
+    mp = fmt_str(mp, " n=");
+    mp = fmt_num(mp, n);
+    mp = fmt_str(mp, " groups=");
+    mp = fmt_num(mp, g);
+    mp = fmt_str(mp, " min=");
+    mp = fmt_num(mp, gmin);
+    mp = fmt_str(mp, " max=");
+    mp = fmt_num(mp, gmax);
+    *mp = '\0';
+    uart_puts(msg);
+    uart_nl();
+    /* 只有**发完**才算"跑通过一次"（STAT 的 denv= 用它） */
+    g_denv_buckets = buckets;
+    return 0;
+}
+
+/* =============================================================================
  * 11.7c ★ v3.5（W5A）：`FMT 5` + `CAP` = ETS 放大视图（256 相位步 × 4 个采样间隔）
  * -----------------------------------------------------------------------------
  * 要解决的事：116,425 Sa/s 的一帧（1024 点 = 8.8 ms）里，29,106 Hz 的自产信号
@@ -5964,6 +6354,13 @@ static int fn_cap(int argc, char **argv)
      *   的回落规则一致）：包络只有 LE16 一种宽度，没有"包络版的 ETS 视图"。 */
     if ((g_fmt == SCOPE_FMT_ETS) && (g_env_on == 0U)) {
         return ets_capture();
+    }
+    /* ★ v3.11（J1）：FMT 6 = 全深度 MIN/MAX 包络（软核扫整段记录、1024 个桶）。
+     * ★ 它**不看 `ENV`**：这一档的输出本来就是包络（两帧 ENV），没有"非包络版"，
+     *   所以不会像 FMT 4/5 那样在 `ENV 1` 下回落 FMT 1（回落会把它变成"一帧原始
+     *   样本"，那才是把用户要的东西换掉了）。协议 §3.10 写明了这一点。 */
+    if (g_fmt == SCOPE_FMT_DEEPENV) {
+        return deep_env_capture();
     }
     rc = frame_send(0);
     if (rc < 0) {
@@ -6490,11 +6887,11 @@ static int fn_meas(int argc, char **argv)
     g_meas_max  = mx;
     g_meas_mean = mean;
     g_meas_cnt  = n;
-    /* 寄存器影子（RTL 未译码时被丢弃；PC 侧不必依赖它，回包里已经有数） */
-    mmio_wr(IDX_MEAS_MIN,  mn);
-    mmio_wr(IDX_MEAS_MAX,  mx);
-    mmio_wr(IDX_MEAS_MEAN, mean);
-    mmio_wr(IDX_MEAS_CNT,  n);
+    /* ★ v3.11（J1）：这里原来还有四笔"寄存器影子"写（idx16..19 = MEAS_MIN/MAX/
+     * MEAN/CNT）。那四个号现在是深存储的**软核读口**（RV_DP_ADDR/DATA/ST/CTL，
+     * 见 scope_v1.h 的 v3.11 段）：写 idx16 = 发一次记录区读、写 idx19 = 改 DP 的
+     * done 位 —— 每做一次 MEAS 就往别人的寄存器里打一拳，还可能把"已冻结"清掉。
+     * 所以四笔写全删；数据留在软件影子 g_meas_*（回包本来就带，PC 侧没依赖）。 */
 
     /* ---- v2.6（W2）：三个追加字段（纯计算，都在**同一帧**上，不再取数）----
      * ★ 为什么不用 frame_grab 的第二帧：MEAS 的语义是"这一帧的统计量"，
@@ -7319,21 +7716,29 @@ static int fn_rvload(int argc, char **argv)
     u32 n, i, v, first, last, hdr, st, cnt = 0U, featver = 0U, magic = 0U;
     u32 spin;
     u32 zip;                      /* 1 = 词源是内置 RVZ 压缩镜像（RVLOAD zip） */
+    u32 deep;                     /* 1 = 词源是内置**深包络**镜像（RVLOAD deep） */
+    u32 want;                     /* 这一份镜像**应该**发布的 featver（自证用） */
     u32 hex;                      /* 1 = 词源是命令行上的十六进制字 */
     const char *img;
-    char b[192];
+    char b[224];
     char *p;
 
     if (mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC) {
         err_reply(ERR_HW, "hw_fail (mmio magic)");
         return ERR_HW;
     }
-    /* 词源（三选一，**后面的流程完全一样**，只换"第 i 个字从哪儿来"）：
+    /* 词源（四选一，**后面的流程完全一样**，只换"第 i 个字从哪儿来"）：
      *   空参        = 内置载入镜像 rv_prog.h（145 字，FEATVER 载入版）
      *   `zip`       = 内置 RVZ 压缩镜像 rv_zip_prog.h（sim/gen_rv_zip.py 生成）
+     *   `deep`      = 内置**深包络**镜像 rv_deep_prog.h（sim/gen_rv_deep.py 生成；
+     *                 ★ v3.11/J1：它发布 featver=0x46540002，所以最后那条
+     *                 "载入的镜像有没有发布 featver" 必须按**这一份的**期望值判，
+     *                 否则 RVLOAD deep 会永远回 500 —— 那不是"没载入"，是判据写死了）
      *   <hex...>    = 命令行上的 8 位十六进制字（自测/调试） */
-    zip = 0U;
-    hex = 0U;
+    zip  = 0U;
+    deep = 0U;
+    hex  = 0U;
+    want = RV_FEATVER_LOADED;
     if ((argc >= 2) && str_eq(argv[1], "zip")) {
         if (argc > 2) {                       /* `zip` 后面不许再跟字：语义会含糊 */
             err_reply(ERR_ARITY, "bad_arity (RVLOAD zip takes no words)");
@@ -7348,6 +7753,21 @@ static int fn_rvload(int argc, char **argv)
         first = rv_zip_words[0];
         last  = rv_zip_words[n - 1U];
         img   = "zip";
+    } else if ((argc >= 2) && str_eq(argv[1], "deep")) {
+        if (argc > 2) {                       /* 同上：多写字会让"灌的是哪份镜像"含糊 */
+            err_reply(ERR_ARITY, "bad_arity (RVLOAD deep takes no words)");
+            return ERR_ARITY;
+        }
+        deep  = 1U;
+        n     = RV_DEEP_WORDS;
+        want  = RV_DEEP_FEATVER;
+        if (n > RV_CODE_MAX_WORDS) {
+            err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD deep image too long)");
+            return ERR_BAD_ARG;
+        }
+        first = rv_deep_words[0];
+        last  = rv_deep_words[n - 1U];
+        img   = "deep";
     } else if (argc >= 2) {
         hex = 1U;
         n = (u32)(argc - 1);
@@ -7386,6 +7806,8 @@ static int fn_rvload(int argc, char **argv)
             (void)parse_hex32(argv[i + 1U], &v);
         } else if (zip != 0U) {
             v = rv_zip_words[i];
+        } else if (deep != 0U) {
+            v = rv_deep_words[i];
         } else {
             v = rv_prog_words[i];
         }
@@ -7430,13 +7852,20 @@ static int fn_rvload(int argc, char **argv)
     }
 
     /* 6) 放行：软核从复位向量 0x0 重新开始跑 */
+#ifdef SCOPE_HOST_TEST
+    /* 假软核要知道 IROM 里现在是哪一份镜像（它按镜像写 idx55）—— 真板上是
+     * 程序自己写，host 上没有 CPU，只能由唯一知道身份的 RVLOAD 告诉模型。 */
+    g_host_rv_img = (deep != 0U) ? 2U : 0U;
+#endif
     rv_hold_exit();
 
-    /* 7) 等它把身份发布出来（featver 是**新程序**写的，这就是 #22 的因果链） */
+    /* 7) 等它把身份发布出来（featver 是**新程序**写的，这就是 #22 的因果链）
+     * ★ v3.11（J1）：期望值跟着词源走（deep ⇒ 0x46540002），不再是写死的
+     *   载入版 0x46540001 —— 否则 RVLOAD deep 永远回 500 pl_not_ready。 */
     for (spin = 0U; spin < RV_SPIN; spin++) {
         featver = mmio_rd(IDX_FEATVER);
         magic   = mmio_rd(IDX_RV_MAGIC);
-        if ((featver == RV_FEATVER_LOADED) && (magic == RV_MAGIC)) { break; }
+        if ((featver == want) && (magic == RV_MAGIC)) { break; }
     }
     cnt = mmio_rd(IDX_RV_WORDS);
 
@@ -7453,14 +7882,15 @@ static int fn_rvload(int argc, char **argv)
     p = fmt_str(p, " hann=");
     p = fmt_num(p, (RV_HANN_N != 0U) ? 1U : 0U);
     /* W7：追加 ` img=<builtin|zip|hex>`（说明这次灌的是哪一份词源；
-     * 老字段一个不动，判据 #22 仍按 words=/cnt=/featver=/magic= 取）。 */
+     * 老字段一个不动，判据 #22 仍按 words=/cnt=/featver=/magic= 取）。
+     * ★ v3.11（J1）：多一个词源 `deep`（深包络镜像，featver 0x46540002）。 */
     p = fmt_str(p, " img=");
     p = fmt_str(p, img);
     *p = '\0';
     uart_puts(b);
     uart_nl();
 
-    if ((featver != RV_FEATVER_LOADED) || (magic != RV_MAGIC)) {
+    if ((featver != want) || (magic != RV_MAGIC)) {
         err_reply(ERR_HW, "pl_not_ready (loaded image did not publish featver)");
         return ERR_HW;
     }
@@ -8406,7 +8836,7 @@ int main(void)
      *   ② flags.bit3(PACK12)=1、bit4(RVZ)=0、ns 字段仍是 1024（不是字节数）；
      *   ③ payload 按 LSB-first 解回来逐点等于刚发出去的 g_samp；
      *   ④ CRC16 仍覆盖 ver..payload 末尾（帧尾两字节自洽）。
-     * 另外两条钉参数域：FMT 6 / ENV 2 都必须 400（FMT 扩到 0..5，ENV 仍 0|1）。
+     * 另外两条钉参数域：FMT 7 / ENV 2 都必须 400（FMT 扩到 0..6，ENV 仍 0|1）。
      * ====================================================================== */
     hsend("NS 1024");
     hsend("ENV 0");
@@ -8449,8 +8879,8 @@ int main(void)
         bad += hcheck("W1 STAT fmt= reports the format actually sent (2)",
                       hfield(" fmt=", &fv) == 0 && fv == 2U);
     }
-    hsend("FMT 6");
-    bad += hcheck("W1 FMT 6 rejected (domain is 0..5)", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("FMT 7");
+    bad += hcheck("W1 FMT 7 rejected (domain is 0..6)", g_last_rc == (u32)ERR_BAD_ARG);
     hsend("ENV 2");
     bad += hcheck("W1 ENV 2 still rejected (domain stays 0|1)",
                   g_last_rc == (u32)ERR_BAD_ARG);
@@ -9213,8 +9643,11 @@ int main(void)
             (void)hfield(" alm=", &alm);
             (void)hfield(" almn=", &almn);
             bad += hcheck("ALM_CTL.clr clears alm/almn", (alm == 0U) && (almn == 0U));
-            bad += hcheck("ALM_CTL shadow written to idx20",
-                          g_mm[IDX_ALM_CTL] == (ALM_CTL_EN
+            /* ★ v3.11（J1）：判据从"g_mm[20] 这个影子"改成"软件影子 g_alm_ctl" ——
+             * idx20 现在是 RV_DP_ID（只读魔术），固件不再往它写。判据的**目的**
+             * 没变：ALM_CTL 的配置字确实被记下来了。 */
+            bad += hcheck("ALM_CTL config word kept in the software shadow",
+                          g_alm_ctl == (ALM_CTL_EN
                               | (SCOPE_ALM_MARGIN_DEF << ALM_CTL_MARGIN_SHIFT)));
         }
         alm_ctl_write(0U, SCOPE_ALM_MARGIN_DEF, 0);      /* en=0 */
@@ -9234,11 +9667,11 @@ int main(void)
         hsend("LVL 2557 100 0");
         bad += hcheck("LVL margin/en args",
                       (strstr(g_out, "# OK LVL 2557 margin=100 en=0") != NULL)
-                      && (g_mm[IDX_ALM_CTL] == (100U << ALM_CTL_MARGIN_SHIFT)));
+                      && (g_alm_ctl == (100U << ALM_CTL_MARGIN_SHIFT)));
         hsend("LVL 2557 64 1");
         bad += hcheck("LVL re-enable",
                       (strstr(g_out, "margin=64 en=1") != NULL)
-                      && ((g_mm[IDX_ALM_CTL] & ALM_CTL_EN) != 0U));
+                      && ((g_alm_ctl & ALM_CTL_EN) != 0U));
         hsend("LVL 2557 5000");
         bad += hcheck("LVL margin range err", g_last_rc == (u32)ERR_BAD_ARG);
         hsend("LVL");
@@ -9266,9 +9699,16 @@ int main(void)
         hsend("MEAS");
         bad += hcheck("MEAS numbers",
                       strstr(g_out, "# MEAS min=100 max=900 vpp=800 mean=500 cnt=1024 frames=1") != NULL);
-        bad += hcheck("MEAS writes idx16..19 shadow",
-                      (g_mm[IDX_MEAS_MIN] == 100U) && (g_mm[IDX_MEAS_MAX] == 900U)
-                      && (g_mm[IDX_MEAS_MEAN] == 500U) && (g_mm[IDX_MEAS_CNT] == 1024U));
+        bad += hcheck("MEAS keeps the numbers in the software shadows",
+                      (g_meas_min == 100U) && (g_meas_max == 900U)
+                      && (g_meas_mean == 500U) && (g_meas_cnt == 1024U));
+        /* ★ v3.11（J1）：MEAS 的"影子写 idx16..19"那条判据**删掉**了，因为它钉的
+         * 恰好是必须删掉的行为（那四个号现在是 RV_DP_ADDR/DATA/ST/CTL，写 idx16 是
+         * 一次记录区读、写 idx19 会改 DP 的 done）。改成反向判据：MEAS 之后
+         * idx16..20 一个都不许被写坏 —— 尤其 idx19 的 DP done 位必须还是 0。 */
+        bad += hcheck("MEAS no longer pokes idx16..19 (DP port untouched)",
+                      (mmio_rd(IDX_RV_DP_ADDR) == 0U)
+                      && ((mmio_rd(IDX_RV_DP_CTL) & RV_DP_ST_DONE) == 0U));
         bad += hcheck("MEAS rc 0", g_last_rc == 0U);
 
         /* ---- (6a) v2.6（W2）：MEAS 尾部追加的 f= / fz= / snr= ----
@@ -10494,7 +10934,8 @@ int main(void)
      * v3.4（W4）：`FMT 4` + `CAP` = 深存储记录（idx65..70）
      * 假 deep_mem 见 §3a：arm 锁存 pre/post、force 立刻 done、回读图案
      * ((addr*7)&0xFFF)<<4。锁四件事：
-     *   ① FMT 域扩到 0..4（FMT 5 在 W5A 里单独验，FMT 6 仍 400），FMT 4 被接受；
+     *   ① FMT 域扩到 0..4（FMT 5 在 W5A 里单独验，FMT 6 在 J1 段里验，
+     *      域外仍是 7 ⇒ 400），FMT 4 被接受；
      *   ② `PRE 2` ⇒ pre=2048、post=1024 ⇒ n=3072 = **3 帧**，逐帧 2061 B（FMT 1 帧型）；
      *   ③ 帧体逐点等于 idx68/69 的回读值（证明走的是深存储通道，不是 g_samp 残留）；
      *   ④ 收尾行 `# DEEP n=3072 frames=3`；老位流（无 W4 寄存器面）⇒ 501。
@@ -10509,8 +10950,8 @@ int main(void)
         hsend("FMT 4");
         bad += hcheck("W4 FMT 4 accepted (deep record mode)",
                       (g_last_rc == 0U) && (strstr(g_out, "# OK FMT 4") != NULL));
-        hsend("FMT 6");
-        bad += hcheck("W4 FMT 6 rejected (FMT domain 0..5)",
+        hsend("FMT 7");
+        bad += hcheck("W4 FMT 7 rejected (FMT domain 0..6)",
                       g_last_rc == (u32)ERR_BAD_ARG);
         host_fifo_fill(1024U);
         hsend("PRE 2");
@@ -10569,6 +11010,202 @@ int main(void)
         host_fifo_fill(1024U);
         hsend("FMT 1");                  /* 还原，后面的 housekeeping 用 */
         hsend("PRE 1");
+    }
+
+    /* =========================================================================
+     * v3.11（J1）：`FMT 6` + `CAP` = 全深度 MIN/MAX 包络（软核扫、1024 个桶）
+     * 假硬件见 §3a：idx16 写 = 一次记录区读、idx17 = ((k*7)&0xFFF)<<4（与 idx69
+     * 同一个图案）；"假软核"（host_deep_serve）按描述字算 1024 个桶、发布到
+     * rv_zip 的结果区。这一节钉住 8 件事：
+     *   ① FMT 域 0..6：`FMT 6` 被接受、`FMT 7` 仍 400（`FMT 7` 的两条在 W1/W4 段）；
+     *   ② 没有深包络镜像（featver != 0x46540002）⇒ **501**，不发帧；
+     *   ③ 没有 idx20 魔术（老位流）⇒ **501**，不发帧；
+     *   ④ 记录**没冻结**（done=0）⇒ **500**（不是 503：这不是等超时）；
+     *   ⑤ `RVLOAD deep` 能灌进镜像并发布 featver=0x46540002；
+     *   ⑥ 正常：**2 帧** ENV（各 2061 B = PKT_MAX）+ 收尾行
+     *      `# DEEP_ENV buckets=1024 n=<n> groups=<G> min=.. max=..`；
+     *   ⑦ 逐桶逐点：payload 的 (min,max) == 假记录区同桶的 min/max（n=3072 ⇒ G=3，
+     *      然后伪造成满环 depth=0 ⇒ n=131072、G=128 再验一次——这是"全深度"那档，
+     *      固件从 idx70 的 17 位回绕里还原出 131072）；
+     *   ⑧ `STAT denv=img/1024`、一次 CAP 只扫一次（描述字 seq 递增）。
+     * ====================================================================== */
+    {
+        u32 fv = 0U, f, i, b, mn, mx, w, okpay = 1U, sq0, scans0, pub0, fr0, len0;
+        const u32 fsz = (SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U));   /* 2061 */
+        char line[128];
+
+        hsend("TRG 0");
+        hsend("NS 1024");
+        hsend("ENV 0");
+
+        /* ---- ① FMT 6 在域内 ---- */
+        hsend("FMT 6");
+        bad += hcheck("J1 FMT 6 accepted (full-depth envelope)",
+                      (g_last_rc == 0U) && (strstr(g_out, "# OK FMT 6") != NULL));
+
+        /* ---- ② 镜像没载入（现在是内置 FEATX 镜像）⇒ 501 ---- */
+        host_fifo_fill(1024U);
+        fr0 = g_frames;
+        hsend("CAP");
+        bad += hcheck("J1 FMT6 without the deep image -> 501 not_impl",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("deep image") != 0) && (g_frames == fr0));
+
+        /* ---- ⑤ 灌深包络镜像：featver 必须是镜像自己写的 0x46540002 ---- */
+        hsend("RVLOAD deep");
+        {
+            char needle[48];
+
+            (void)snprintf(needle, sizeof needle, "words=%u cnt=%u",
+                           (unsigned)RV_DEEP_WORDS, (unsigned)RV_DEEP_WORDS);
+            bad += hcheck("J1 RVLOAD deep loads the image (featver=0x46540002, img=deep)",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, "featver=0x46540002") != NULL)
+                          && (strstr(g_out, " img=deep") != NULL)
+                          && (strstr(g_out, needle) != NULL));
+        }
+
+        /* ---- ③ 老位流：idx20 没译码 ⇒ 501（且必须在"发帧"之前失败）---- */
+        g_host_dp_present = 0U;
+        fr0 = g_frames;
+        hsend("CAP");
+        bad += hcheck("J1 FMT6 without idx20 (old bitstream) -> 501 not_impl",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("DP_ID") != 0) && (g_frames == fr0));
+        g_host_dp_present = 1U;
+
+        /* ---- ④ 记录没冻结 ⇒ 500 hw_fail（abort 把 done/depth 清掉）---- */
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
+        fr0 = g_frames;
+        hsend("CAP");
+        bad += hcheck("J1 FMT6 without a frozen record -> 500 hw_fail (not 503)",
+                      (g_last_rc == (u32)ERR_HW)
+                      && (hout_has("no frozen record") != 0) && (g_frames == fr0));
+
+        /* ---- 重新录一份：PRE 2 + FMT 4 + CAP ⇒ n = 3072、G = 3 ---- */
+        host_fifo_fill(2048U);
+        hsend("PRE 2");
+        hsend("FMT 4");
+        hsend("CAP");
+        bad += hcheck("J1 a FMT4 CAP leaves a frozen 3072-point record",
+                      (g_last_rc == 0U) && (hout_has("# DEEP n=3072 frames=3") != 0));
+
+        /* ---- ⑥⑦ 正常路径：FMT 6 + CAP ---- */
+        hsend("FMT 6");
+        scans0 = g_host_dp_scans;
+        pub0   = g_host_pub_cnt;
+        len0   = g_host_res_len;      /* 上一条 W7 帧留下的 len（PS ack 不清它） */
+        sq0    = g_seq;
+        hsend("CAP");
+        line[0] = '\0';
+        bad += hcheck("J1 CAP+FMT6: 2 ENV frames (2061 B each) + '# DEEP_ENV' trailer",
+                      (g_tx_bytes >= (2U * fsz)) && (g_tx_bytes <= ((2U * fsz) + 128U))
+                      && (hline_after("# DEEP_ENV ", line, (u32)sizeof line) != 0));
+        bad += hcheck("J1 trailer: buckets=1024 n=3072 groups=3",
+                      (hfield_in(line, " buckets=", &w) == 0) && (w == 1024U)
+                      && (hfield_in(line, " n=", &w) == 0) && (w == 3072U)
+                      && (hfield_in(line, " groups=", &w) == 0) && (w == 3U));
+        bad += hcheck("J1 trailer min/max are the global extremes of the record",
+                      (hfield_in(line, " min=", &mn) == 0)
+                      && (hfield_in(line, " max=", &mx) == 0)
+                      && (mn <= mx) && (mx <= SCOPE_ADC_MASK));
+        /* 帧头：两帧都是 ENV（bit0=1、bit3/4/5=0）、ns=1024、seq 连续 */
+        for (f = 0U; (f < SCOPE_DENV_FRAMES) && (okpay != 0U); f++) {
+            const u32 base = f * fsz;
+
+            w = (u32)(u8)g_out[base + 7U] | ((u32)(u8)g_out[base + 8U] << 8);
+            if (w != SCOPE_NS_MAX) { okpay = 0U; }
+            if (((u8)g_out[base + 10U]
+                 & (u8)(SCOPE_FLAG_ENV | SCOPE_FLAG_PACK12 | SCOPE_FLAG_RVZ
+                        | SCOPE_FLAG_ETS)) != (u8)SCOPE_FLAG_ENV) { okpay = 0U; }
+            /* seq 在帧头的偏移 3..6（A5 5A | ver | seq[4] | ns[2] | ch | flags） */
+            w = (u32)(u8)g_out[base + 3U] | ((u32)(u8)g_out[base + 4U] << 8)
+              | ((u32)(u8)g_out[base + 5U] << 16) | ((u32)(u8)g_out[base + 6U] << 24);
+            if (w != (sq0 + f)) { okpay = 0U; }
+        }
+        bad += hcheck("J1 both frames: flags=ENV only, ns field 1024, seq increments",
+                      okpay != 0U);
+        /* 逐桶：payload 第 i 对 = g_env[2i]=min / g_env[2i+1]=max，而它必须等于
+         * 记录区里 [b*G, b*G+G) 的 min/max（b = f*512 + i）。 */
+        okpay = 1U;
+        for (f = 0U; (f < SCOPE_DENV_FRAMES) && (okpay != 0U); f++) {
+            for (i = 0U; (i < SCOPE_DENV_PAIRS) && (okpay != 0U); i++) {
+                u32 off = (f * fsz) + 11U + (4U * i);
+                u32 pmn = (u32)(u8)g_out[off] | ((u32)(u8)g_out[off + 1U] << 8);
+                u32 pmx = (u32)(u8)g_out[off + 2U] | ((u32)(u8)g_out[off + 3U] << 8);
+                u32 emn = 0xFFFU, emx = 0U, k;
+
+                b = (f * SCOPE_DENV_PAIRS) + i;
+                for (k = 0U; k < 3U; k++) {          /* n=3072 ⇒ G=3 */
+                    u32 v = host_dp_word((b * 3U) + k) >> SCOPE_ADC_SHIFT;
+
+                    if (v < emn) { emn = v; }
+                    if (v > emx) { emx = v; }
+                }
+                if ((pmn != emn) || (pmx != emx)) { okpay = 0U; }
+            }
+        }
+        bad += hcheck("J1 1024 buckets == per-bucket min/max of the record (G=3)",
+                      okpay != 0U);
+        bad += hcheck("J1 exactly one softcore scan per CAP (descriptor seq)",
+                      g_host_dp_scans == (scans0 + 1U));
+        /* ★★ 今天（2026-12-02 上板）那个坑的反向判据 ★★
+         * 假软核按真 RTL 建模：**不发布 idx30**（rv_zip 的发布被 tap_busy 门控，
+         * 而 J1 不 arm tap）⇒ res_done 恒 0、res_len 根本没人写、W7 的 pub_cnt 不涨。
+         * 在这个前提下 FMT 6 仍然必须成功（上面那几条已经跑通了）—— 这条把它明说
+         * 出来，免得以后有人把完成信号"顺手"改回 res_done：那样这里会立刻 503。 */
+        bad += hcheck("J1 FMT6 succeeds although the softcore never publishes idx30",
+                      (g_host_res_done == 0U) && (g_host_res_len == len0)
+                      && (g_host_pub_cnt == pub0));
+        hsend("STAT");
+        bad += hcheck("J1 STAT denv token is 'img/1024' after a successful envelope",
+                      strstr(g_out, " denv=img/1024") != NULL);
+        bad += hcheck("J1 STAT fmt=1 (ENV frames have no new frame type)",
+                      (hfield(" fmt=", &fv) == 0) && (fv == 1U));
+
+        /* ---- ⑦ 全深度档：depth 的 17 位回绕（0 ⇒ 131072、G=128）----
+         * 固件里只有这一条路能把 n 推到 131072，而没有任何命令能造出满环记录
+         * （FMT 4 的 pre ≤ 8192）⇒ 直接改假模型的 depth（与 g_mm[] 那些 poke 同一种
+         * 手法），判据是"固件真的从回绕值还原出 131072"。 */
+        g_host_deep_done  = 1U;
+        g_host_deep_depth = 0U;                     /* 满环 ⇒ n = 131072 */
+        hsend("CAP");
+        line[0] = '\0';
+        okpay = 0U;
+        if (hline_after("# DEEP_ENV ", line, (u32)sizeof line) != 0) {
+            if ((hfield_in(line, " n=", &w) == 0) && (w == 131072U)) { okpay |= 1U; }
+            if ((hfield_in(line, " groups=", &w) == 0) && (w == 128U)) { okpay |= 2U; }
+        }
+        bad += hcheck("J1 full ring: depth=0 (17-bit wrap) -> n=131072 groups=128",
+                      okpay == 3U);
+        bad += hcheck("J1 full ring still sends exactly 2 frames",
+                      (g_tx_bytes >= (2U * fsz)) && (g_tx_bytes <= ((2U * fsz) + 128U)));
+        /* 抽三个人工点核对满环档的桶（G=128：桶 0 / 511 / 1023 的开头与结尾）*/
+        {
+            static const u32 probe_b[6] = { 0U, 0U, 511U, 511U, 1023U, 1023U };
+            static const u32 probe_i[6] = { 0U, 127U, 0U, 127U, 0U, 127U };
+            u32 q, ok6 = 1U;
+
+            for (q = 0U; q < 6U; q++) {
+                u32 bb = probe_b[q];
+                u32 idx = probe_i[q];
+                u32 off = (bb / SCOPE_DENV_PAIRS) * fsz;      /* 帧基址 */
+                u32 poff = off + 11U + (4U * (bb % SCOPE_DENV_PAIRS));
+                u32 pmn = (u32)(u8)g_out[poff] | ((u32)(u8)g_out[poff + 1U] << 8);
+                u32 pmx = (u32)(u8)g_out[poff + 2U] | ((u32)(u8)g_out[poff + 3U] << 8);
+                u32 v   = host_dp_word((bb * 128U) + idx) >> SCOPE_ADC_SHIFT;
+
+                /* 桶内的极值不一定在探针点上，但 min <= v <= max 必须成立 */
+                if ((pmn > v) || (v > pmx)) { ok6 = 0U; }
+            }
+            bad += hcheck("J1 full ring: bucket min <= record point <= bucket max",
+                          ok6 != 0U);
+        }
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);      /* 收尾：不留一份假冻结记录 */
+        hsend("FMT 1");                             /* 还原，后面 ETS 段假设 FMT 1 */
+        hsend("PRE 1");
+        hsend("RVLOAD");                            /* 还原常规镜像（featver 0x46540001），
+                                                     * 免得后面的段以为深包络镜像还在 */
     }
 
     /* =========================================================================

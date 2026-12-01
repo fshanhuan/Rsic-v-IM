@@ -127,22 +127,21 @@ typedef signed long long   s64;
  * ========================================================================== */
 /* -----------------------------------------------------------------------------
  * v2.0 追加号（docs/SPEC_v2_增量.md §3）：**只追加，不挪 v1 的号**。
- *   16 M EAS_MIN   R 最近一次 MEAS 的 min（12 位码）     固件影子（RTL 未接）
- *   17   MEAS_MAX  R 同上 max
- *   18   MEAS_MEAN R 同上 mean（整数）
- *   19   MEAS_CNT  R 本次测量的样本数
- *   20   ALM_CTL   RW bit0=en bit1=clr(单拍) [15:8]=margin（码值）
  *   32   ALM_ST    R bit0=alm [31:16]=almn 低 16 位
  *   33   PST_CNT   R 保护态粘滞计数
- * ★ 这 7 个号在 board/rec_mmio.sv 里**没有译码**（default: 读回 0 / 写丢弃），
- *   所以 v2.0 全是"固件影子 + 尽力而为的 MMIO 写"：写不进去不影响软件自洽，
- *   判据只从 STAT 的尾字段取（PC 侧不需要再走 MMIO 读回）。
+ * ★ 这 2 个号在 board/rec_mmio.sv 里**没有译码**（default: 读回 0 / 写丢弃），
+ *   而且 W7 起 32/33 归软核结果区状态（写 idx32 = 武装 tap），所以那两个
+ *   "影子写"已经删了（§10.5）。判据只从 STAT 的尾字段取。
+ * ★★ v3.11（J1，2026-12-02）：**16..20 不再是 MEAS/ALM 的固件影子** ★★
+ *   v2.0 把 16..19 当 MEAS_MIN/MAX/MEAN/CNT、20 当 ALM_CTL，全是"写进去被丢弃"
+ *   的影子。J1 需要一段连续的 5 个号（地址/数据/状态/控制/魔术）当**软核读口**，
+ *   这 5 个正好是 6 位页里唯一连续的空号段，于是：
+ *     · idx16..20 = `RV_DP_*`（见下面 v3.11 段；RTL 由 deep_mem 的读口译码）；
+ *     · MEAS/LVL 的数据只留在软件影子里（`g_meas_min/max/mean/cnt`、`g_alm_ctl`），
+ *       STAT 的字段名/顺序/数值一个都没变；
+ *     · 原来那 5 笔"影子写"**必须删**（已删）：idx16 的写现在是**一次读脉冲**、
+ *       idx19 的写是 DP 的 done 控制 —— 留着它们等于每帧往深存储读口打一拳。
  * -------------------------------------------------------------------------- */
-#define IDX_MEAS_MIN     16   /* v2: 最近一次 MEAS 的 min（固件影子） */
-#define IDX_MEAS_MAX     17   /* v2: 同上 max */
-#define IDX_MEAS_MEAN    18   /* v2: 同上 mean（整数除法，向零截断） */
-#define IDX_MEAS_CNT     19   /* v2: 本次测量的样本数 */
-#define IDX_ALM_CTL      20   /* v2: bit0=en bit1=clr [15:8]=margin（固件影子） */
 #define IDX_ALM_ST       32   /* v2 遗留号（W7：idx32 写 = 武装 tap ⇒ 该影子写已删，见 §10.5） */
 #define IDX_PST_CNT      33   /* v2 遗留号（W7：idx33 只读；同上，已无引用点） */
 #define IDX_AWG_CFG      22   /* csv: AWG_CFG  v2.1 RTL 已译码（只写，无读回，见 §2b） */
@@ -180,6 +179,54 @@ typedef signed long long   s64;
 #define IDX_IROM_W1      61
 #define IDX_IROM_W2      62
 #define IDX_IROM_W3      63
+
+/* ---- v3.11（J1，2026-12-02）：全深度包络的**软核读口** idx16..20 ---------------
+ * 契约（docs/寄存器表_v1.md §14；RTL = board/rv_deep.sv，读的是 board/deep_mem.sv
+ * 的 131072×16 记录区）：
+ *
+ *   idx 名字          读写  语义
+ *   16  RV_DP_ADDR    RW   [16:0] 记录区偏移；**写 = 单拍发一次读**
+ *   17  RV_DP_DATA    RO   [15:0] 读回数据，写 idx16 后**下一拍**有效
+ *   18  RV_DP_ST      RO   bit0 valid bit1 done bit2 res_err
+ *   19  RV_DP_CTL     W    bit0 置 done、bit1 清 done；读视图同 idx18
+ *   20  RV_DP_ID      RO   0x4450_3031（"DP01"）
+ *
+ * 为什么需要它：ARM 读深存储要走 `idx68` 写地址 + `idx69` 读字 = **两次 MMIO
+ *   事务/点**；扫 131072 点 ≈ 26 万次 MMIO（~0.5 s，期间串口全停）。软核有
+ *   "写地址就得到数据"的两笔口子，且本来闲着 ⇒ 全深度 min/max 包络交给它算，
+ *   ARM 只读 1024 个结果字（2 帧 ENV，见 §3.10）。
+ * ★ 数据是**左对齐 16 位**（12 位码在 [15:4]，与 FIFO/idx69 同口径），所以软核
+ *   每个点 `>> SCOPE_ADC_SHIFT` 一次再比 —— 结果区里存的就是 12 位码。
+ * ★ idx20 是只读魔术：老位流（没译码这一段）读 0 ⇒ `FMT 6`+`CAP` 回 501
+ *   not_impl，**不假装**扫过（与 FMT 4 的 DEEP_PRE/POST 探针同一套纪律）。
+ * ★ 这 5 个号的"固件影子"历史见上面 v2.0 段 —— 影子写已删，别再写回去。
+ */
+#define IDX_RV_DP_ADDR   16
+#define IDX_RV_DP_DATA   17
+#define IDX_RV_DP_ST     18
+#define IDX_RV_DP_CTL    19
+#define IDX_RV_DP_ID     20
+
+#define RV_DP_ID_MAGIC     0x44503031UL   /* "DP01"：读到它 = 这颗位流有这个口 */
+#define RV_DP_ST_VALID     0x1U
+#define RV_DP_ST_DONE      0x2U
+#define RV_DP_ST_RES_ERR   0x4U
+#define RV_DP_CTL_SET_DONE 0x1U
+#define RV_DP_CTL_CLR_DONE 0x2U
+
+/* IROM 尾部的**输入描述字**（16374..16377）。为什么正好是这 4 个字：
+ * RVLOAD 只写到 16373（ITEMS）与 16368（头字），Hann 表止于 16367 ⇒ 16374..16377
+ * 是 IROM 尾部唯一的 4 连空号，且紧贴已有的邮箱区（16368..16373）。
+ *   {16'h4A31, buckets} · n · flags · seq
+ * flags：bit0 = 有符号比较（本版只用无符号 ⇒ 0）、bit1 = abs（**本版不做**，
+ * 置了固件就回 400，绝不静默降级成"忘了取绝对值"）。 */
+#define RV_DP_REQ_WORD    16374U
+#define RV_DP_N_WORD      16375U
+#define RV_DP_FLAGS_WORD  16376U
+#define RV_DP_SEQ_WORD    16377U
+#define RV_DP_REQ_MAGIC   0x4A31U
+#define SCOPE_DENV_FLAG_SIGNED 0x1U
+#define SCOPE_DENV_FLAG_ABS    0x2U
 
 /* ---- v3.4（W3/W4）：第二页 idx64..70（docs/寄存器表_v1.md §11/§12）-------------
  * 索引空间从 6 位扩到 7 位（PS/AXI 侧能访问 0..127），**0..63 逐位不变**。
@@ -365,6 +412,7 @@ typedef signed long long   s64;
 #define DEEP_RD_ARMED     0x2U
 #define DEEP_RD_DONE      0x4U
 #define SCOPE_DEEP_TIMEOUT_MS 500U   /* 等 done 的上限（任务书 W4） */
+#define SCOPE_DEEP_DEPTH  131072U    /* 记录区深度 2^17（满环时 idx70.depth 回绕成 0） */
 #define SCOPE_DEEP_FRAME  SCOPE_NS_MAX  /* 一帧 1024 点（沿用 FMT 1 帧型） */
 
 /* 三个通道的 DRP 结果寄存器地址（VAUXn 地址 = 0x10 + n；与 idx39 的 ch0 同口径） */
@@ -626,6 +674,25 @@ typedef signed long long   s64;
 #define SCOPE_SAMP_MAX    (SCOPE_NS_MAX * 2U)   /* 2048 */
 #define SCOPE_ENV_PAIRS   128U      /* 预览包络的**对数**（= ns/2；见 §6 的取舍） */
 #define SCOPE_ENV_VALS    (SCOPE_ENV_PAIRS * 2U)  /* 帧头 ns 字段 = 256 个 u16 */
+/* ---- v3.11（J1）：FMT 6 的桶数与帧数（**契约数字**，不是实现细节）-------------
+ *   BUCKETS 1024  软核算的桶数（固定；G = n/1024 = 每桶点数）
+ *   FRAMES  2     回包的帧数（每帧 ns=1024 ⇒ payload 2048 B ⇒ 整包 2061 = PKT_MAX）
+ *   PAIRS   512   每帧的 MIN/MAX 对数（= 1024 个 u16）
+ * 为什么必须 2 帧：协议 §3.5 的 ENV 帧长恒为 `ns*2`、且 `ns <= 1024`（包头 ns
+ *   是 16 位但固件的帧长上限就是 SCOPE_NS_MAX）⇒ 一帧最多 1024 个 u16 = 512 对，
+ *   1024 个桶只能分两帧（2×2061 B ≈ 358 ms @115200，比一帧 FMT 1 还慢一倍 ——
+ *   这是"全深度"的价格，不是实现选择）。
+ * ★ g_env 按"预览 256 u16"与"FMT6 每帧 1024 u16"的**较大者**开（2 KB），
+ *   两个用途共用一块缓冲：env_build 只填前 256 个，denv 填满 1024 个。 */
+#define SCOPE_DENV_BUCKETS 1024U
+#define SCOPE_DENV_FRAMES  2U
+#define SCOPE_DENV_PAIRS   (SCOPE_DENV_BUCKETS / SCOPE_DENV_FRAMES)   /* 512 */
+#define SCOPE_DENV_VALS    (SCOPE_DENV_PAIRS * 2U)                    /* 1024 */
+#define SCOPE_ENV_BUF      ((SCOPE_ENV_VALS > SCOPE_DENV_VALS)         \
+                            ? SCOPE_ENV_VALS : SCOPE_DENV_VALS)
+/* 等软核发布结果的上限：131072 点 ≈ 103 ms（9.5 条/点、CPI≈3），取 4000 ms ⇒
+ * 39 倍余量。**超时只说明"软核没启动/没认这个请求"**，不是"扫描慢"。 */
+#define SCOPE_DENV_TIMEOUT_MS 4000U
 #define SCOPE_RATE_MIN    1U
 #define SCOPE_RATE_MAX    256U
 #define SCOPE_LVL_MAX     4095U
@@ -703,10 +770,15 @@ typedef signed long long   s64;
  * 4=深存储记录（v3.4 / W4：只对 `CAP` 有意义 —— 它把 idx65..70 的 131072 点环形
  * 记录按 1024 点一帧连续发出来，帧体仍是 FMT 1 的二进制 LE16），
  * 5=ETS 放大视图（v3.5 / W5A：只对 `CAP` 有意义 —— 256 个相位步各取一帧、
- * 交错重建 1024 点 × 4 个采样间隔，见 docs/协议_v1.md §3.8）。 */
-#define SCOPE_FMT_MAX     5U
+ * 交错重建 1024 点 × 4 个采样间隔，见 docs/协议_v1.md §3.8），
+ * 6=全深度包络（v3.11 / J1：只对 `CAP` 有意义 —— 软核把**整段**深存储记录扫成
+ * 1024 个桶的 min/max，回包 = **2 帧 ENV**（每帧 512 对）+ 一行收尾，
+ * 见 docs/协议_v1.md §3.10；PC 侧 tools/protocol.py 一行都不用改）。
+ * ⇒ 参数域 0..6；7 及以后回 400（TDC 直方图要用 7，见 docs/决策_ETS_TDC方案.md）。 */
+#define SCOPE_FMT_MAX     6U
 #define SCOPE_FMT_DEEP    4U
 #define SCOPE_FMT_ETS     5U
+#define SCOPE_FMT_DEEPENV 6U
 
 /* ---- W5A：ETS 放大视图的规模（全部是"契约数字"，不是实现细节）---------------
  *   SCOPE_ETS_PHASES  相位步数（每步 1/256 个**采样间隔**）

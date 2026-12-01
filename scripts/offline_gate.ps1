@@ -8,11 +8,12 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the ten testbenches;
+#   * compile + run of the eleven testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC);
 #   * the committed generated files (prog.hex, sw/ps/rv_prog.h,
-#     sw/ps/rv_zip_prog.h, sim/prog_zip.hex, sim/zip_ref.hex) still match what
-#     their generators produce today -- "generated AND committed, but no drift".
+#     sw/ps/rv_zip_prog.h, sw/ps/rv_deep_prog.h, sim/prog_zip.hex,
+#     sim/prog_deep.hex, sim/zip_ref.hex) still match what their generators
+#     produce today -- "generated AND committed, but no drift".
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
 # The last line is the real last non-empty line of that tool, so a failure keeps
@@ -290,9 +291,13 @@ Invoke-Check -Name 'accept raw replay' -Exe $python.Path -SkipReason $pythonSkip
 # demand zero ERROR for the modules this project actually synthesises; the
 # diagnostic tops and the recovered soft-core under rtl\ have pre-existing
 # unconnected ports and are deliberately out of scope.
+# `rv_deep.sv` (J1, 2026-12-02): the soft-core read port (idx16..20) in front of
+# deep_mem -- same role for J1 that rv_zip.sv plays for W7, so it gets the same
+# port-completeness treatment (a name in this list that no file carries is
+# harmless: the pattern simply never matches).
 $synthNames = @('board_top_ps_rec.sv', 'xadc_sampler.sv', 'rec_mmio.sv',
-                'deep_mem.sv', 'awg_dds.sv', 'dac0832.sv', 'trigger_unit.sv',
-                'axil_slave.sv', 'board_top.sv', 'meas_unit.sv')
+                'deep_mem.sv', 'rv_deep.sv', 'awg_dds.sv', 'dac0832.sv',
+                'trigger_unit.sv', 'axil_slave.sv', 'board_top.sv', 'meas_unit.sv')
 if (-not $python.Path) {
     Add-Skip -Name 'check_ports' -Reason $pythonSkip
 } else {
@@ -495,6 +500,22 @@ Invoke-Sim -Name 'tb_rv_zip' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_rv_zip.sv', 'board\rv_zip.sv')
 
+# --- J1: the deep-storage READ-ONLY window (2026-12-02) ----------------------
+# rv_deep is the idx16..20 window the RISC-V core reads the 131072x16 deep
+# memory through (rv_zip's counterpart on the deep side): idx16 = "issue one
+# rd_en, read the address shadow back", idx17 = deep_mem.rd_data one cycle
+# later, idx18/19 = {res_err, done, valid} with done set/clear, idx20 = a
+# constant.  Every failure here is SILENT: a stale shadow returns the PREVIOUS
+# address's data, AND the two masters (PS write, CPU read) share one deep_mem
+# port, so a lost priority decision hands the CPU the PS bucket -- a frame that
+# looks shifted, with nothing reporting an error.  The bench pins all of it
+# against a behavioural 1R1W model (12 checks: shadow/timing/valid/done stick,
+# res_err, the CPU-wins arbiter ruling, idx20 constant, no cross-talk into
+# rv_bridge/rv_zip indices, mid-run reset).  It needs ONLY these two files.
+Invoke-Sim -Name 'tb_rv_deep' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_rv_deep.sv', 'board\rv_deep.sv')
+
 # The compressor program itself.  The RV32 image sim\prog_zip.hex is executed by
 # the real myCPU against a behavioural model of idx26..33, and the 198-word
 # stream it produces must equal the Python reference encoder byte for byte
@@ -531,10 +552,11 @@ Invoke-Check -Name 'arm fw syntax' -Exe $armGcc.Path -SkipReason $armSkip `
                  '-Isw\ps', '-Isw\ps\port', 'sw\ps\scope_v1.c')
 
 # --- P6: committed generated files must not drift from their generators ------
-# prog.hex, sw\ps\rv_prog.h, sw\ps\rv_zip_prog.h, sim\prog_zip.hex and
-# sim\zip_ref.hex are generated AND committed (a fresh clone and CI must be able
-# to elaborate the RTL without python).  That is only honest while re-running the
-# generator is a no-op, so regenerate into a throwaway tree and compare bytes.
+# prog.hex, sw\ps\rv_prog.h, sw\ps\rv_zip_prog.h, sw\ps\rv_deep_prog.h,
+# sim\prog_zip.hex, sim\prog_deep.hex and sim\zip_ref.hex are generated AND
+# committed (a fresh clone and CI must be able to elaborate the RTL without
+# python).  That is only honest while re-running the generator is a no-op, so
+# regenerate into a throwaway tree and compare bytes.
 # gen_rv_prog.py has no "write to <path>" switch, so the generator itself is
 # copied into $env:TEMP\...\sim\ (its repo root is derived from its own path);
 # the generators are NOT modified and nothing under sim\ is written.
@@ -574,6 +596,7 @@ if (-not $python.Path) {
         New-Item -ItemType Directory -Force -Path $driftPs | Out-Null
         Copy-Item -LiteralPath 'sim\gen_rv_prog.py' -Destination $driftSim
         Copy-Item -LiteralPath 'sim\gen_rv_zip.py' -Destination $driftSim
+        Copy-Item -LiteralPath 'sim\gen_rv_deep.py' -Destination $driftSim
 
         $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_prog.py') 2>&1)
         if ($LASTEXITCODE -ne 0) {
@@ -595,11 +618,30 @@ if (-not $python.Path) {
                                      (Get-LastLine -Output $genOut))
         }
 
+        # J1 (2026-12-02): the deep-envelope soft-core image -- same contract as the
+        # other two generators: what is committed must be exactly what the generator
+        # emits (sim\prog_deep.hex next to the script, the C header wherever asked).
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_deep.py') 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_deep.py rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+        $driftDeepHdr = Join-Path $driftPs 'rv_deep_prog.h'
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_deep.py') '--header' $driftDeepHdr 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_deep.py --header rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+
         $driftPairs = @(
             @('prog.hex',            (Join-Path $driftRoot 'prog.hex'),          (Join-Path $root 'prog.hex')),
             @('sw/ps/rv_prog.h',     (Join-Path $driftPs 'rv_prog.h'),           (Join-Path $root 'sw\ps\rv_prog.h')),
             @('sw/ps/rv_zip_prog.h', (Join-Path $driftPs 'rv_zip_prog.h'),       (Join-Path $root 'sw\ps\rv_zip_prog.h')),
+            @('sw/ps/rv_deep_prog.h',(Join-Path $driftPs 'rv_deep_prog.h'),      (Join-Path $root 'sw\ps\rv_deep_prog.h')),
             @('sim/prog_zip.hex',    (Join-Path $driftSim 'prog_zip.hex'),       (Join-Path $root 'sim\prog_zip.hex')),
+            @('sim/prog_deep.hex',   (Join-Path $driftSim 'prog_deep.hex'),      (Join-Path $root 'sim\prog_deep.hex')),
             @('sim/zip_ref.hex',     (Join-Path $driftSim 'zip_ref.hex'),        (Join-Path $root 'sim\zip_ref.hex'))
         )
         foreach ($pair in $driftPairs) {
@@ -614,7 +656,7 @@ if (-not $python.Path) {
         Remove-Item -LiteralPath $driftRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ($driftOk) {
-        Add-Pass -Name 'gen_drift' -Last '5 generated files match their generators byte for byte'
+        Add-Pass -Name 'gen_drift' -Last '7 generated files match their generators byte for byte'
     }
     else {
         $last = [string]$driftProblems[0]

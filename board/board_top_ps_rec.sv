@@ -176,6 +176,15 @@ module board_top_ps_rec #(
     logic [31:0] ext_wdata;
     logic [31:0] ext_rdata;
 
+    /* ★ J1（2026-12-02）：深存储只读窗口 idx16..20 的两路读数据（rv_deep，§3d）。
+     *   rv_deep_rd_data     = PS 视图（走 `mmio_idx` 两主 mux，与 rv_bridge/
+     *                         rv_zip 的读数据一起 OR 进 rec_mmio 的 rv_rdata）
+     *   rv_deep_cpu_rd_data = 软核视图（idx 恒为 ext_idx，下面 §2 直接覆盖
+     *                         ext_rdata ⇒ 不被 PS 事务抢读，理由见 §2 注释）
+     *   声明放在这里是因为 §2 的 ext_rdata 赋值比 §3d 的例化更早。 */
+    logic [31:0] rv_deep_rd_data;
+    logic [31:0] rv_deep_cpu_rd_data;
+
     /* ---- v2.3 Tier2：软核桥的边带（IROM 窗口 + 发布寄存器读回） ---- */
     logic        rv_cpu_hold;
     logic        rv_irom_we;
@@ -286,9 +295,19 @@ module board_top_ps_rec #(
      * 软核读到的 idx 会被抢走（最坏读成 idx37 = FIFO level，奇数时 bit0=1 bit1=0，
      * 与"有一帧等我压"同形）。所以软核侧这 8 个号**用 rv_zip 自己的第二份译码**
      * 覆盖掉，PS 侧照旧走 mmio_rdata_comb（下面 §2c 的 cpu_rd_data）。
-     * 其它 idx（0..25 / 34..63）仍然是"PS 优先"，与既有行为逐位一致。 */
-    assign ext_rdata = ((ext_idx >= 7'd26) && (ext_idx <= 7'd33))
-                       ? rv_zip_cpu_rd_data : mmio_rdata_comb;
+     * 其它 idx（0..25 / 34..63）仍然是"PS 优先"，与既有行为逐位一致。
+     *
+     * ★★ J1（2026-12-02）：idx16..20（深存储只读窗口，rv_deep）走**同一套路**。
+     *   它们同样是软核的数据通路，而 idx16..20 以前是空号、现在由 rv_deep 译码：
+     *   若让软核读 idx17（样本数据）时撞上 PS 事务，mmio_idx 会把 idx 抢成 PS
+     *   的号，软核拿到的是别的寄存器 ⇒ 包络错 1 桶而帧长/CRC 全自洽（这台机器
+     *   上 W7 的 `rvz=badcmp` 就是这么来的）。所以也用 ext_idx 第二份译码。
+     *   ↑ 两个区间都不重叠：16..20 / 26..33，先判 16..20 只是行文顺序，无优先级
+     *   含义（区间互斥）。 */
+    assign ext_rdata = ((ext_idx >= 7'd16) && (ext_idx <= 7'd20))
+                       ? rv_deep_cpu_rd_data
+                       : ((ext_idx >= 7'd26) && (ext_idx <= 7'd33))
+                         ? rv_zip_cpu_rd_data : mmio_rdata_comb;
 
     /* ================= 2b. v2.3 Tier2：软核桥（IROM 写窗口 + 发布寄存器）================= */
     rv_bridge u_rv (
@@ -346,6 +365,11 @@ module board_top_ps_rec #(
     logic        deep_done, deep_armed, deep_cfg_err;
     logic [16:0] deep_trig_ptr, deep_depth;
     wire         deep_trig;           // = trig_fired | deep_force（在 §3d 里 assign）
+    /* ★ J1（2026-12-02）：深存储读口的**软核**那一主（rv_deep 输出，§3d 两主 mux）。
+     *   PS 那一主是 rec_mmio 的 deep_rd_en/deep_rd_addr（idx68），下面 mux 里
+     *   改叫 _ps，避免"两根线都叫 deep_rd_*"看不出谁是主。 */
+    logic        deep_rd_en_cpu;
+    logic [16:0] deep_rd_addr_cpu;
 
     /* v3.0 配置写通道边带：rec_mmio（idx23/24/25）↔ xadc_sampler（DRP 低优先级写）
      * 为什么要在板级连这一对：XADC 的序列器只能在运行时用 DRP 改，
@@ -378,7 +402,11 @@ module board_top_ps_rec #(
      *   （fifo_drain 是边到边弹，FIFO 永远不满，见 board/rv_zip.sv 端口注释）。 */
     logic        adc_pop;
     assign adc_pop = adc_rd_en && (adc_level != 11'd0);
-    assign rv_all_rdata = rv_rd_data | rv_zip_rd_data;
+    /* ★ J1：rv_deep（idx16..20 深存储只读窗口）的 PS 读视图也并进来 —— rec_mmio
+     *   的读数据是纯 OR（`rdata = rd_adc | rd_sys | rv_rdata`，rec_mmio.sv:871），
+     *   三路互不重叠（rv_bridge 认 21/55..63，rv_zip 认 26..33，rv_deep 认
+     *   16..20），所以直接 OR 就是对的，不需要给 rec_mmio 加端口。 */
+    assign rv_all_rdata = rv_rd_data | rv_zip_rd_data | rv_deep_rd_data;
 
     rv_zip u_zip (
         .clk        (fclk),
@@ -665,8 +693,50 @@ module board_top_ps_rec #(
      * ★ wr_en 接的是 `do_wr`（含 run / 触发闸门 / 块门控 / !full）⇒ **FIFO 满时
      *   深存储也停**。要连续录满 131072 点，PS 必须同时排空 FIFO（或用 RATE_DIV），
      *   否则深存储跟着 FIFO 一起停在 1024 点。见 docs/寄存器表_v1.md §12.4。
+     *
+     * ★★ J1（2026-12-02）：读口从"PS 独占"变成**两主**（CPU 经 rv_deep 的
+     *   idx16、PS 经 rec_mmio 的 idx68），按下面的 mux 合并，**CPU 优先**：
+     *     理由：软核扫 131072 点算包络时，**绝不能读错一个样本** —— 一旦某次
+     *     rd_en 被 PS 的地址顶掉，软核拿到的是邻桶的字，包络就错 1 个桶，而
+     *     帧长/CRC 仍全自洽（这台机器上 W7 `rvz=badcmp` 的同一类静默错帧）。
+     *     反过来，PS 丢一次诊断读只是 idx69 里那个字晚一拍/换成邻字，固件在
+     *     FMT 6 期间本来就不写 idx68（契约），代价可接受。
+     *   ⇒ `deep_rd_en_m = cpu | ps`；地址在**同一拍**按 CPU 优先选。
      * ================================================================== */
     assign deep_trig = trig_fired | deep_force;
+
+    /* ---- J1：软核侧的深存储只读窗口（idx16..20）----
+     * 它自己译两份读 mux（PS 视图 / 软核视图，见 board/rv_deep.sv 不变量 2），
+     * 写 idx16 的同拍从 deep_rd_en_cpu/deep_rd_addr_cpu 发一次单拍读。
+     * 读数据 deep_rd_data 与 rec_mmio 共用（同一根线，deep_mem 的读寄存器）。 */
+    rv_deep u_deep_win (
+        .clk            (fclk),
+        .rst            (rst),
+        .rd_idx         (mmio_idx),
+        .rd_data        (rv_deep_rd_data),
+        .cpu_rd_idx     (ext_idx),
+        .cpu_rd_data    (rv_deep_cpu_rd_data),
+        .ps_we          (m_req & m_we),
+        .ps_idx         (m_addr[8:2]),
+        .ps_wdata       (m_wdata),
+        .cpu_we         (ext_we),
+        .cpu_idx        (ext_idx),
+        .cpu_wdata      (ext_wdata),
+        .deep_rd_en     (deep_rd_en_cpu),
+        .deep_rd_addr   (deep_rd_addr_cpu),
+        .deep_rd_data   (deep_rd_data),
+        .deep_cfg_err   (deep_cfg_err)
+    );
+
+    /* ---- 深存储读口两主 mux（CPU 优先）：见 §3d 头部的理由 ----
+     * ★ 地址与使能必须**同拍同源**：deep_mem 在 rd_en=1 的那一拍采 rd_addr
+     *   （deep_mem.sv:154/261-268）。若让"使能或起来、地址另选"，PS 发读的那一
+     *   拍 CPU 的地址会跟 PS 的选通混在一起，读出来的是谁都不认的字。
+     *   PS 的那两根线来自 rec_mmio idx68，语义不变（写 idx68 = 同拍发读）。 */
+    wire        deep_rd_en_ps   = deep_rd_en;        // rec_mmio idx68 送来的单拍选通
+    wire [16:0] deep_rd_addr_ps = deep_rd_addr;      // 与它同拍有效
+    wire        deep_rd_en_m    = deep_rd_en_cpu | deep_rd_en_ps;
+    wire [16:0] deep_rd_addr_m  = deep_rd_en_cpu ? deep_rd_addr_cpu : deep_rd_addr_ps;
 
     deep_mem #(.AW (17)) u_deep (
         .clk      (fclk),
@@ -678,8 +748,8 @@ module board_top_ps_rec #(
         .trig     (deep_trig),
         .pre      (deep_pre),
         .post     (deep_post),
-        .rd_addr  (deep_rd_addr),
-        .rd_en    (deep_rd_en),
+        .rd_addr  (deep_rd_addr_m),
+        .rd_en    (deep_rd_en_m),
         .rd_data  (deep_rd_data),
         .done     (deep_done),
         .armed    (deep_armed),

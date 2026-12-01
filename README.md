@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v1.0.0）
+# EES331 示波器 / 记录仪（v1.1.0）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -33,8 +33,9 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态（v1.0.0）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
-AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，档案 22 项判据
+**当前诚实状态（v1.1.0）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
+AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，v1.1.0 再叠加
+**J1 全深度 min/max 包络**（`FMT 6`，软核读口）；档案 22 项判据
 **19/22 已真板 PASS**；#4/#6 是契约黑名单，#15 在本硬件上物理不成立（环路上没有模拟低通）。
 七份真板夹具重放全部 0 FAIL。**"已验证 / 未达标 / 未做"三张清单在文末「当前状态」**，
 不把 SKIP 当成 PASS。
@@ -210,23 +211,33 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 ---
 
-## 当前状态 —— **v1.0.0**
+## 当前状态 —— **v1.1.0**
 
-一条能用的示波器产品线：采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 + 深存储 +
-PL 软核帧压缩 + 上位机可调参，在三通道与两条串口上都有真板证据。
+一条能用的示波器产品线（**v1.1.0 = v1.0.0 + J1**）：采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 +
+深存储 + PL 软核帧压缩 + **J1 全深度 min/max 包络** + 上位机可调参，在三通道与两条串口上都有真板证据。
 **产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**；版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_v1/.../impl_1/soc_min_wrapper.bit`（v1.0.0 交付：R4/R10/R11/R7/R1，含
-  W3+W4+W5A+W7），**WNS 0.596 / WHS 0.018 / 0 failing，DRC 0 Error**；表里的 WNS/WHS 已扣掉
-  我们加的 UU（0.300/0.100），**真实余量 setup 0.896 / hold 0.118 ns**。时序门定稿为
+- 位流 `artifacts/core_v11/.../impl_1/soc_min_wrapper.bit`（**v1.1.0 交付**：v1.0.0 的 R4/R10/R11/R7/R1
+  + J1 的 `board/rv_deep.sv` 与顶层接线，含 W3+W4+W5A+W7），**WNS 0.631 / WHS 0.026 / 0 failing，DRC 0 Error**
+  （42 条全 Warning）；表里的 WNS/WHS 已扣掉我们加的 UU（0.300/0.100），**真实余量 setup 0.931 /
+  hold 0.126 ns**（都比 v1.0.0 的 0.896/0.118 好；LUT +112、FF +20，BRAM/DSP 不变）。时序门定稿为
   **`WNS ≥ 0.30` 且 `WHS ≥ 0.00`**（= 真实 hold ≥0.10 ns，即"保留 100 ps 之后不许负"）。
-  上一颗 `core_w5ai`（WNS 0.854 / WHS 0.013，没有 UU，值不可直接比）留作历史对照
-- 固件 **v1.0.0 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
-  host 自测 **354 ok / 0 FAIL**、ARM **0 warning**
-- 门禁 `scripts\offline_gate.ps1` **34 项**、`diag/test_raw_replay.py` 32 项、
+  上一颗 `core_v1`（WNS 0.596 / WHS 0.018，真实 0.896/0.118）降为历史对照；
+  `core_w5ai`（0.854/0.013，没有 UU，值不可直接比）只作更早的历史
+- 固件 **v1.1.0 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`
+  只是参数值，不占命令），host 自测 **396 ok / 0 FAIL**（v1.0.0 基线 377 + J1 的 19 条）、ARM **0 warning**
+- **J1 全深度 min/max 包络**（`FMT 6`）：软核扫**已冻结**的记录区（`n` 点，按 1024 个桶算 min/max，
+  写 4 KB 结果区），ARM 读出后发 **2 帧 ENV**（每帧 512 对，2061 B）+ 一行 `# DEEP_ENV`。
+  前置：先 `RVLOAD deep` 装镜像（`featver=0x46540002`，没装 ⇒ `501`），再 `PRE n` + `FMT 4` + `CAP`
+  冻结一帧（`done=0` 时 `FMT 6` 直接 `500`，不许扫正在写的环）；`n` 必须是 1024 的倍数。
+  实测 **n=3072（G=3）** 与 **n=9216（G=9，`PRE 8` 能造出的最大记录）** 两种深度；扫描 ≈
+  `n×9.5×3/36.3 MHz`（2.4 ms / 7.2 ms，全环 131072 → 103 ms 为理论值），整条命令 n=3072 实测
+  **≈0.36 s**（主要是 2 帧 2061 B 走 115200）。失败码 `501`（无镜像/无 DP 窗口）、`503 deepenv_timeout`、
+  `500 hw_fail`（cfg_err / 结果区溢出 / depth 不合法）
+- 门禁 `scripts\offline_gate.ps1` **35 项**、`diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项、
   `tools/protocol.py`（自测，含 FMT 5 + 三条坏帧禁令）与
   `tools/plot_capture.py --selftest`（**17 项**）
@@ -239,7 +250,8 @@ PL 软核帧压缩 + 上位机可调参，在三通道与两条串口上都有�
 | 时基 | `fshw == fclk/312`：`fclk=36,324,338`、`fshw=116,424`；`RATE 1 104` ⇒ 349.3 kSa/s（`PLCLK TICK 1000` 的 ADC_CNT 差分同值） |
 | 三通道 | `CH 0/1/2` 切换 + 回读自证 `rb41=0x21A0 rb49=0x0C04`；第二条串口 PS UART0→EMIO→A16/A17 已实现（**外部 dongle 线测未做**） |
 | 触发/命令 | `PROD 0/STOP` 之后取帧自愈；`PLCHK` 的 `trig=/tcnt=` 补齐硬件触发链路证据；`BODE 12` 出 12 个频点 |
-| 帧型 | `FMT 1/2/3/4/5` 全部上线：`FMT 3` 真板 `rvz=ok`（帧 `flags=0x08`，协议解码 1024 点）、`FMT 4` `# DEEP n=3072 frames=3`、`FMT 5` `period_bins=1024 zero=2 rms=18…24` |
+| 帧型 | `FMT 1/2/3/4/5/6` 全部上线：`FMT 3` 真板 `rvz=ok`（帧 `flags=0x08`，协议解码 1024 点）、`FMT 4` `# DEEP n=3072 frames=3`、`FMT 5` `period_bins=1024 zero=2 rms=18…24`、`FMT 6` 见下一行 |
+| J1 全深度包络 | `FMT 6`：先 `RVLOAD deep`（`featver=0x46540002`）+ `PRE n`/`FMT 4`/`CAP` 冻结一帧，再 `FMT 6` 出 **2 帧 ENV**（512 对/帧，2061 B）+ `# DEEP_ENV`；实测 **n=3072（G=3）** 与 **n=9216（G=9，`PRE 8` 的最大记录）** 两种深度，`tools/verify_deep_env.py` 用同一份冻结记录**逐桶比对 1024/1024 桶完全相等**；n=3072 整条命令 **≈0.36 s**（扫描 2.4 ms；全环 131072 扫描理论 103 ms） |
 | W7 软核压缩 | `RVLOAD words=1280 … img=zip`；v2 流头 `52 5A 02 40`；29 kHz 三角 1608 B、稀疏折点 448 B、1 kHz 自环 1068 B |
 | 快档串口 | 28 个候选速率逐一试读，**只有 `--baud 1843200` 能读出 `# VER/# PLCHK/# STAT`**；`--fast` = 同义 |
 
@@ -252,7 +264,7 @@ PL 软核帧压缩 + 上位机可调参，在三通道与两条串口上都有�
 | 单帧端到端 ≤5 ms | 现在 **10–13.5 ms** | 传输已够（@1.8432 M 下 921 B 才 ≤5 ms），**采集窗口 8.85 ms** 是瓶颈 ⇒ 要 W3 的 100 MHz 域（1.07 ms，**未做**） |
 | ETS 形状 | 与理想三角残差 **≈15%**（395 码） | `rms=` 只量相邻 bin 差分（18…24 码，1.1%）；平台/台阶是确定性形状偏差，根因未定位（上板记录 §17.7） |
 
-### ⛔ 未做（明确不在 v1.0.0 里）
+### ⛔ 未做（明确不在 v1.1.0 里）
 
 - **W3 的 100 MHz 快速时钟域**（做完才谈单帧 ≤5 ms）、**W5B 随机 ETS/TDC 时间戳**（台架没有
   >Nyquist 信号源）、**W6 换介质**（UART 已够 50 fps，不值得立项）。
