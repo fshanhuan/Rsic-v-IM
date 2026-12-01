@@ -326,6 +326,21 @@ module board_top_ps_rec #(
     logic [15:0] adc_frame_cnt;
     logic [10:0] adc_frame_pos;
 
+    /* ★ W4（2026-12-01）：深存储边带
+     *   写侧抽头 ← xadc_sampler 的 fifo_wr / fifo_wdata（FIFO 入口）
+     *   控制/回读 ↔ rec_mmio 的 idx65..70
+     *   触发        ← trigger_unit 的 fired（粘滞位；上升沿由 deep_mem 自己取）
+     *                 | rec_mmio 的 idx65.bit1（软件强制，单拍脉冲） */
+    logic        adc_fifo_wr;
+    logic [15:0] adc_fifo_wdata;
+    logic        deep_arm, deep_force, deep_abort;
+    logic [16:0] deep_pre, deep_post, deep_rd_addr;
+    logic        deep_rd_en;
+    logic [15:0] deep_rd_data;
+    logic        deep_done, deep_armed, deep_cfg_err;
+    logic [16:0] deep_trig_ptr, deep_depth;
+    wire         deep_trig;           // = trig_fired | deep_force（在 §3d 里 assign）
+
     /* v3.0 配置写通道边带：rec_mmio（idx23/24/25）↔ xadc_sampler（DRP 低优先级写）
      * 为什么要在板级连这一对：XADC 的序列器只能在运行时用 DRP 改，
      * 而 DRP 总线是采样器独占的 ⇒ 写请求必须交进采样器，由它在空闲拍插入。 */
@@ -508,6 +523,21 @@ module board_top_ps_rec #(
         .adc_frame_stb (adc_frame_stb),
         .adc_frame_cnt (adc_frame_cnt), .adc_frame_pos (adc_frame_pos),
 
+        /* ★ W4（2026-12-01）：idx65..70 深存储 ↔ §3d 的 deep_mem */
+        .deep_arm      (deep_arm),
+        .deep_force    (deep_force),
+        .deep_abort    (deep_abort),
+        .deep_pre      (deep_pre),
+        .deep_post     (deep_post),
+        .deep_rd_addr  (deep_rd_addr),
+        .deep_rd_en    (deep_rd_en),
+        .deep_rd_data  (deep_rd_data),
+        .deep_done     (deep_done),
+        .deep_armed    (deep_armed),
+        .deep_cfg_err  (deep_cfg_err),
+        .deep_trig_ptr (deep_trig_ptr),
+        .deep_depth    (deep_depth),
+
         /* v3.0 配置写通道（idx23/24/25）↔ 采样器（DRP 低优先级写） */
         .cfg_addr (adc_cfg_addr), .cfg_data (adc_cfg_data), .cfg_go (adc_cfg_go),
         .cfg_done (adc_cfg_done), .cfg_busy (adc_cfg_busy),
@@ -571,6 +601,10 @@ module board_top_ps_rec #(
         .rd_data (adc_rd_data), .level (adc_level),
         .full (adc_full), .overflow (adc_ovf), .sample_cnt (adc_cnt),
         .last_data (adc_last), .sample_stb (adc_sample_stb),
+        /* ★ W4（2026-12-01）：FIFO **写入侧**抽头 → deep_mem（见 §3d）。
+         *   只引出、不改判决：FIFO 的指针/level/mem 模板一个字没动。 */
+        .fifo_wr    (adc_fifo_wr),
+        .fifo_wdata (adc_fifo_wdata),
 
         /* v1 采集引擎：配置来自 rec_mmio 的 idx47..50，状态回 idx54 */
         .run       (adc_run),
@@ -596,6 +630,50 @@ module board_top_ps_rec #(
         .cfg_req   (adc_cfg_go),
         .cfg_done  (adc_cfg_done),
         .cfg_busy  (adc_cfg_busy)
+    );
+
+    /* ================= 3d. W4（2026-12-01）：深存储 =================
+     * `board/deep_mem.sv`：131072 点（2^17）环形记录 + 真预触发 + 回读窗口。
+     *
+     * 数据流（一路旁听、一路命令/状态）：
+     *   采样器`do_wr`/`rx` ──(fifo_wr/fifo_wdata)──> deep_mem.wr_en/wr_data
+     *   trigger_unit.fired ─┐
+     *   idx65.bit1 强制    ─┴─(或)─> deep_mem.trig（deep_mem 自己取上升沿）
+     *   idx65/66/67/68 ──> deep_mem.arm/pre/post/rd_addr
+     *   deep_mem.done/armed/cfg_err/trig_ptr/depth ──> idx65 读 / idx70
+     *   deep_mem.rd_data ──> idx69
+     *
+     * 为什么 trig 要"fired | 强制"再送进去、而不是只送 fired：
+     *   fired 是粘滞位（一次触发后一直高，等 clear）。硬件触发路径不动它；
+     *   软件要"现在就冻结"时写 idx65.bit1，那个脉冲或进来就产生一次上升沿。
+     *   两者都走 deep_mem 的同一个边沿检测 ⇒ 语义统一：**arm 之后的一次触发**。
+     *   ★ 所以固件重新采集前必须先清 fired（TRIG_CTL.clear / GCTL.RESET /
+     *     RUN 下降沿都会清），否则下一次 arm 时 fired 还高着，就没有新的上升沿。
+     *
+     * ★ wr_en 接的是 `do_wr`（含 run / 触发闸门 / 块门控 / !full）⇒ **FIFO 满时
+     *   深存储也停**。要连续录满 131072 点，PS 必须同时排空 FIFO（或用 RATE_DIV），
+     *   否则深存储跟着 FIFO 一起停在 1024 点。见 docs/寄存器表_v1.md §12.4。
+     * ================================================================== */
+    assign deep_trig = trig_fired | deep_force;
+
+    deep_mem #(.AW (17)) u_deep (
+        .clk      (fclk),
+        .rst      (rst),
+        .wr_en    (adc_fifo_wr),
+        .wr_data  (adc_fifo_wdata),
+        .arm      (deep_arm),
+        .abort    (deep_abort),
+        .trig     (deep_trig),
+        .pre      (deep_pre),
+        .post     (deep_post),
+        .rd_addr  (deep_rd_addr),
+        .rd_en    (deep_rd_en),
+        .rd_data  (deep_rd_data),
+        .done     (deep_done),
+        .armed    (deep_armed),
+        .cfg_err  (deep_cfg_err),
+        .trig_ptr (deep_trig_ptr),
+        .depth    (deep_depth)
     );
 
     /* ================= 3c. v2：DDS → DAC 的实线（RTL-A 的核心） =================

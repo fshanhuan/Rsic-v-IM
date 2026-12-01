@@ -8,7 +8,7 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the eight testbenches;
+#   * compile + run of the nine testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC).
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
@@ -274,7 +274,7 @@ Invoke-Check -Name 'accept raw replay' -Exe $python.Path -SkipReason $pythonSkip
 # diagnostic tops and the recovered soft-core under rtl\ have pre-existing
 # unconnected ports and are deliberately out of scope.
 $synthNames = @('board_top_ps_rec.sv', 'xadc_sampler.sv', 'rec_mmio.sv',
-                'awg_dds.sv', 'dac0832.sv', 'trigger_unit.sv',
+                'deep_mem.sv', 'awg_dds.sv', 'dac0832.sv', 'trigger_unit.sv',
                 'axil_slave.sv', 'board_top.sv', 'meas_unit.sv')
 if (-not $python.Path) {
     Add-Skip -Name 'check_ports' -Reason $pythonSkip
@@ -429,6 +429,20 @@ Invoke-Sim -Name 'tb_xadc_cfg' -Iverilog $iverilog.Path -Vvp $vvp.Path `
 Invoke-Sim -Name 'tb_period' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_period.sv', 'board\xadc_sampler.sv')
+
+# --- W4: deep storage (2026-12-01) -------------------------------------------
+# 131072 x 16 single-write/single-read ring (2 Mb = 64 RAMB36) with a REAL
+# pre-trigger window: the record is [trig_ptr-pre, trig_ptr+post), read back
+# through "write an offset, read one 16-bit word" MMIO.  Every failure mode here
+# is silent on the bench: an off-by-one in the post counter shifts the whole
+# frame, a freeze that does not really stop the ring overwrites the history the
+# host just asked for, and an unclamped pre+post walks the read address out of
+# the record.  The bench pins all of them (free run / arm+trig+freeze / no
+# overwrite after done / pre+post > 131072 clamp / ring wrap across address 0 /
+# abort then re-arm / reset state) plus the registered-read contract.
+Invoke-Sim -Name 'tb_deep_mem' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_deep_mem.sv', 'board\deep_mem.sv')
 
 # --- W7: soft-core offload (2026-12-01) ---------------------------------------
 # rv_zip is the pair of windows the RISC-V core reads a whole frame through

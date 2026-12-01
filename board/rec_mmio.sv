@@ -44,6 +44,20 @@
  *   以及所有接这些端口的 TB（只改位宽）。
  *   **0..63 逐位不变**：偏移、复位值、读回、副作用、时序全部照旧。
  *
+ * ★ 2026-12-01（W4）：新增 **idx65..70 深存储**（0x104..0x118）的寄存器面：
+ *   65 DEEP_CTL   W bit0=arm(写 1 产生一拍 arm 脉冲) bit1=force trig(单拍)
+ *                    bit2=abort/clear(单拍)；R = {done, armed, cfg_err}
+ *   66 DEEP_PRE   RW [16:0] 预触发点数，复位 0
+ *   67 DEEP_POST  RW [16:0] 触发后点数，复位 1024（= 一帧）
+ *   68 DEEP_ADDR  RW [16:0] 回读偏移；**写它的同拍**把 mem[addr] 打进读寄存器
+ *   69 DEEP_DATA  R  上一条锁存的那个 16 位字（{16'h0, data}）
+ *   70 DEEP_ST    R  {trig_ptr[15:0], depth[15:0]}（诊断；规格写的是两个 17 位字段
+ *                    共 34 位，装不进 32 位寄存器 ⇒ 取每个字段的低 16 位）
+ *   深存储本体在 `board/deep_mem.sv`（131072×16 = 2 Mb = 64 块 RAMB36），由
+ *   board_top_ps_rec 例化 —— 它要采样器的写侧抽头（fifo_wr/fifo_wdata）与
+ *   trigger_unit.fired，这两样都不在本模块手里。本模块只做"存配置 / 出单拍命令 /
+ *   收状态"，与 idx47..50 的分工完全一样。
+ *
  * ★ 2026-11-29：idx47..50 从"仅占号"变成**真有 RTL**（v1 采集引擎的寄存器面）：
  *   47/48/49 是纯配置影子（这里存，采样器用）；50 是命令/状态（单拍动作）；
  *   54 是只读状态（帧边界粘滞位 + frame_cnt/frame_pos）。
@@ -177,6 +191,29 @@ module rec_mmio (
     input  wire         adc_frame_stb,  // 采样器：每收满 NS 个样本一拍
     input  wire  [15:0] adc_frame_cnt,  // 采样器：已完成帧数
     input  wire  [10:0] adc_frame_pos,  // 采样器：当前帧内位置
+
+    /* ---- W4（2026-12-01）：idx65..70 深存储的寄存器面 ----
+     * 深存储本体在 `board/deep_mem.sv`（131072×16 的环形记录 + 真预触发 + 回读窗），
+     * 由 board_top_ps_rec 例化：它要采样器的写侧抽头（fifo_wr/fifo_wdata）和
+     * trigger_unit 的 fired，这两样都不在本模块手里。这里只存配置、出单拍命令、
+     * 收状态 —— 与 idx47..50 对 xadc_sampler 的分工逐字一样。
+     * ★ 三个动作位各是**一拍脉冲**（不是电平）：bit0 arm / bit1 force-trig /
+     *   bit2 abort。deep_mem 对 arm/trig 取上升沿，所以"每次写 1 都重新武装"，
+     *   固件不需要先写 0（电平的话第二次写 1 就没有边沿了，板上会表现为
+     *   "第二次采集永远不 arm"，极难查）。 */
+    output logic        deep_arm,       // idx65.bit0：一拍 arm 脉冲
+    output logic        deep_force,     // idx65.bit1：一拍强制触发脉冲
+    output logic        deep_abort,     // idx65.bit2：一拍 abort/clear 脉冲
+    output logic [16:0] deep_pre,       // idx66 DEEP_PRE：预触发点数
+    output logic [16:0] deep_post,      // idx67 DEEP_POST：触发后点数（复位 1024）
+    output logic [16:0] deep_rd_addr,   // idx68 DEEP_ADDR：回读偏移（写它的同拍有效）
+    output logic        deep_rd_en,     // idx68 写选通 → deep_mem.rd_en
+    input  wire  [15:0] deep_rd_data,   // idx69 DEEP_DATA：上一条锁存的字
+    input  wire         deep_done,      // deep_mem 状态
+    input  wire         deep_armed,
+    input  wire         deep_cfg_err,
+    input  wire  [16:0] deep_trig_ptr,  // idx70 DEEP_ST
+    input  wire  [16:0] deep_depth,
 
     /* ---- v3.0（2026-11-30）：XADC 序列器运行时重配（DRP 写通道）----
      * 为什么需要：BD 里的 `xadc_wiz:3.3` 的 SEQUENCER_MODE 是禁用参数，永远
@@ -417,6 +454,12 @@ module rec_mmio (
      * 复位 312 = 三通道序列（4 × 3 × 26）；写 104 = 单通道（4 × 1 × 26）⇒ 3 倍速。
      * 钳位 8..4095（写 0 / 0xFFFF 都被夹住，绝不允许"0 拍一次"把节拍发生器打爆）。 */
     logic [15:0] period_r;
+    /* ★ W4（2026-12-01）：idx65..68 的影子。
+     *   pre/post/addr 是 17 位（2^17 = 131072 个点）；post 复位 **1024 = 一帧**，
+     *   语义上就是"老的 1024 点一帧"，所以复位后不动深存储也与改前同义。
+     *   arm/force/abort 是**一拍脉冲**（见端口注释），不在这里常驻。 */
+    logic [16:0] deep_pre_r, deep_post_r, deep_addr_r;
+    logic        deep_arm_r, deep_force_r, deep_abort_r;
     logic        gctl_run_r, gctl_armed_r, gctl_wait_r, acq_reset_r;
     logic        frame_lat_r;
     wire         pre_ok = (pre_depth_r <= frame_ns_r);
@@ -427,13 +470,22 @@ module rec_mmio (
             rate_div_r   <= 9'd1;        // fs = fclk/312
             frame_ns_r   <= 11'd1024;    // 默认一整帧 1024 点
             period_r     <= 16'd312;     // W3：三通道序列（idx64 复位值 = 0x138）
+            deep_pre_r   <= 17'd0;       // W4：预触发点数复位 0（不留历史）
+            deep_post_r  <= 17'd1024;    // W4：触发后点数复位 1024（= 老的一帧）
+            deep_addr_r  <= 17'd0;       // W4：回读偏移
+            deep_arm_r   <= 1'b0;
+            deep_force_r <= 1'b0;
+            deep_abort_r <= 1'b0;
             gctl_run_r   <= 1'b1;        // 自由采样上电（见上面 §GCTL 的取舍说明）
             gctl_armed_r <= 1'b0;
             gctl_wait_r  <= 1'b0;
             acq_reset_r  <= 1'b0;
             frame_lat_r  <= 1'b0;
         end else begin
-            acq_reset_r <= 1'b0;         // 单拍，默认清
+            acq_reset_r  <= 1'b0;        // 单拍，默认清
+            deep_arm_r   <= 1'b0;        // W4：三个动作位都是单拍，默认清
+            deep_force_r <= 1'b0;
+            deep_abort_r <= 1'b0;
             if (adc_frame_stb) frame_lat_r <= 1'b1;   // 帧边界粘滞位
 
             if (we) begin
@@ -491,6 +543,23 @@ module rec_mmio (
                         else if (wdata[15:0] > 16'd4095) period_r <= 16'd4095;
                         else                             period_r <= wdata[15:0];
                     end
+                    /* ---- W4（2026-12-01）：idx65..68 深存储 ----
+                     * 65 是"写动作 / 读状态"的双视图（与 idx50 GCTL 同一套写法）：
+                     *   写 bit0=arm、bit1=force trig、bit2=abort/clear（各一拍）；
+                     *   读 bit2=done bit1=armed bit0=cfg_err（= {done, armed, cfg_err}
+                     *   这个拼接的自然位序，见读 mux）。
+                     * 66/67 原样存 17 位（钳位/越界判断在 deep_mem 里做：它才知道
+                     *   环长 131072，而且"钳 post 保 pre"要用到 pre，放在寄存器面
+                     *   会变成两处各算一次、迟早不一致）。68 只存影子，同拍读由
+                     *   下面的组合 assign 直接把 wdata[16:0] 送给 deep_mem。 */
+                    7'd65: begin
+                        deep_arm_r   <= wdata[0];
+                        deep_force_r <= wdata[1];
+                        deep_abort_r <= wdata[2];
+                    end
+                    7'd66: deep_pre_r  <= wdata[16:0];
+                    7'd67: deep_post_r <= wdata[16:0];
+                    7'd68: deep_addr_r <= wdata[16:0];
                     default: ;
                 endcase
             end else if (gctl_armed_r && trig_fired) begin
@@ -506,6 +575,21 @@ module rec_mmio (
     assign adc_frame_ns  = frame_ns_r;
     assign adc_acq_reset = acq_reset_r;
     assign adc_period    = period_r;      // W3：idx64 → xadc_sampler.period
+
+    /* ---- W4（2026-12-01）：idx65..70 → board/deep_mem.sv ----
+     * ★ idx68 的"写地址即读数据"必须是**同一拍**：PS 写 idx68 那一拍，deep_mem
+     *   的读地址口直接拿 wdata[16:0]（组合），下一拍 mem[addr] 就进了它的读寄存器
+     *   ⇒ PS 紧接着读 idx69 拿到的是新字。若改成"先存影子、下一拍再发读选通"，
+     *   两次 MMIO 之间就多了一拍空窗，固件按"写-读"背靠背发起时会读到上一个字。
+     *   组合路径：AXI wdata → deep_mem 读地址 → BRAM（36 MHz 下余量很大；
+     *   W3 若真跑到 100 MHz，这里是最该先看的一根）。 */
+    assign deep_pre     = deep_pre_r;
+    assign deep_post    = deep_post_r;
+    assign deep_arm     = deep_arm_r;
+    assign deep_force   = deep_force_r;
+    assign deep_abort   = deep_abort_r;
+    assign deep_rd_en   = we && (idx == 7'd68);
+    assign deep_rd_addr = deep_rd_en ? wdata[16:0] : deep_addr_r;
 
     /* ------------------------------ S4 触发寄存器 ------------------------------
      * 只有 th/mode/en/clear 四个位域；没有"触发窗宽/迟滞"（11-22 就没有）。
@@ -662,6 +746,14 @@ module rec_mmio (
     logic [7:0] adc_last_b;
     assign adc_last_b = adc_last[7:0];
 
+    /* idx70 DEEP_ST 的 32 位打包值。★ 与 idx58 的 adc_last_b 同一个理由：
+     * `{trig_ptr[15:0], depth[15:0]}` 这种**常量位选**不能写进 always_comb ——
+     * iverilog 只发一句 `sorry: constant selects ... all bits will be included`
+     * 然后按"全部位"算（这里恰好截断成同样的 32 位，行为对；但换个拼接顺序就会
+     * 静默错位），本仓库的规矩是一律"先 assign、再进 case"。 */
+    logic [31:0] deep_st_w;
+    assign deep_st_w = {deep_trig_ptr[15:0], deep_depth[15:0]};
+
     /* ------------------------------ 读数据选择 ------------------------------
      * ★ 本设计**没有读选通**（扩展口只有 ext_we），所以"读即弹"无法实现；
      *   所有 RO 寄存器都是纯窥视，弹出走 idx38 bit2。读未实现的 idx 恒 0。
@@ -705,6 +797,23 @@ module rec_mmio (
              * 影子，不是最后一次写进去的原始 wdata —— 写 0 读回 8，写 0xFFFF
              * 读回 4095）。固件据此知道自己真的拿到了多少拍。 */
             7'd64: rd_adc = {16'b0, period_r};
+            /* ★ W4（2026-12-01）idx65..70 深存储。
+             *   65 读：{done, armed, cfg_err} ⇒ bit2=done bit1=armed bit0=cfg_err
+             *      （与规格里 `{done, armed, cfg_err}` 的拼接顺序逐位一致）；
+             *      写侧 bit0=arm / bit1=force / bit2=abort，读写位序不同，别混。
+             *   66/67/68 读回影子（"写什么读什么"）；69 读的是 **idx68 写操作
+             *      锁存的那个字**（deep_mem 的读寄存器，1 拍延迟已于 idx68 那拍消掉）。
+             *   70 诊断：{trig_ptr[15:0], depth[15:0]}。
+             *      ★ 规格写的是 {trig_ptr[16:0], depth[16:0]} = 34 位 > 32 位寄存器，
+             *        装不进 ⇒ 两个字段各取低 16 位对称打包（两个 bit16 都丢掉）。
+             *        这是**诊断**字段，判据不依赖 bit16（满环 131072 点时 depth 的
+             *        17 位本来就会回绕成 0，见 board/deep_mem.sv 文件头）。 */
+            7'd65: rd_adc = {29'b0, deep_done, deep_armed, deep_cfg_err};
+            7'd66: rd_adc = {15'b0, deep_pre_r};
+            7'd67: rd_adc = {15'b0, deep_post_r};
+            7'd68: rd_adc = {15'b0, deep_addr_r};
+            7'd69: rd_adc = {16'b0, deep_rd_data};
+            7'd70: rd_adc = deep_st_w;
             /* idx54 FRAME_ST（v1 新增只读状态，占"留号未用"的 54）：
              *   [31:16] frame_cnt   已完成帧数
              *   [15]    frame_lat   帧边界粘滞位（GCTL.RESET 清）

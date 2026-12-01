@@ -107,6 +107,20 @@
  *     STAT 的栈上 tail[] 从 224 → 320 B（新增三个字段的十进制上限 ~47 B），
  *     仍在 6 KB 栈里；链接区余量 > 100 KB。
  *
+ *   ★ v2.6（2026-12-01，W2：estim.c 接进 MEAS/FFT + Hann 窗缺陷修复）实测账单：
+ *     `arm-none-eabi-size -A`：.text 28,376 / .rodata 16,056 / .data 76 /
+ *     .bss 29,748 / .stack 6,148 / .irq_stack 2,048（.sd_buf 填充 3,560）。
+ *     `arm-none-eabi-size` 汇总：text 44,432 / data 76 / bss 41,504 / total 86,012。
+ *     本改动的净增量（对 v2.5 的 36,480/76/28,976/65,532）：
+ *       +7,952 B text（estim.o 的 .text 4,912 + .rodata 2,314 = 7,226，
+ *                      本文件新代码/注释字符串 ≈ +726，含 fft_prepare_from）
+ *       +12,528 B bss（estim.o 的 10,240 = est_re/est_im 8 KB + est_cross 2 KB，
+ *                      加 g_fft_prev 2,048 的第一帧副本，其余 240 B 是段对齐/填充）
+ *     ★ 这是**有意从余量里拿的**：链接区 188,416 B 仍然只用掉 86 KB 的一半，
+ *       `.sd_buf` 基址 0x15000、可用 45,040 B ≥ 16 KB（链接期 ASSERT 已过）。
+ *     host 自测：296 → **312** 条 `ok`（新增 16 条 W2 判据 + 把 1 条旧判据
+ *     "f = ceil(bin·fs/N)" 改写成新口径），0 FAIL。
+ *
  * 本文件的每一个全局量（全部静态分配，无 malloc）：
  *   g_jtag_line[64]  char         64 B   JTAG 命令邮箱的数据区（非 static，见 §8）
  *   g_jtag_len       u32           4 B   邮箱长度（非 static）
@@ -126,6 +140,10 @@
  * ============================================================================= */
 #include "scope_v1.h"
 #include "rv_prog.h"      /* v2.3：RVLOAD 的内置镜像（sim/gen_rv_prog.py 生成） */
+/* v2.6（W2）：频率估计器（estim.c）。★ 顺序是硬要求：必须在 scope_v1.h **之后**
+ * 包含 —— estim.h 靠 SCOPE_V1_H 哨兵判断 u16/u32 是否已定义（见 estim.h 头注释）。
+ * 它自己的 FFT 暂存/过零表（10 KB）在 estim.c 的 .bss 里，不占本文件的预算。 */
+#include "estim.h"
 #include "rv_zip_prog.h"  /* W7：RVLOAD zip 的内置镜像（sim/gen_rv_zip.py 生成；
                            * 现在是**占位版 1 字**，真镜像由 lead 之后重新生成） */
 
@@ -278,6 +296,10 @@ static u32 g_fft_us;         /* 4 B  最近一次 FFT 的纯计算耗时（µs�
 /* FFT 工作区：1024 点 32 位实/虚部。放在 .bss（不占 .text），共 8 KB。 */
 static s32 g_fft_re[SCOPE_FFT_MAX];   /* 4,096 B */
 static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
+/* v2.6（W2）：`FFT` 的第一帧副本 —— 相位差法要**两帧同时在手**（y1/y2），
+ * 而 frame_grab() 只往 g_samp 里写，第二次取帧会把第一帧冲掉，所以这里留一份。
+ * 只在 fn_fft 里用（逐点 u16 拷贝，n ≤ 1024）。2,048 B 从 OCM 余量里拿。 */
+static u16 g_fft_prev[SCOPE_FFT_MAX];  /* 2,048 B */
 
 /* --- 1.8 v2.1：AWG 影子 ---------------------------------------------------
  * idx22(AWG_CFG) 与 idx51(REC_DDS) **都是只写**（board/rec_mmio.sv 2026-11-29
@@ -4859,23 +4881,35 @@ static int fn_plclk(int argc, char **argv)
  * `MEAS`：取**一帧完整数据**（g_ns 点）算整数 min/max/vpp/mean，并把它们
  * 同时写进 idx16..19（SPEC_v2 §3 的 MEAS_MIN/MAX/MEAN/CNT 影子）缓存一份。
  *
- * 回包（**一行**，字段顺序冻结）：
- *   # MEAS min=<n> max=<n> vpp=<n> mean=<n> cnt=<n> frames=<n>
+ * 回包（**一行**，字段顺序冻结；v2.6 只在**尾部追加** f/fz/snr）：
+ *   # MEAS min=<n> max=<n> vpp=<n> mean=<n> cnt=<n> frames=<n> \
+ *          f=<hz|none> fz=<hz|none> snr=<‰|none>
  *   · min/max = 12 位码（0..4095）的极小/极大；
  *   · vpp     = max − min（整数，不会溢出：≤ 4095）；
  *   · mean    = sum/cnt 的**整数除法**（向零截断；样本全为非负，所以就是 floor）；
  *   · cnt     = 实际参与统计的样本数（成功时 == g_ns）；
  *   · frames  = 本次测量累加的完整帧数。v2.0 只取一帧 ⇒ 恒为 1
  *               （留这个字段是为了将来"多帧平均"不改行格式）。
+ *   · f       = `est_fft_peak` 的谱峰插值频率（Hz，四舍五入到 1 Hz）——**频域**；
+ *   · fz      = `est_zero_cross` 的最小二乘过零回归频率（Hz，四舍五入）——**时域**，
+ *               两条腿互相独立：正弦/方波低频段 fz 最稳，高频段 f 才靠得住；
+ *   · snr     = 1000·P[k*]/(ΣP−P[k*])（‰，与 FFT 的 snr= 同口径）。
+ *   ★ 三者**任一失败就打 `none`**（估计器返回 1 = 不可用 / -1 = 参数错），
+ *     绝不瞎给数；字段名/顺序/既有含义一个字都没动（老解析按名字取前缀即可）。
+ *   ★ n_fft = g_ns 向下取到 2 的幂（128/256/512/1024）：`est_fft_peak` 只收这
+ *     四档（estim.h §1），g_ns 不是 2 的幂时用帧首 n_fft 点；g_ns < 128 ⇒ f=none。
+ *     `est_zero_cross` 收 8..1024 任意 n ⇒ fz 用整帧（更长的窗口更稳）。
  * 失败：
  *   # ERR 503 fifo_timeout   取不到完整一帧（fifo_drain 提前收工）
  *   # ERR 500 hw_fail        idx52 魔术不对 / idx40 读成 AXI 无应答哨兵值
- * ★ 全程无浮点、无 libm：只有整数加/比较/除法。
+ * ★ 全程无浮点、无 libm：只有整数加/比较/除法（估计器也是纯定点）。
  * ★ 取数走 frame_grab()，所以 MEAS 也会更新 pst / alm / cnt64（与 CAP 一致）。
  */
 static int fn_meas(int argc, char **argv)
 {
     u32 n, i, mn, mx, sum, mean;
+    u32 fs_hz, n_fft, f_hz = 0U, fz_hz = 0U, snr = 0U, est_mag = 0U;
+    int have_f, have_fz;
 
     (void)argc;
     (void)argv;
@@ -4915,6 +4949,22 @@ static int fn_meas(int argc, char **argv)
     mmio_wr(IDX_MEAS_MEAN, mean);
     mmio_wr(IDX_MEAS_CNT,  n);
 
+    /* ---- v2.6（W2）：三个追加字段（纯计算，都在**同一帧**上，不再取数）----
+     * ★ 为什么不用 frame_grab 的第二帧：MEAS 的语义是"这一帧的统计量"，
+     *   多取一帧会改 pst/cnt64 的语义、也白花一帧时间。相位差法只在 FFT 里做
+     *   （那里 fp= 已经明确说了"两帧、Δt=n/fs"）。 */
+    fs_hz = frame_fs_hz();
+    /* n_fft：向下取到 2 的幂（估计器只收 128/256/512/1024） */
+    if      (n >= SCOPE_FFT_MAX) { n_fft = SCOPE_FFT_MAX; }   /* 1024 */
+    else if (n >= SCOPE_FFT_MID) { n_fft = SCOPE_FFT_MID; }   /*  512 */
+    else if (n >= SCOPE_FFT_256) { n_fft = SCOPE_FFT_256; }   /*  256 */
+    else if (n >= SCOPE_FFT_MIN) { n_fft = SCOPE_FFT_MIN; }   /*  128 */
+    else                         { n_fft = 0U; }              /* < 128：无频域估计 */
+
+    have_f  = ((n_fft != 0U)
+               && (est_fft_peak(g_samp, n_fft, fs_hz, &f_hz, &est_mag, &snr) == 0)) ? 1 : 0;
+    have_fz = (est_zero_cross(g_samp, n, fs_hz, &fz_hz) == 0) ? 1 : 0;
+
     uart_puts("# MEAS min=");
     uart_put_u32(mn);
     uart_puts(" max=");
@@ -4926,6 +4976,12 @@ static int fn_meas(int argc, char **argv)
     uart_puts(" cnt=");
     uart_put_u32(n);
     uart_puts(" frames=1");
+    uart_puts(" f=");
+    if (have_f != 0) { uart_put_u32(f_hz); } else { uart_puts("none"); }
+    uart_puts(" fz=");
+    if (have_fz != 0) { uart_put_u32(fz_hz); } else { uart_puts("none"); }
+    uart_puts(" snr=");
+    if (have_f != 0) { uart_put_u32(snr); } else { uart_puts("none"); }
     uart_nl();
     return 0;
 }
@@ -4935,37 +4991,63 @@ static int fn_meas(int argc, char **argv)
  *   ★ 128 档与档案对齐（丢失项目自己的软件 FFT 就是 128 点 Hann + Q15 旋转因子，
  *     证据 `sw/ps/rv_image.h`）；256/512/1024 是 v2 扩展，四档共用一张表。
  *
- * 回包（一行，字段顺序冻结）：
- *   # FFT n=<N> fs=<hz> bin=<k> f=<hz> mag=<n> dc=<n> thd=<pct>
+ * 回包（一行，字段顺序冻结；v2.6 在**尾部追加** snr/fp，老解析仍然兼容）：
+ *   # FFT n=<N> fs=<hz> bin=<k> f=<hz|none> mag=<n> dc=<n> thd=<pct> snr=<‰|none> fp=<hz|n/a>
  *
  * ★★ 刻度定义（#14/#15 靠它判，必须写死）★★
  *   1) 输入码 code[n]（12 位，0..4095）先去中点：x[n] = code[n] − 2048（±2048）；
  *   2) **Hann 窗**：w[n] = (32767 − cos(2πn/N))/2（Q15，0..32767），
  *      p[n] = (x[n] × w[n]) >> 15（算术右移，|p| ≤ 2048）；
+ *      ★ v2.6 修了 fft_cos_q15() 的符号/越界缺陷：**现在才真的是 Hann**
+ *        （旧代码后半段是镜像的"整流余弦"窗，见 fft_cos_q15 的注释）；
  *   3) X[k] = Σ p[n]·e^(−j2πnk/N)，用 Q15 旋转因子、**int32 蝶形**，
  *      旋转因子乘法中间量用 int64（ARM 上就是 smull，一条指令）；
  *      |X[k]| ≤ Σ|p| ≤ N×2048 = 2,097,152 ≪ 2^31 ⇒ **N=1024 满量程也不会溢出**；
- *   4) mag = |X[bin]| = isqrt(re²+im²)（**未归一化**的窗内幅度）。
+ *   4) mag = |X[bin]|（**未归一化**的窗内幅度，峰值幅度）。
  *      刻度换算：正弦峰值幅度 A（码）⇒ |X[bin]| ≈ A·N/4（Hann 相干增益 1/2，
  *      单边谱再 1/2）；满量程方波（±2047）⇒ |X| 峰值仍在 2e6 量级。
- *      **mag 是加窗后的幅度**（这句是 #14/#15 的判据口径），不是时域峰峰值；
+ *      **mag 是加窗后的幅度**（这句是 #14/#15 的判据口径），不是时域峰峰值。
+ *      ★ v2.6：有主频时 mag 直接取 `est_fft_peak` 的返回值（同一刻度；唯一
+ *        差别是估计器按**样本均值**去直流，老代码按固定中点 2048）；无主频
+ *        （f=none）时退回本文件 argmax 的 |X[bin]| —— 两种都是实测值，不撒谎。
  *   5) dc = |X[0]| = |Σ p[n]|（相对 2048 中点的直流分量，同一刻度）；
  *   6) thd = 100 · sqrt(Σ_{m=2..5} |X[m·bin]|²) / |X[bin]|（整数，截断），
  *      m·bin 落在正频半区外的那几项不计；mag=0 时 thd=0。
+ *      ★ 归一化**始终**用 argmax 的 |X[bin]|（不是估计器的 mag），刻度不变；
+ *        v2.6 修窗之后 thd 会变小（旁瓣被压低是 Hann 的应有行为）。
  *
  * ★ 为什么 bin 只搜 k=1..N/2：实输入的频谱是**共轭对称**的（|X[k]|=|X[N−k]|），
  *   负频那半区没有新信息；不限制的话 argmax 可能随机落到 N−k，f 就会报成
  *   "接近 Nyquist 的假频率"。所以 bin 取正频半区的 argmax（跳过 DC），
- *   f = ceil(bin × fs / N)，fs = 同一个实测 fclk / (312 × rate)（与 STAT fs= 同源）。
+ *   fs = 同一个实测 fclk / (312 × rate)（与 STAT fs= 同源）。
+ *
+ * ★★ v2.6（W2）`f=` 的口径变了（唯一变值的字段）★★
+ *   旧：f = ceil(bin × fs / N) —— 分辨率就是一个 bin（fs/N = 113.7 Hz @116425），
+ *       而且对"离 bin 多远"完全看不见（bin 对齐时误差 0，偏半个 bin 时差 57 Hz）。
+ *   新：f = `est_fft_peak_mhz()` 的**亚 bin 插值**结果（对数幅度三点抛物线），
+ *       四舍五入到 1 Hz；实测 |Δf| ≤ 0.018 bin（estim.h §1）。用 mHz 变体是为了
+ *       低频段（f < 500 Hz）不被 1 Hz 量化吃掉 0.1% 判据。
+ *   `bin=` 仍是 argmax（与估计器的谱峰是同一个峰），老判据照旧可读。
+ *   snr = 1000·P[k*] / (ΣP − P[k*])（‰；EST_SNR_MIN=400 是"有主频"门限）。
+ *   fp  = 相位差法（`est_phase_freq`，两帧、Δt = n/fs）：**必须再取一帧**，
+ *         第二帧用 frame_grab(n) 拿；取不到整帧或估计器返回 1/2 ⇒ `fp=n/a`。
+ *         适用条件（estim.h §2）：两帧内频率漂移 < fs/(2n)、k* ≥ 3、
+ *         离 Nyquist ≥ 4 bin、两帧幅度比 ∈ [1/2, 2]。不满足就报 n/a，不瞎给数。
+ *   无主频（`est_fft_peak` 返回 1）⇒ `f=none snr=none`（整行仍可解析），
+ *     且**不再取第二帧**（省一帧时间）；`fp` 此时必然是 `n/a`。
  *
  * ★ 旋转因子表：const 的 1024 点表（cos/sin 各 512 项，Q15，k=0..511 = 0..π）。
  *   128/256/512 点**不用另建表**：蝶形里角度索引本来就按 1024 点栅格算
  *   （index = j × 1024/len），N=128/256/512 只是 len 更小，索引天然落在同一张表上；
- *   Hann 窗的 cos 也用这张表 + 对称性（cos(θ+π) = −cos θ）现算。
+ *   Hann 窗的 cos 也用这张表 + 对称性（cos(2π−θ) = +cos θ）现算。
  *   ⇒ .rodata 只多 2 KB，没有第二张 1024 点表。
+ *   ★ 表本身只有 512 项（0..π）：θ = π 那一点由 fft_cos_q15() 直接返回 −32767，
+ *     不许再去索引 [512]（v2.6 之前的越界读就出在这里）。
  *
  * ★ 计时：N=1024 在真板 A9（667 MHz）上实测 **见 §11.12 末尾的 v2 上板记录**
  *   （PLCLK 的 fftus= 就是这个数：纯计算、不含取数/串口）。任务要求 <100 ms。
+ *   ★ v2.6 起 fftus= **仍然只量老 FFT 核心那一次 fft_run**（口径不变，上板记录
+ *     可比）；估计器的第二次 FFT + 相位差 lock-in 另计，不在这个字段里。
  */
 #define FFT_TW_MASK   511U          /* 表索引上界（1024 点栅格的 0..511 = 0..π） */
 #define FFT_FULL_IDX  1024U
@@ -5063,13 +5145,46 @@ static const s16 FFT_TW_SIN[512] = {
       1608,   1407,   1206,   1005,    804,    603,    402,    201,
 };
 
-/* cos(2π·idx/1024) 的 Q15 值（idx 0..1023，用半周期表 + 对称 cos(θ+π) = −cos θ）。
- * sin 不单独提供函数：旋转因子的虚部就是 -FFT_TW_SIN[tw]（表里存的是 +sin）。 */
+/* cos(2π·idx/1024) 的 Q15 值（idx 0..1023，用半周期表 + 对称 cos(2π−θ) = +cos θ）。
+ * sin 不单独提供函数：旋转因子的虚部就是 -FFT_TW_SIN[tw]（表里存的是 +sin）。
+ *
+ * ★★ v2.6（W2）真缺陷修复 ★★
+ *   旧代码：idx <= 512 取表；idx > 512 返回 **−**FFT_TW_COS[1024−idx]。
+ *   两处都错：
+ *     ① 符号反了。cos(2π−θ) = +cos θ，不是 −cos θ。后果：后半段（n ≥ N/2）的
+ *        cos 被翻号 ⇒ Hann 窗 w = (32767 − cos)/2 在后半段变成 (1+cos θ)/2，
+ *        于是整个窗不是 Hann 而是"整流余弦"：在 n = N/2 处掉到 0、到末尾又涨回 1。
+ *        它的**平均值**碰巧也是 0.5，所以 mag 的量级看不出问题；但窗形完全不同 ⇒
+ *        旁瓣高得多（实测 thd 从 52 掉到 1）、DC 上留假量、BODE 的 re/im 全变。
+ *        这是实打实的算法缺陷，不是"标定差异"。
+ *     ② idx == 512 读了表尾之后的一个 s16（表只有 512 项：0..511 = 0..π）。
+ *        越界读的值取决于链接布局：MSVC 的 host 构建里紧跟着的是 FFT_TW_SIN[0] = 0
+ *        （实测：旧 dc 1,046,475 与"w(512)=16383"这个假设**逐位吻合**，反证了它），
+ *        ARM 镜像里表后面是 .rodata.str1.1 的字符串 ⇒ 换编译器/换段顺序结果就会变。
+ *        这正是 UB 的危险之处。新代码单列返回 −32767（= cos π ⇒ w(N/2) = 32767）。
+ *   修完的窗 = 教科书 Hann：0 → 32767（n = N/2）→ 0，两侧严格对称。
+ *   ★ 数值影响（一帧确定性波形，host 自测实测；见 §14b 的判据）：
+ *     · `mag`：**bin 对齐的正弦几乎不变**（255,834 → 255,831，−3 LSB；Hann 的相干
+ *       增益同样是 1/2）；但**低频/泄漏主导**的波形会明显变（锯齿 N=512：184,440 →
+ *       229,706），因为旧窗把能量摊到了别处。
+ *     · `dc`：直流主导的帧只差 0.1%（满量程平线 1,046,475 → 1,047,498）；交流主导
+ *       的帧上，旧窗的镜像会在 DC 上留下一个**假量**，修复后它消失（bin 对齐正弦
+ *       5,464 → 447）。
+ *     · `thd`：全部**变小**（旁瓣被压低是 Hann 的应有行为）：锯齿 52/53 → 1。
+ *     · `BODE` 的 `re/im`：同一份窗，数值随之变（例：`re=-106462,-10895,4327,1301`
+ *       → `-91379,37614,2053,219`），`a=`（时域 vpp）不受影响。
+ *   判据钉的是**新值**，理由写在对应 hcheck 的注释里：旧数值来自上面那个缺陷，
+ *   不许为了过测试回退修复。 */
 static s32 fft_cos_q15(u32 idx)
 {
     idx &= (FFT_FULL_IDX - 1U);
-    if (idx <= (FFT_FULL_IDX >> 1)) { return (s32)FFT_TW_COS[idx]; }
-    return -(s32)FFT_TW_COS[FFT_FULL_IDX - idx];
+    /* idx == 512（θ = π）落在表外：表只有 0..511 项。cos π = −1 ⇒ −32767
+     * （Q15 的 1.0 是 32767；表里 [511] = −32766，与它同一刻度）。 */
+    if (idx == (FFT_FULL_IDX >> 1)) { return -32767; }
+    if (idx < (FFT_FULL_IDX >> 1)) { return (s32)FFT_TW_COS[idx]; }
+    /* idx > 512：cos(2π·idx/1024) = cos(2π − 2π·(1024−idx)/1024) = +cos(θ')，
+     * θ' 的索引 1024−idx ∈ 1..511 在表内。**正号**（旧代码这里是负号，已修）。 */
+    return (s32)FFT_TW_COS[FFT_FULL_IDX - idx];
 }
 
 /* Hann 窗（Q15）：w = (32767 − cos(2πn/N))/2。
@@ -5167,15 +5282,19 @@ static u64 fft_pow2(u32 k)
     return (u64)(r * r) + (u64)(m * m);
 }
 
-/* 去中点 + Hann 窗（Q15）：g_samp[0..n) → g_fft_re/im。
+/* 去中点 + Hann 窗（Q15）：src[0..n) → g_fft_re/im。
  * ★ v2.1：从 fn_fft 里**原样**抽出来给 BODE 复用 —— 频谱的数学只有这一份
- *   （去中点口径、Hann 表、Q15 移位全在这里），BODE 不许再抄一遍。 */
-static void fft_prepare(u32 n)
+ *   （去中点口径、Hann 表、Q15 移位全在这里），BODE 不许再抄一遍。
+ * ★ v2.6：多一个显式源指针。为什么需要：`FFT` 为了相位差法要连取两帧，第二帧
+ *   会覆盖 g_samp，所以第一帧另存 g_fft_prev —— dc/thd 仍必须算在**第一帧**上
+ *   （"这一条命令量的是先取到的那一帧"），于是 fft_prepare_from(g_fft_prev, n)。
+ *   `fft_prepare(n)` 保留原语义（= 从 g_samp 取），BODE 一个字符都不用改。 */
+static void fft_prepare_from(const u16 *src, u32 n)
 {
     u32 i;
 
     for (i = 0U; i < n; i++) {
-        s32 x = (s32)g_samp[i] - 2048;
+        s32 x = (s32)src[i] - 2048;
         s32 w = fft_hann_q15(i, n);
 
         g_fft_re[i] = (s32)(((s64)x * (s64)w) >> 15);
@@ -5183,11 +5302,18 @@ static void fft_prepare(u32 n)
     }
 }
 
+static void fft_prepare(u32 n)
+{
+    fft_prepare_from(g_samp, n);
+}
+
 static int fn_fft(int argc, char **argv)
 {
-    u32 n, nc, k, bin, mag, dc, thd, fs_hz, f_hz;
+    u32 n, nc, nc2, i, k, bin, mag, mag_old, dc, thd, fs_hz, f_hz;
+    u32 f_mhz = 0U, est_mag = 0U, snr = 0U, fp_hz = 0U;
     u64 best, sum2;
     u64 t0 = 0ULL;
+    int have_f, have_fp;
 
     /* ---- 1. 点数：缺省 = 当前 ns 向上取到允许集；显式参数必须在集合里 ---- */
     if (g_ns <= SCOPE_FFT_MIN)      { n = SCOPE_FFT_MIN; }        /* 128 */
@@ -5222,18 +5348,40 @@ static int fn_fft(int argc, char **argv)
         err_reply(ERR_TIMEOUT, "fifo_timeout");
         return ERR_TIMEOUT;
     }
+    /* 帧内有效采样率：与 STAT fs= 同源（fclk/(312×rate)），估计器也要它 */
+    fs_hz = frame_fs_hz();
 
-    /* ---- 2. 去中点 + Hann 窗（Q15）：与 BODE 共用 fft_prepare() ---- */
-    fft_prepare(n);
+    /* ---- 2. 相位差法（fp=）要**两帧**：第一帧先留一份，第二帧**紧接着**取 ----
+     * 为什么顺序必须是"拷完立刻取"：estim.h §2 的前提是 y1[t] = x[t0+t]、
+     * y2[t] = x[t0+n+t]（Δt 严格 = n/fs）。frame_grab() 每次都会先 fifo_flush_stale()
+     * 把 FIFO 里躺着的样本全丢掉，所以两次取帧之间**不能**有任何耗时计算 ——
+     * 8 ms 的 FFT 会攒下 ~900 个样本被当"陈旧样本"排掉，两帧就不再相邻，
+     * 相位差直接错支。所以：拷 2 KB（~µs 级）→ 立刻再取一帧 → 之后才做全部计算。
+     * ★ 拷贝本身也要花几微秒：真板上第二帧与第一帧之间仍可能夹 0..1 个样本，
+     *   fp 的附加不确定度 ≈ fp×(夹带样本数/n)（1 个样本 = 0.1%）。协议文档
+     *   docs/协议_v1.md 的 fp= 口径里写明了这条，别拿 fp 当计量基准。
+     * ★ 失败（短帧）不算命令失败：后面 fp=n/a，其余字段照打（取数语义与
+     *   MEAS 一致：会更新 pst/alm/cnt64，真板上多花一帧时间）。 */
+    for (i = 0U; i < n; i++) { g_fft_prev[i] = g_samp[i]; }
+    nc2 = frame_grab(n);
 
-    /* ---- 3. FFT（计时：只用 Global Timer，host 上没有时基 ⇒ 不打）---- */
+    /* ---- 3. 去中点 + Hann 窗（Q15）：算在**第一帧**上（g_fft_prev），与 BODE
+     * 共用同一份数学（fft_prepare_from）---- */
+    fft_prepare_from(g_fft_prev, n);
+
+    /* ---- 4. FFT（计时：只用 Global Timer，host 上没有时基 ⇒ 不打）----
+     * ★ fftus= 的口径**不变**：只量下面这一次 fft_run（老 FFT 核心），
+     *   不含估计器的第二次 FFT —— 上板记录里的 5,645 µs 仍然可比。 */
     if (g_time_src == 1U) { t0 = gt_read(); }
     fft_run(g_fft_re, g_fft_im, n);
     if (g_time_src == 1U) {
         g_fft_us = (u32)((gt_read() - t0) / (u64)GT_DIV_US);
     }
 
-    /* ---- 4. 峰值（正频半区，跳过 DC）---- */
+    /* ---- 5. 峰值（正频半区，跳过 DC）----
+     * `bin=` 仍是这个 argmax：它与估计器的谱峰是**同一个峰**（同一帧、同一个
+     * Hann、同一组 Q15 旋转因子），所以 bin 和 f 不会打架；估计器拒报（f=none）
+     * 时 bin 也照旧有意义。老判据（bin==64 / bin==512 之类）一个字都不变。 */
     bin  = 1U;
     best = 0ULL;
     for (k = 1U; k <= (n >> 1); k++) {
@@ -5241,25 +5389,53 @@ static int fn_fft(int argc, char **argv)
 
         if (p > best) { best = p; bin = k; }
     }
-    mag = isqrt_u64(best);
-    dc  = isqrt_u64(fft_pow2(0U));
+    mag_old = isqrt_u64(best);
+    dc      = isqrt_u64(fft_pow2(0U));
 
-    /* ---- 5. THD：2..5 次谐波（正频半区内）---- */
+    /* ---- 6. THD：2..5 次谐波（正频半区内）----
+     * ★ 归一化仍用**老 mag**（= 同一帧 argmax 的 |X|），这样 thd 的刻度不随
+     *   "f= 换了算法"而变；v2.6 修了 Hann 窗之后 thd 会变小（旁瓣压低）。 */
     sum2 = 0ULL;
     for (k = 2U; k <= 5U; k++) {
         u32 h = bin * k;
 
         if (h <= (n >> 1)) { sum2 += fft_pow2(h); }
     }
-    thd = (mag == 0U) ? 0U
-                      : (u32)(((u64)100ULL * (u64)isqrt_u64(sum2)) / (u64)mag);
+    thd = (mag_old == 0U) ? 0U
+                          : (u32)(((u64)100ULL * (u64)isqrt_u64(sum2)) / (u64)mag_old);
 
-    /* ---- 6. 回包 ---- */
-    fs_hz = frame_fs_hz();     /* 与 STAT fs= 同源：fclk/(312×rate) */
-    /* f = bin×fs/N **向上取整**到 1 Hz（docs/SPEC_v2_增量.md §2.2 原文：
-     * "向上取整到 1 Hz"）。所以分子加 N−1 再整除，不是四舍五入。 */
-    f_hz = (u32)((((u64)bin * (u64)fs_hz) + (u64)(n - 1U)) / (u64)n);
+    /* ---- 7. f= / mag= / snr= 走 W2 的估计器（亚 bin 插值）----
+     * 为什么用 **_mhz** 变体：u32 Hz 接口被 1 Hz 量化，f < 500 Hz 时 0.5 Hz 就
+     * 超过 0.1%（estim.h §1b）。这里用 mHz 拿全精度，再自己四舍五入成 Hz 输出，
+     * 顺手用它把 bin 的"理论值"复核一遍（见 §14b 的判据）。
+     * mag 口径：|X[k*]| 未归一化，与老 `mag` 同一刻度（Hann 相干增益 1/2、
+     *   单边谱再 1/2 ⇒ 正弦峰值 A 码时 ≈ A·N/4）；唯一差别是估计器按**样本均值**
+     *   去直流、老代码按固定中点 2048 —— 对交流主导的信号差 < 1 LSB。
+     * snr 口径：1000·P[k*] / (ΣP − P[k*])（‰），EST_SNR_MIN=400 是"有主频"的门限。 */
+    have_f = (est_fft_peak_mhz(g_fft_prev, n, fs_hz, &f_mhz, &est_mag, &snr) == 0) ? 1 : 0;
+    if (have_f != 0) {
+        f_hz = (f_mhz + 500U) / 1000U;      /* mHz → Hz，四舍五入 */
+        mag  = est_mag;
+    } else {
+        /* 无主频：f/snr 打 none，mag 退回老口径的 argmax 幅度（它仍然是个实测值） */
+        f_hz = 0U;
+        mag  = mag_old;
+        snr  = 0U;
+    }
 
+    /* ---- 8. fp= 相位差法（第二帧已经在第 2 步取好，见那里的顺序说明）----
+     * 估计器报 1（无主频 / 太靠 Nyquist：n−2k* < 8）或 2（两帧幅度比越界 =
+     * 触发错帧/幅度突变）⇒ 打 `fp=n/a`，**绝不瞎给数**。 */
+    have_fp = 0;
+    if ((have_f != 0) && (nc2 == n)) {
+        if (est_phase_freq(g_fft_prev, g_samp, n, fs_hz, &fp_hz) == 0) {
+            have_fp = 1;
+        }
+    }
+
+    /* ---- 9. 回包 ----
+     * # FFT n=<N> fs=<hz> bin=<k> f=<hz|none> mag=<n> dc=<n> thd=<pct> snr=<‰|none> fp=<hz|n/a>
+     * 老字段（n/fs/bin/f/mag/dc/thd）名字与顺序**一个字都不动**，snr/fp 追加在尾部。 */
     uart_puts("# FFT n=");
     uart_put_u32(n);
     uart_puts(" fs=");
@@ -5267,13 +5443,17 @@ static int fn_fft(int argc, char **argv)
     uart_puts(" bin=");
     uart_put_u32(bin);
     uart_puts(" f=");
-    uart_put_u32(f_hz);
+    if (have_f != 0) { uart_put_u32(f_hz); } else { uart_puts("none"); }
     uart_puts(" mag=");
     uart_put_u32(mag);
     uart_puts(" dc=");
     uart_put_u32(dc);
     uart_puts(" thd=");
     uart_put_u32(thd);
+    uart_puts(" snr=");
+    if (have_f != 0) { uart_put_u32(snr); } else { uart_puts("none"); }
+    uart_puts(" fp=");
+    if (have_fp != 0) { uart_put_u32(fp_hz); } else { uart_puts("n/a"); }
     uart_nl();
     return 0;
 }
@@ -7336,6 +7516,59 @@ int main(void)
                       && (g_mm[IDX_MEAS_MEAN] == 500U) && (g_mm[IDX_MEAS_CNT] == 1024U));
         bad += hcheck("MEAS rc 0", g_last_rc == 0U);
 
+        /* ---- (6a) v2.6（W2）：MEAS 尾部追加的 f= / fz= / snr= ----
+         * 上面那帧 100/900 的台阶只有**一个**上升过零、谱峰落在 DC 主瓣
+         * （k* < 3）⇒ 两个估计器都必须老实报 none，一个数都不许瞎给。 */
+        bad += hcheck("MEAS f=none fz=none snr=none on a 1-edge step",
+                      (strstr(g_out, " f=none ") != NULL)
+                      && (strstr(g_out, " fz=none ") != NULL)
+                      && (strstr(g_out, " snr=none") != NULL));
+
+        /* 一帧 16 周期的确定性正弦（bin 16 @ N=1024 ⇒ 16×fs/1024 = 1808.44 Hz）：
+         * 频域（插值谱峰）与时域（过零回归）**各自**都必须落在真值 ±0.1%。
+         * 为什么两条腿都要判：它们是完全独立的算法（频域/时域），只判一条的话
+         * "两个估计器接错线"（比如 fz 接了 FFT）看不出来。 */
+        {
+            const double pi = 3.14159265358979323846;
+            u32 f_m = 0U, fz_m = 0U, snr_m = 0U;
+            double true_m = (16.0 * (double)frame_fs_hz()) / 1024.0;
+
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) {
+                double s = 1000.0 * sin((2.0 * pi * 16.0 * (double)i) / 1024.0);
+
+                host_fifo_push((u32)(2048 + (int)s));
+            }
+            hsend("MEAS");
+            bad += hcheck("MEAS f=/fz=/snr= present on a 16-cycle sine",
+                          (hfield(" f=", &f_m) == 0) && (hfield(" fz=", &fz_m) == 0)
+                          && (hfield(" snr=", &snr_m) == 0));
+            bad += hcheck("MEAS f= (FFT peak) within 0.1% of 16*fs/N",
+                          (f_m > true_m * 0.999) && (f_m < true_m * 1.001));
+            bad += hcheck("MEAS fz= (zero-cross LS) within 0.1% of 16*fs/N",
+                          (fz_m > true_m * 0.999) && (fz_m < true_m * 1.001));
+            bad += hcheck("MEAS snr= > 400 permille on a pure sine", snr_m > 400U);
+            /* 既有字段一个都没动：6 个老字段的顺序不变，3 个新字段只在它们之后 */
+            {
+                const char *pmin  = strstr(g_out, "# MEAS min=");
+                const char *pmax  = strstr(g_out, " max=");
+                const char *pvpp  = strstr(g_out, " vpp=");
+                const char *pmean = strstr(g_out, " mean=");
+                const char *pcnt  = strstr(g_out, " cnt=");
+                const char *pfrm  = strstr(g_out, " frames=1 ");
+                const char *pf    = strstr(g_out, " f=");
+                const char *pfz   = strstr(g_out, " fz=");
+                const char *psnr  = strstr(g_out, " snr=");
+
+                bad += hcheck("MEAS legacy 6 fields keep order, f/fz/snr appended after",
+                              (pmin != NULL) && (pmax != NULL) && (pvpp != NULL)
+                              && (pmean != NULL) && (pcnt != NULL) && (pfrm != NULL)
+                              && (pmin < pmax) && (pmax < pvpp) && (pvpp < pmean)
+                              && (pmean < pcnt) && (pcnt < pfrm) && (pfrm < pf)
+                              && (pf < pfz) && (pfz < psnr));
+            }
+        }
+
         host_fifo_fill(0U);                       /* 空 FIFO ⇒ 503 */
         hsend("MEAS");
         bad += hcheck("MEAS fifo_timeout",
@@ -7416,7 +7649,8 @@ int main(void)
         /* ---- (7) FFT：已知 bin 的正弦（bin 64 @ N=1024）---- */
         {
             const double pi = 3.14159265358979323846;
-            u32 bn = 0U, fn = 0U, mg = 0U, fsv = 0U, expect_f;
+            u32 bn = 0U, fn = 0U, mg = 0U, fsv = 0U;
+            double true_hz;
 
             host_fifo_fill(0U);
             for (i = 0; i < 1024; i++) {
@@ -7430,12 +7664,86 @@ int main(void)
             (void)hfield(" f=", &fn);
             (void)hfield(" mag=", &mg);
             (void)hfield(" fs=", &fsv);
-            expect_f = (u32)((((u64)64U * (u64)fsv) + 1023ULL) / 1024ULL);
+            true_hz = (64.0 * (double)fsv) / 1024.0;
             bad += hcheck("FFT peak bin 64 on 64-bin sine", bn == 64U);
-            bad += hcheck("FFT f = ceil(bin*fs/N)", fn == expect_f);
+            /* ★ v2.6（W2）：`f=` 从 ceil(bin×fs/N) 改成**插值后的**频率（四舍五入
+             * 到 1 Hz）。为什么改判据而不是保持旧值：bin 对齐时两者恰好相等
+             * （7233.75 → 7234），旧判据在这里看不出区别；真正的差别在**非整数
+             * bin**的波形（下一条判据）。旧口径的量化误差是 ±1 bin = 113.7 Hz，
+             * 新的实测误差 ≤0.018 bin（estim.h §1），这就是 W2 要的东西。 */
+            bad += hcheck("FFT f = interpolated 64*fs/N (within 0.1%)",
+                          (fn > true_hz * 0.999) && (fn < true_hz * 1.001));
             /* Hann 窗 + A=1000 码 ⇒ |X[64]| ≈ A·N/4 = 256,000（同一刻度） */
             bad += hcheck("FFT mag scale (A*N/4)", (mg > 150000U) && (mg < 350000U));
             bad += hcheck("FFT timing unmeasured on host", g_fft_us == 0U);
+
+            /* ---- v2.6（W2）①：snr= / fp= 两个追加字段（bin 对齐的确定性正弦）----
+             * bin 64 是**整数** bin：相位差法要求的两帧在这里是"整数个周期"，
+             * 假模型的续帧回放（host_src_replay）与真板"相邻两帧"等价 ⇒ fp 必须
+             * 给出同一个频率。snr = P[k*]/(ΣP−P[k*])（‰），纯正弦必须是几千。 */
+            {
+                u32 fp = 0U, sn = 0U;
+
+                (void)hfield(" snr=", &sn);
+                (void)hfield(" fp=", &fp);
+                bad += hcheck("FFT snr= permille present and high on a pure sine",
+                              (sn > 400U) && (sn <= 999999U));
+                bad += hcheck("FFT fp= = f= on an integer-bin sine (two-frame phase)",
+                              (fp > true_hz * 0.999) && (fp < true_hz * 1.001));
+            }
+
+            /* ---- v2.6（W2）②：**亚 bin** 精度（这条才是"从 ±1 bin 到 ~2 Hz"）----
+             * 44.25 bin（= 5001.46 Hz @fs=115740）不是整数 bin：旧的
+             * f = ceil(44×fs/N) = 4974（差 27.5 Hz = 0.55%），新的插值必须落在
+             * 真值 ±0.1% 内。判据同时钉住"旧值确实不合格"，防止有人把插值退回
+             * 取整：old_ceil 与真值差 > 0.3%，所以 0.1% 的窗口只可能由插值满足。 */
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) {
+                double s = 1000.0 * sin((2.0 * pi * 44.25 * (double)i) / 1024.0);
+
+                host_fifo_push((u32)(2048 + (int)s));
+            }
+            hsend("FFT 1024");
+            {
+                u32 bn2 = 0U, f2 = 0U, fsv2 = 0U, old_ceil;
+                double true2;
+
+                (void)hfield(" bin=", &bn2);
+                (void)hfield(" f=", &f2);
+                (void)hfield(" fs=", &fsv2);
+                true2   = (44.25 * (double)fsv2) / 1024.0;
+                old_ceil = (u32)((((u64)bn2 * (u64)fsv2) + 1023ULL) / 1024ULL);
+                bad += hcheck("FFT sub-bin f within 0.1% on a 44.25-bin sine",
+                              (f2 > true2 * 0.999) && (f2 < true2 * 1.001));
+                bad += hcheck("FFT old ceil(bin*fs/N) would fail the 0.1% window",
+                              ((double)old_ceil > true2 * 1.003)
+                              || ((double)old_ceil < true2 * 0.997));
+                bad += hcheck("FFT bin= still argmax 44 on a 44.25-bin sine", bn2 == 44U);
+                /* ★ 这一档**不判** fp=：假模型的"续帧"是把同一帧原样回放
+                 * （host_src_replay），等价于两帧相位差 = 0；而真板上下一个 1024
+                 * 点窗口的相位会推进 0.25 圈 ⇒ 这里 fp 会偏 0.25 bin（≈28 Hz，
+                 * 实测 4973 vs 5003）。整数 bin 没有这个歧义，所以 fp 的精度判据
+                 * 只钉上面那一档（bin 64）。真板上的 fp 见 docs/协议_v1.md 的口径。 */
+            }
+
+            /* ---- v2.6（W2）③：`f=none` 路径（平线：估计器返回 1）----
+             * 一帧恒 2048（去中点后全 0）：没有主频 ⇒ f=none、snr=none、fp=n/a，
+             * 而且**整行仍然可解析**（bin/mag/dc/thd 照旧是数字）。 */
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) { host_fifo_push(2048U); }
+            hsend("FFT 1024");
+            bad += hcheck("FFT f=none snr=none fp=n/a on a flat frame",
+                          (strstr(g_out, " f=none ") != NULL)
+                          && (strstr(g_out, " snr=none ") != NULL)
+                          && (strstr(g_out, " fp=n/a") != NULL));
+            {
+                u32 bn3 = 1U, mg3 = 1U, dc3 = 1U, thd3 = 1U;
+
+                bad += hcheck("FFT f=none line still parses bin/mag/dc/thd",
+                              (hfield(" bin=", &bn3) == 0) && (hfield(" mag=", &mg3) == 0)
+                              && (hfield(" dc=", &dc3) == 0) && (hfield(" thd=", &thd3) == 0)
+                              && (mg3 == 0U) && (dc3 == 0U) && (thd3 == 0U));
+            }
 
             /* 128 点（档案对齐档位）：bin 8 @ N=128 与 bin 64 @ N=1024 同频，
              * 顺带验证"128 档确实走同一张旋转因子表"（索引 = j×1024/len）。 */
@@ -7481,6 +7789,13 @@ int main(void)
             hsend("FFT 1024");
             (void)hfield(" bin=", &bn);
             bad += hcheck("FFT full-scale square peak at bin 512", bn == 512U);
+            /* v2.6（W2）：峰在 Nyquist（k* = N/2）⇒ n − 2k* = 0 < 8，相位差法
+             * 的适用条件 ③ 不成立（正/负频镜像在同一个主瓣里）⇒ 必须打 fp=n/a，
+             * 而不是硬算一个被拉偏的频率。f= 本身仍然有效（400 kHz 档靠它）。 */
+            bad += hcheck("FFT fp=n/a at the Nyquist peak (n-2k* < 8)",
+                          strstr(g_out, " fp=n/a") != NULL);
+            bad += hcheck("FFT f= still reported at the Nyquist peak",
+                          strstr(g_out, " f=none") == NULL);
 
             host_fifo_fill(0U);
             for (i = 0; i < 1024; i++) { host_fifo_push(4095U); }   /* 满量程直流 */
@@ -7494,6 +7809,30 @@ int main(void)
             bad += hcheck("FFT full-scale dc exact (no int32 wrap)",
                           ((u64)dc == expect_dc) && (expect_dc < 0x80000000ULL));
         }
+
+        /* ---- (8b) v2.6（W2）：fft_cos_q15() 的真缺陷修复 ----
+         * 旧代码两处错（见 fft_cos_q15 的注释）：
+         *   ① idx > 512 时返回 **−**cos(2π−θ)，符号反了 ⇒ 窗的后半段成了
+         *      "整流余弦"（在 N/2 处掉 0、末尾涨回 1），不是 Hann；
+         *   ② idx == 512 读表外一个 s16（表只有 512 项）：MSVC 的 host 构建里那里
+         *      恰好是 FFT_TW_SIN[0] = 0 ⇒ w(N/2) = 16383（错一半；ARM 的段布局不同，
+         *      值取决于链接顺序 —— 越界读本来就是 UB）。
+         * 判据钉**几何性质**而不是某个幅度值，这样它描述的是"这是个 Hann"：
+         *   · 端点 w(0) = 0、中点 w(N/2) = 32767（旧值 16383，差 2 倍）；
+         *   · 对称 w(640) == w(384)（旧值 4798 vs 27968 —— 完全不相等）；
+         *   · 从两端到中点单调不减（旧窗在 N/2 处是个坑）。
+         * ★ 这三个数就是"修复前后的窗值"：idx=640 是 4798 → 27968，
+         *   idx=512 是 16383（越界读到的 0）→ 32767。 */
+        bad += hcheck("Hann window is a real Hann (cos symmetry fix)",
+                      (fft_hann_q15(0U, 1024U) == 0)
+                      && (fft_hann_q15(512U, 1024U) == 32767)
+                      && (fft_hann_q15(640U, 1024U) == 27968)
+                      && (fft_hann_q15(640U, 1024U) == fft_hann_q15(384U, 1024U))
+                      && (fft_hann_q15(640U, 1024U) > fft_hann_q15(512U, 1024U) / 2)
+                      && (fft_hann_q15(512U, 1024U) > fft_hann_q15(640U, 1024U))
+                      && (fft_hann_q15(640U, 1024U) > fft_hann_q15(768U, 1024U))
+                      && (fft_hann_q15(768U, 1024U) > fft_hann_q15(896U, 1024U))
+                      && (fft_hann_q15(896U, 1024U) > fft_hann_q15(1023U, 1024U)));
 
         /* ---- (9) BODE（v2.1）：频点表几何 / 成功回包形状 / 501 / 503 / 400 ----
          * 每点消费 2 帧 × 128 点 = 256 个样本；4 点正好 1024 = 假 FIFO 深度，

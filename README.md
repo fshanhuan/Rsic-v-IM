@@ -210,8 +210,8 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 - 位流 `artifacts/core_e5/.../impl_1/soc_min_wrapper.bit`，4,045,691 B，
   **WNS 3.817 / WHS 0.029 / 0 failing，DRC 0 Errors**
 - 固件 **21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`），
-  host 自测 **283 项** PASS、ARM **0 warning**
-- 门禁 `scripts\offline_gate.ps1` **30 项**、`diag/test_raw_replay.py` 32 项、
+  host 自测 **296 项** PASS、ARM **0 warning**
+- 门禁 `scripts\offline_gate.ps1` **31 项**、`diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项
 - **W7 软核卸载（RVZ-v1 帧压缩）已在离线全绿**：PL 里那颗 RISC-V 现在能把一整帧
   1024 个样本压成 88…792 B（`sim/tb_rv_zip_prog.sv` 23 项），ARM 只读结果、解压、

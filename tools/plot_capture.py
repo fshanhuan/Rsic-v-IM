@@ -24,9 +24,19 @@ usage:
     python tools/plot_capture.py artifacts/logs/cap_20261129_153907.bin \
         --frames 4 --csv artifacts/demo/scope_raw.csv \
         --png artifacts/demo/scope_raw.png
+    python tools/plot_capture.py --selftest     # offline: no board, no Qt, no PNG
 
 exit codes: 0 ok / 2 bad input (missing, unreadable, not a capture) /
-            1 nothing parsed (no CRC-good frame in the bytes).
+            1 nothing parsed (no CRC-good frame in the bytes) or selftest FAIL.
+
+★ Frame decoding has exactly ONE implementation: `tools/protocol.py`'s
+  `decode_frame`.  FMT 1 = LE16 (payload = ns*2 B); **FMT 2 = 12-bit packed
+  (1024 samples -> 1536 B)**; **FMT 3 = RVZ-v1 compressed stream (self-describing
+  length)**.  All three return 1024 12-bit samples.  This tool used to skip
+  "11 + ns*2 + 2" bytes itself, which mis-parsed every FMT 2/FMT 3 frame (the
+  payload is 512+ B longer/shorter) and desynchronised everything after it, so
+  the decode now goes through decode_frame and no decoder logic is duplicated
+  here.
 
 ★ ADC word layout (do not guess, read the source):
   `sw/ps/scope_v1.h` defines SCOPE_ADC_SHIFT=4 / SCOPE_ADC_MASK=0x0FFF for the
@@ -55,20 +65,19 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(_HERE)
-_DIAG = os.path.join(REPO_ROOT, "diag")
-if _DIAG not in sys.path:
-    sys.path.insert(0, _DIAG)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
-import accept  # noqa: E402  diag/accept.py: frame decode + CRC (single source of truth)
+import protocol  # noqa: E402  tools/protocol.py: the one frame decoder (FMT 1/2/3)
 
 TOOL = "plot_capture.py"
-TOOL_VER = "0.1.0"
+TOOL_VER = "0.2.0"
 
 ADC_HEADER_REL = os.path.join("sw", "ps", "scope_v1.h")
 ADC_SHIFT_DEFAULT = 4          # SCOPE_ADC_SHIFT，见 scope_v1.h
 ADC_MASK_DEFAULT = 0x0FFF      # SCOPE_ADC_MASK
-SOF = accept.SOF
-FRAME_OVERHEAD = 13            # SCOPE_PKT_OVERHEAD：2+1+4+2+1+1 头 + 2 B CRC
+SOF = protocol.SOF
+FRAME_OVERHEAD = protocol.OVERHEAD   # 13 = 11 B 头 + 2 B CRC16（三档共用）
 
 # 渲染配色（tab10 前 8 色，白底可读；逐帧循环使用）
 PALETTE = (
@@ -271,12 +280,73 @@ def load_capture(path):
 
 
 # ---------------------------------------------------------------------------
-# 3. 帧 -> Series（渲染/CSV 都只认这个形状，accept.Frame 与 scope_serial 的
-#    dict 都能转换成它）
+# 2b. 整段字节 -> 帧（只在这里调用 tools/protocol.py 的 decode_frame）
+# ---------------------------------------------------------------------------
+
+def scan_frames(data, max_ns=protocol.MAX_NS_HARD):
+    """扫一整段抓包字节，返回 (frames, stats)。
+
+    frames : protocol.decode_frame 返回的 dict（**只收 CRC 通过的**）
+    stats  : {'crc_bad', 'other_bad', 'truncated', 'errors'}
+
+    这里只负责"找 SOF + 坏帧后重同步"，帧长/CRC/三档 payload 全部交给
+    decode_frame —— FMT 2/3 的 payload 不是 ns*2 字节，任何本地手写的跳过
+    长度都必然把后续帧解错位（这正是本工具以前对 FMT 2/3 失效的原因）。
+
+    重同步口径与 protocol.StreamDecoder 一致：坏 CRC 跳过两个 SOF 字节，
+    其它坏帧跳一个字节。NeedMoreData 不能当场判成"尾部半帧"——payload 里
+    可能正好有 A5 5A（假 SOF），所以先记下位置继续扫；收工后只有"该位置
+    之后再没有任何完整帧"才算尾部半帧（truncated=1）。
+    """
+    frames = []
+    errors = []
+    starts = []
+    incomplete_at = None
+    crc_bad = 0
+    other_bad = 0
+    pos = 0
+    n = len(data)
+    while pos < n:
+        idx = data.find(protocol.SOF, pos)
+        if idx < 0:
+            break
+        try:
+            frame, consumed = protocol.decode_frame(data, idx, max_ns=max_ns)
+        except protocol.NeedMoreData as exc:
+            if incomplete_at is None:
+                incomplete_at = idx
+                errors.append("offset %d: incomplete (%s)" % (idx, exc))
+            pos = idx + 1
+            continue
+        except protocol.BadCRC as exc:
+            crc_bad += 1
+            errors.append("offset %d: %s" % (idx, exc))
+            pos = idx + 2
+            continue
+        except protocol.FrameError as exc:
+            other_bad += 1
+            errors.append("offset %d: %s: %s" % (idx, type(exc).__name__, exc))
+            pos = idx + 1
+            continue
+        frames.append(frame)
+        starts.append(idx)
+        pos = idx + consumed
+    truncated = 1 if (incomplete_at is not None
+                      and not any(s > incomplete_at for s in starts)) else 0
+    return frames, {"crc_bad": crc_bad, "other_bad": other_bad,
+                    "truncated": truncated, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# 3. 帧 -> Series（渲染/CSV 都只认这个形状；帧是 protocol.decode_frame 的 dict）
 # ---------------------------------------------------------------------------
 
 class Series(object):
-    """一帧的绘图/导出数据：原始 payload 字 + 12 位码。"""
+    """一帧的绘图/导出数据：解出的字 + 12 位码。
+
+    FMT 1/ENV 的 values 是 LE16 payload 字（可能就是左对齐的 XADC 寄存器值）；
+    FMT 2/3 的 values 已经是 decode_frame 解出来的 12 位样本（没有 16 位字）。
+    """
 
     __slots__ = ("seq", "ns", "ch", "flags", "values", "codes")
 
@@ -300,8 +370,9 @@ class Series(object):
 
     @classmethod
     def from_frame(cls, frame, shift=0, mask=ADC_MASK_DEFAULT):
-        return cls.from_values(frame.seq, frame.ns, frame.ch, frame.flags,
-                               frame.values, shift, mask)
+        """protocol.decode_frame 的 dict -> Series。"""
+        return cls.from_values(frame["seq"], frame["ns"], frame["ch"],
+                               frame["flags"], frame["values"], shift, mask)
 
 
 def series_from_frames(frames, shift=0, mask=ADC_MASK_DEFAULT):
@@ -309,10 +380,10 @@ def series_from_frames(frames, shift=0, mask=ADC_MASK_DEFAULT):
 
 
 def sample_values(frames):
-    """把若干 accept.Frame 的 payload 展平成一个整数列表（判布局用）。"""
+    """把若干帧的值展平成一个整数列表（判 ADC 字布局用）。"""
     out = []
     for frame in frames:
-        out.extend(frame.values)
+        out.extend(frame["values"])
     return out
 
 
@@ -557,15 +628,6 @@ def render_png(path, series, title=None, footer=(), width=1400, panel_h=200):
 # 7. CLI
 # ---------------------------------------------------------------------------
 
-def _is_incomplete(error_text):
-    """accept.parse_frame 的"帧不完整"两类错误 = 数据被截断在 EOF。
-
-    只用于把"尾部半帧"从"线上坏帧"里分出来，所以匹配的是 diag/accept.py
-    里 FrameError 的稳定措辞（"帧头不完整" / "帧不完整"）。
-    """
-    return "不完整" in error_text
-
-
 def _fmt_span(cap, frames, series):
     """组装 PNG 底部说明行（纯 ASCII，字体/控制台都安全）。"""
     stats = basic_stats(flatten(series))
@@ -602,13 +664,125 @@ def build_link_lines(cap, frames, bin_bytes):
     return out
 
 
+# ---------------------------------------------------------------------------
+# 8. 自测（离线：不需要板子、不需要 Qt、不画图、不碰串口）
+# ---------------------------------------------------------------------------
+
+def _wave_tri(n=protocol.RVZ_NS, step=5):
+    """确定性 12 位三角波（纯整数，跨机器逐点相同；二阶差分很小）。"""
+    out = []
+    v = 0
+    d = step
+    for _ in range(n):
+        out.append(v & 0xFFF)
+        v += d
+        if v >= 4095:
+            v = 4095
+            d = -step
+        elif v <= 0:
+            v = 0
+            d = step
+    return out
+
+
+def _wave_ramp(n=protocol.RVZ_NS, step=3):
+    """确定性 12 位锯齿（纯整数；只在回绕处有几个大残差）。"""
+    return [(i * step) & 0xFFF for i in range(n)]
+
+
+def selftest():
+    """FMT 2 / FMT 3 的离线往返自测。
+
+    帧由 `protocol.encode_frame(..., encoding="pack12"/"rvz")` 生成，再由
+    `protocol.decode_frame`（经 scan_frames）解回，**逐点**与原始样本比对；
+    顺带验三档混流、坏 CRC 重同步、尾部半帧、FMT 1 不回归。
+    最后一行固定 `== RESULT: n pass / 0 fail ==`。
+    """
+    results = []
+
+    def check(name, cond, detail=""):
+        results.append(bool(cond))
+        say("[%s] %-46s %s" % ("PASS" if cond else "FAIL", name, detail))
+
+    tri = _wave_tri()
+    ramp = _wave_ramp()
+    built = {}
+
+    for tag, vals in (("tri", tri), ("ramp", ramp)):
+        # --- FMT 2：1024 点 12 bit 打包 => payload 1536 B、整帧 1549 B ---
+        f2 = protocol.encode_frame(vals, seq=11, ch=1, encoding="pack12")
+        want_len = protocol.OVERHEAD + 1536
+        check("FMT2 %s: frame is %d B" % (tag, want_len), len(f2) == want_len,
+              "len=%d" % len(f2))
+        d2, used2 = protocol.decode_frame(f2)
+        diff2 = sum(1 for a, b in zip(vals, d2["values"]) if a != b)
+        check("FMT2 %s: 1024/1024 samples equal" % tag,
+              used2 == len(f2) and diff2 == 0 and len(d2["values"]) == 1024
+              and d2["is_pack12"] and d2["ns"] == 1024,
+              "ns=%d diff=%d payload=%d" % (d2["ns"], diff2, d2["payload_len"]))
+
+        # --- FMT 3：RVZ-v1（长度自描述），必须比 FMT 2 小，否则压缩没意义 ---
+        f3 = protocol.encode_frame(vals, seq=12, ch=1, encoding="rvz")
+        d3, used3 = protocol.decode_frame(f3)
+        diff3 = sum(1 for a, b in zip(vals, d3["values"]) if a != b)
+        check("FMT3 %s: 1024/1024 samples equal" % tag,
+              used3 == len(f3) and diff3 == 0 and len(d3["values"]) == 1024
+              and d3["is_rvz"] and d3["ns"] == 1024,
+              "ns=%d diff=%d payload=%d" % (d3["ns"], diff3, d3["payload_len"]))
+        check("FMT3 %s: stream shorter than FMT2" % tag,
+              d3["payload_len"] < 1536,
+              "payload=%d B < 1536 B" % d3["payload_len"])
+        built[tag] = (f2, f3)
+
+    f2 = built["tri"][0]
+
+    # --- 三档混流：文本 + FMT 2 + 文本 + FMT 3 + 文本 ---
+    blob = (b"# OK FMT 2\r\n" + f2 + b"# SCAP bytes=1549\r\n"
+            + built["ramp"][1] + b"# OK STAT\r\n")
+    got, st = scan_frames(blob)
+    check("mixed stream: text + FMT2 + text + FMT3",
+          [f["encoding"] for f in got] == ["pack12", "rvz"]
+          and got[0]["values"] == tri and got[1]["values"] == ramp
+          and st["crc_bad"] == 0 and st["truncated"] == 0,
+          "frames=%d enc=%s bad=%d" % (len(got), [f["encoding"] for f in got],
+                                       st["crc_bad"] + st["other_bad"]))
+
+    # --- 坏 CRC：本帧丢掉，后面的帧仍然要找到（重同步） ---
+    corrupt = bytearray(f2)
+    corrupt[20] ^= 0x01                       # pack12 payload 里翻一位
+    got, st = scan_frames(bytes(corrupt) + built["ramp"][1])
+    check("bad CRC dropped, next FMT3 still decoded",
+          len(got) == 1 and got[0]["encoding"] == "rvz"
+          and got[0]["values"] == ramp and st["crc_bad"] == 1,
+          "frames=%d crc_bad=%d" % (len(got), st["crc_bad"]))
+
+    # --- 尾部半帧：0 帧 + truncated=1（半帧不算坏帧） ---
+    got, st = scan_frames(f2[:-7])
+    check("truncated tail counted, no bogus frame",
+          not got and st["truncated"] == 1 and st["crc_bad"] == 0,
+          "frames=%d truncated=%d" % (len(got), st["truncated"]))
+
+    # --- FMT 1 不回归 ---
+    f1 = protocol.encode_frame(tri, seq=9, encoding="raw")
+    got, st = scan_frames(f1 + b"# OK\r\n")
+    check("FMT1 (LE16) still decodes",
+          len(got) == 1 and got[0]["values"] == tri and got[0]["encoding"] == "raw",
+          "len=%d ns=%d" % (len(f1), got[0]["ns"] if got else -1))
+
+    ok = sum(1 for r in results if r)
+    fail = len(results) - ok
+    say("-" * 66)
+    say("== RESULT: %d pass / %d fail ==" % (ok, fail))
+    return 0 if fail == 0 else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog=TOOL,
         description="Turn a tools/capture.py capture into a CSV and/or a PNG "
                     "(Pillow only, no Qt, no matplotlib).")
-    parser.add_argument("capture", help="cap_*.bin or cap_*.txt (sibling .txt/.bin "
-                                        "supplies the header/frames)")
+    parser.add_argument("capture", nargs="?", help="cap_*.bin or cap_*.txt (sibling "
+                                                  ".txt/.bin supplies the header/frames)")
     parser.add_argument("--frames", type=int, default=4, metavar="N",
                         help="frames to export/draw, 0 = all (default: %(default)s)")
     parser.add_argument("--csv", dest="csv_path", default=None, metavar="OUT.CSV",
@@ -616,8 +790,17 @@ def main(argv=None):
     parser.add_argument("--png", dest="png_path", default=None, metavar="OUT.PNG",
                         help="write the stacked-panel PNG")
     parser.add_argument("--title", default=None, help="PNG heading (default: file name)")
+    parser.add_argument("--selftest", action="store_true",
+                        help="offline self-test: FMT 2 / FMT 3 round-trip through "
+                             "tools/protocol.py (no board, no Qt, no PNG)")
     args = parser.parse_args(argv)
 
+    if args.selftest:
+        return selftest()
+
+    if not args.capture:
+        say("error: a capture path is required (or use --selftest)")
+        return 2
     if args.frames < 0:
         say("error: --frames must be >= 0 (0 = all)")
         return 2
@@ -631,16 +814,16 @@ def main(argv=None):
     for note in cap.notes:
         say("[note  ] %s" % note)
 
-    frames, errors, _consumed = accept.scan_frames(cap.data)
-    truncated = sum(1 for e in errors if _is_incomplete(e))
-    other_bad = len(errors) - truncated
-    good = [f for f in frames if f.crc_ok]
-    crc_bad = len(frames) - len(good)
+    good, scan = scan_frames(cap.data)
+    crc_bad = scan["crc_bad"]
+    truncated = scan["truncated"]
+    other_bad = scan["other_bad"]
+    parsed = len(good) + crc_bad
 
     if not good:
         say("[frames] 0 usable frames: parsed=%d crc_bad=%d truncated_tail=%d "
             "other_scan_errors=%d bytes=%d"
-            % (len(frames), crc_bad, truncated, other_bad, len(cap.data)))
+            % (parsed, crc_bad, truncated, other_bad, len(cap.data)))
         if cap.txt_path and not cap.bin_path:
             say("hint   : pass the sibling .bin -- a .txt is a lossy utf-8 decode "
                 "of the byte stream, so binary frames cannot be recovered from it")
@@ -655,28 +838,32 @@ def main(argv=None):
     codes = flatten(series)
     stats = basic_stats(codes)
 
-    bin_bytes = sum(FRAME_OVERHEAD + 2 * f.ns for f in good)
+    bin_bytes = sum(FRAME_OVERHEAD + f["payload_len"] for f in good)
 
     say("[capture] %s" % cap.path)
     say("[frames ] %d used / %d parsed / %d crc-bad / %d truncated tail skipped "
         "/ %d other scan errors"
-        % (len(used), len(frames), crc_bad, truncated, other_bad))
+        % (len(used), parsed, crc_bad, truncated, other_bad))
     say("[layout ] ns=%s ch=%s flags=%s%s"
         % ("/".join(str(x) for x in sorted(set(s.ns for s in series))),
            "/".join(str(x) for x in sorted(set(s.ch for s in series))),
            "/".join("0x%02X" % x for x in sorted(set(s.flags for s in series))),
            " (ENV envelope: MIN/MAX interleaved)" if any(s.env for s in series) else ""))
+    say("[fmt    ] %s  (payload bytes: %s)"
+        % ("/".join(sorted(set(f["encoding"] for f in used))),
+           "/".join(str(x) for x in sorted(set(f["payload_len"] for f in used)))))
     say("[samples] %d" % stats["n"])
     say("[codes  ] min=%d max=%d mean=%.2f std=%.2f span=%d  (0x%03X..0x%03X)"
         % (stats["min"], stats["max"], stats["mean"], stats["std"], stats["span"],
            stats["min"], stats["max"]))
-    say("[words  ] min=%d max=%d  (raw 16-bit payload word, same order)"
+    say("[words  ] min=%d max=%d  (FMT 1: raw 16-bit payload word; FMT 2/3: decoded "
+        "12-bit sample, same order)"
         % (min(min(s.values) for s in series), max(max(s.values) for s in series)))
     say("[adc    ] %s" % rule)
     say("[adc    ] constants from %s" % layout_src)
     if "fshw" in cap.facts:
         fshw = cap.facts["fshw"]
-        ns0 = used[0].ns
+        ns0 = used[0]["ns"]
         say("[board  ] fshw=%d Sa/s (from capture text) -> %.2f ms per %d-sample frame"
             % (fshw, 1000.0 * ns0 / fshw, ns0))
     for line in build_link_lines(cap, good, bin_bytes):
@@ -692,7 +879,7 @@ def main(argv=None):
             % (os.path.abspath(args.csv_path), rows, len(series)))
 
     if args.png_path:
-        footer = _fmt_span(cap, frames, series)
+        footer = _fmt_span(cap, good, series)
         footer += build_link_lines(cap, good, bin_bytes)
         footer.append("adc   : %s" % rule)
         footer.append("crc   : %d crc-bad dropped, %d truncated tail skipped"

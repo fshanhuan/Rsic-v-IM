@@ -7,8 +7,10 @@
 #
 # What it does
 #   Compiles and links (exactly as the bring-up bench script did):
-#       sw\ps\scope_v1.c  +  sw\ps\start_ps_sd.S  +  sw\ps\link_ps_v1.ld
+#       sw\ps\scope_v1.c  +  sw\ps\estim.c  +  sw\ps\start_ps_sd.S  +  sw\ps\link_ps_v1.ld
 #       -> sw\build\v1\scope_v1.elf
+#   estim.c is the W2 frequency-estimator module (MEAS/FFT tail fields, v2.6);
+#   it is a separate translation unit with its own .bss/.rodata.
 #   then prints arm-none-eabi-size output and a before/after table of
 #   .text / .data / .bss / total so a size regression is visible at a glance.
 #
@@ -121,6 +123,25 @@ if ($ccRc -ne 0) {
     exit 1
 }
 
+# v2.6 (W2): the frequency estimators live in their own translation unit
+# (sw\ps\estim.c, interface = sw\ps\estim.h).  Same flags as scope_v1.c so the
+# "0 warning" bar applies to it too.  It owns ~10 KB of .bss (est_re/est_im +
+# est_cross) and ~2.3 KB of .rodata (cos/log2/atan tables).
+$estArgs = @('-std=c99', '-Os', '-g', '-ffreestanding', '-fno-builtin',
+             '-fno-common', '-fno-stack-protector', '-ffunction-sections',
+             '-fdata-sections', '-Wall', '-Wextra',
+             '-Isw\ps') + $common +
+           @('-c', 'sw\ps\estim.c', '-o', "$out\estim.o")
+
+Write-Output ('[build_fw] CC   sw\ps\estim.c -> ' + "$out\estim.o")
+& $armGcc @estArgs
+$estRc = $LASTEXITCODE
+Write-Output ('[build_fw] CC   rc=' + $estRc)
+if ($estRc -ne 0) {
+    Write-Output '[build_fw] FAILED: estim.c did not compile.'
+    exit 1
+}
+
 Write-Output ('[build_fw] AS   sw\ps\start_ps_sd.S -> ' + "$out\start_ps_sd.o")
 & $armGcc @common '-c' 'sw\ps\start_ps_sd.S' '-o' "$out\start_ps_sd.o"
 $asRc = $LASTEXITCODE
@@ -134,7 +155,8 @@ Write-Output ('[build_fw] LD   -> ' + $elf)
 $ldArgs = @('-nostdlib', '-Wl,--gc-sections', '-Wl,--no-warn-rwx-segments',
             '-T', 'sw\ps\link_ps_v1.ld',
             '-Wl,-Map,sw\build\v1\scope_v1.map') + $common +
-          @("$out\scope_v1.o", "$out\start_ps_sd.o", '-o', "$out\scope_v1.elf", '-lgcc')
+          @("$out\scope_v1.o", "$out\estim.o", "$out\start_ps_sd.o",
+            '-o', "$out\scope_v1.elf", '-lgcc')
 & $armGcc @ldArgs
 $ldRc = $LASTEXITCODE
 Write-Output ('[build_fw] LD   rc=' + $ldRc)
@@ -233,8 +255,10 @@ if ($WithHostTest) {
         $hostExe = Join-Path (Join-Path $root $out) 'scope_host_test.exe'
         $includeDir = Join-Path $root 'sw\ps'
         $sourceFile = Join-Path $root 'sw\ps\scope_v1.c'
+        $estimFile  = Join-Path $root 'sw\ps\estim.c'
         $clLine = 'cl /nologo /utf-8 /W3 /DSCOPE_HOST_TEST /I"' + $includeDir + '" "' +
-                  $sourceFile + '" /Fe"' + $hostExe + '" /link /OUT:"' + $hostExe + '"'
+                  $sourceFile + '" "' + $estimFile + '" /Fe"' + $hostExe +
+                  '" /link /OUT:"' + $hostExe + '"'
         # Same command the bench script ran: activate vcvars64, then one cl line.
         $cmdText = '"' + $vcvars + '" >nul 2>&1 && ' + $clLine
 

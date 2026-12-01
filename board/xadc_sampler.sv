@@ -190,6 +190,15 @@ module xadc_sampler #(
     output logic        overflow,
     output logic [31:0] sample_cnt,
 
+    /* ---- ★ W4（2026-12-01）：FIFO **写入侧**抽头（给 board/deep_mem.sv）----
+     * `fifo_wr` = 本模块内部的 `do_wr`（已经含 run / 触发闸门 / 块门控 / !full），
+     * `fifo_wdata` = 刚拿到的转换结果 `rx`。两条 assign，**判决/指针/mem 一个
+     * 字都没动**：深存储只是"旁听"真正进 FIFO 的那个样本。
+     * ★ 与 W7 的 tap 不冲突：那个抽的是**弹出**（rd_en && level!=0，在顶层合成），
+     *   这个抽的是**写入**；一个在队列入口、一个在出口，是同一股数据流的两端。 */
+    output logic        fifo_wr,
+    output logic [15:0] fifo_wdata,
+
     /* ---- 最新一次转换结果（独立于 FIFO）----
      * ★ 为什么需要它：FIFO 一旦满了就不再写入，rd_data(=队头) 会**永远停在**
      *   第一次填满时的内容。调试阶段（软件还没跑、只能靠 JTAG 看）就完全看不到
@@ -521,6 +530,12 @@ module xadc_sampler #(
     assign full    = (cnt == DEPTH);
     assign level   = cnt;
     assign rd_data = mem[rp];
+
+    /* ★ W4（2026-12-01）：写侧抽头 = FIFO 的"入口"，只引出、不参与任何判决。
+     *   深存储（board/deep_mem.sv）拿这两根做 131072 点环形记录；
+     *   FIFO 自己的 wp/rp/cnt/mem 与上面那套逻辑一个字都没动。 */
+    assign fifo_wr    = do_wr;
+    assign fifo_wdata = rx;
 
     /* W7 的 tap 抽在**顶层**做（`adc_rd_en && level != 0` 与 `adc_rd_data`，
      * 见 board/board_top_ps_rec.sv §2c），所以这里不需要额外端口：
