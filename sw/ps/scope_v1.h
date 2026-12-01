@@ -533,26 +533,42 @@ typedef signed long long   s64;
  * 两者都不是新数学：vpp 就是一遍 min/max，FFT 复用 `fft_prepare()+fft_run()`。 */
 #define SCOPE_BODE_PTS_DEF      12U
 #define SCOPE_BODE_PTS_MIN      4U
-/* ★ J2 第一阶段（v1.1.1-dev）：16 → **32**，纯固件、零位流。
- * 为什么只改固件就够：点数只是 `fn_bode()` 里的**软件数组**（f/vpp/re/im），不是 RTL
- *   的深度；每点仍然是"改一个频率 → 取两帧"，位流里一个寄存器都不用碰。
- * 为什么 32 点必须逐点喂狗：实测 ≈67 ms/点 ⇒ 32 点 ≈2.14 s，**超过** A9 私有看门狗
- *   的 2 s 超时（SCOPE_WDT_LOAD）；所以 `fn_bode()` 的循环体里每点 wdt_feed() ——
+/* ★ J2 三阶段：16 → **32**（v1.1.1-dev）→ **128**（v1.2.0-dev 阶段 B）→ **256**（阶段 C）。
+ * 纯固件、零位流：点数只是 `fn_bode()` 里的**软件数组**（f/vpp/re/im）+ 一张 Q16 档位表，
+ *   不是 RTL 的深度；每点仍然是"改一个频率 → 取两帧"，位流里一个寄存器都不用碰。
+ * 为什么 256 现在可以：回包仍是**三行文本**，格式不动的前提下一行要装得下所有数。
+ *   256 点最长的 re/im 行按格式化上限 = **6157 B**（算式见下面 LINE_MAX），把缓冲放大到
+ *   6176 并挪进 .bss 即可；再往上（512 点）就是 ~12.3 KB/行，那才需要分帧/改二进制。
+ * 为什么 256 点必须逐点喂狗：板级实测 **36.8 ms/点**（2026-12-02，cnt 差分；256 点
+ *   共 9.43 s）⇒ 256 点 ≈ **9.4 s**，**远超** A9 私有看门狗的 2 s 超时（SCOPE_WDT_LOAD）；
+ *   所以 `fn_bode()` 的循环体里每点 wdt_feed() ——
  *   那不是"把狗关掉"：真卡在 wait_ms/frame_grab 里就执行不到那一行，照样 2 s 复位。 */
-#define SCOPE_BODE_PTS_MAX      32U
+#define SCOPE_BODE_PTS_MAX      256U
 /* BODE 回包**单行**缓冲（★不是帧！帧还是 ≤SCOPE_NS_MAX 点）。
- * 32 点时最长的一行是 re/im 那行：
- *   "# BODE re="(10) + 32×(≤11 位数字 + ',')=383 + " im="(4) + 383 + NUL ≈ 781
- * 为什么按 11 位算：fmt_snum()→fmt_num() 对 u32 最多吐 10 位，加负号 = 11；
- *   实际 |re|,|im| ≤ 2^19 只要 6 位 —— 这里按**最坏值**开，免得以后换 FFT 刻度时溢出。
- * 旧值 320 在 32 点时**真的会写穿**：实测 32 点的 re/im 行 = 336 B（16 点只有 173 B），
- *   已经超 16 B；每个数只要 6 位（很常见）就是 10+32×7+4+32×7 = 462 B。 */
-#define SCOPE_BODE_LINE_MAX     800U
+ * 256 点的两行长行，按**格式化上限**算（不是实测值）：
+ *   第 1 行 "# BODE n="(10) + npts(≤3) + " f="(3) + 256×(≤5 位 + ',')=1535
+ *          + " a="(3) + 256×(≤4 位 + ',')=1279                        ⇒ 2834 B（含 NUL）
+ *   第 2 行 "# BODE re="(10) + 256×(≤11 位 + ',')=3071 + " im="(4) + 3071 ⇒ 6157 B（含 NUL）
+ * 为什么按 11 位算：fmt_snum()→fmt_num() 对 s32 最多吐 10 位数字，加负号 = 11；
+ *   实际 |re|,|im| ≤ 2^19 只要 6 位、上板 128 点实测那行 1299 B —— 这里按**最坏值**开，
+ *   免得以后换 FFT 刻度时溢出。6176 = 6157 向上取到 32 的倍数。
+ * ★★ 这个缓冲是 **static**（见 fn_bode 的注释）：留在栈上 ⇒ 6 KB 主栈必然爆掉。
+ * ★ 800（32 点）/3104（128 点）都只是当时点数的值；256 点下会写穿，别改回去。
+ *   （"每数 6 B"这种按**实测**算的办法已经付过一次账：每行有**两个**列表，
+ *    且 s32 的格式化上限是 11 个字符。这里只按格式化上限算。） */
+#define SCOPE_BODE_LINE_MAX     6176U
 #define SCOPE_BODE_N            128U   /* re/im 的 FFT 点数（档案档位）；也是 vpp 窗口下限 */
 #define SCOPE_BODE_AMP          AWG_AMP_DEF   /* 固定幅度：单位增益 */
 #define SCOPE_BODE_OFF          AWG_OFF_DEF   /* 固定偏置：中点 */
 #define SCOPE_BODE_SETTLE_PRD   5U     /* settle ≥5 个周期 */
 #define SCOPE_BODE_SETTLE_MINMS 10U    /* 另见 scope_v1.c §10c 的 FIFO 深度论证 */
+/* BODE **单点**硬超时（安全网；2026-12-02 上板的教训：一条命令不能把命令通道焊死）。
+ * 判据：该点从 settle 开始到 FFT/喂狗走完的 `g_ms` 增量 > 本上限 ⇒ 503 bode_timeout。
+ * 上限 = 本宏 + 4 个**名义帧时长**（`nv*1000/fs`，见 fn_bode 里的算式）：
+ *   · 默认配置：实测 36.8 ms/点 ⇒ 上限 ≈535 ms（约 14× 余量）；
+ *   · 为什么不用固定 500 ms：RATE 大时一帧就 >250 ms（RATE 32 ⇒ 1024 点 ≈283 ms），
+ *     固定值会把**合法**的慢配置打成 503；随 RATE 增长的那一项是有界的，不会无限。 */
+#define SCOPE_BODE_PT_TIMEOUT_MS 500U
 #define SCOPE_BODE_F_LO         100U
 #define SCOPE_BODE_F_HI         19953U
 #define SCOPE_BODE_ARCH_PTS     12U    /* 档案频点个数 */

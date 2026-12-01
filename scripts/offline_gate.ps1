@@ -651,6 +651,19 @@ if (-not $python.Path) {
                 [void]$driftProblems.Add($cmp.Text)
             }
         }
+
+        # ★ 2026-12-02：生成物"没漂移"只证明文件一致，不证明**软核程序算得对**。
+        #   J1 的 `prog_deep.hex` 是"扫 131072 点算 1024 桶"的 RV32I 程序，它至今
+        #   没有 `tb_rv_deep_prog`（W7 有 `tb_rv_zip_prog`，J1 没有），所以这块
+        #   唯一的功能证据就是生成器自带的解释器自测：它在本机跑一遍程序，与
+        #   Python 参考实现逐桶比对。**并进 `gen_drift` 这一项**（不新增项数）：
+        #   两者都是"生成物的可信度"，而且都只需要 python，不额外花时间。
+        $selfOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_deep.py') '--selftest' 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_deep.py --selftest rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $selfOut))
+        }
     }
     finally {
         Remove-Item -LiteralPath $driftRoot -Recurse -Force -ErrorAction SilentlyContinue
