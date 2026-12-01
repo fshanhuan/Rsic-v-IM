@@ -533,7 +533,21 @@ typedef signed long long   s64;
  * 两者都不是新数学：vpp 就是一遍 min/max，FFT 复用 `fft_prepare()+fft_run()`。 */
 #define SCOPE_BODE_PTS_DEF      12U
 #define SCOPE_BODE_PTS_MIN      4U
-#define SCOPE_BODE_PTS_MAX      16U
+/* ★ J2 第一阶段（v1.1.1-dev）：16 → **32**，纯固件、零位流。
+ * 为什么只改固件就够：点数只是 `fn_bode()` 里的**软件数组**（f/vpp/re/im），不是 RTL
+ *   的深度；每点仍然是"改一个频率 → 取两帧"，位流里一个寄存器都不用碰。
+ * 为什么 32 点必须逐点喂狗：实测 ≈67 ms/点 ⇒ 32 点 ≈2.14 s，**超过** A9 私有看门狗
+ *   的 2 s 超时（SCOPE_WDT_LOAD）；所以 `fn_bode()` 的循环体里每点 wdt_feed() ——
+ *   那不是"把狗关掉"：真卡在 wait_ms/frame_grab 里就执行不到那一行，照样 2 s 复位。 */
+#define SCOPE_BODE_PTS_MAX      32U
+/* BODE 回包**单行**缓冲（★不是帧！帧还是 ≤SCOPE_NS_MAX 点）。
+ * 32 点时最长的一行是 re/im 那行：
+ *   "# BODE re="(10) + 32×(≤11 位数字 + ',')=383 + " im="(4) + 383 + NUL ≈ 781
+ * 为什么按 11 位算：fmt_snum()→fmt_num() 对 u32 最多吐 10 位，加负号 = 11；
+ *   实际 |re|,|im| ≤ 2^19 只要 6 位 —— 这里按**最坏值**开，免得以后换 FFT 刻度时溢出。
+ * 旧值 320 在 32 点时**真的会写穿**：实测 32 点的 re/im 行 = 336 B（16 点只有 173 B），
+ *   已经超 16 B；每个数只要 6 位（很常见）就是 10+32×7+4+32×7 = 462 B。 */
+#define SCOPE_BODE_LINE_MAX     800U
 #define SCOPE_BODE_N            128U   /* re/im 的 FFT 点数（档案档位）；也是 vpp 窗口下限 */
 #define SCOPE_BODE_AMP          AWG_AMP_DEF   /* 固定幅度：单位增益 */
 #define SCOPE_BODE_OFF          AWG_OFF_DEF   /* 固定偏置：中点 */

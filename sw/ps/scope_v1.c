@@ -4776,7 +4776,7 @@ static const struct cmd CMDS[] = {
     { "PROD", -1, "<0|1|2> frames; 2 = trig + block gating",  fn_prod },
     { "DAC",   1, "<0..255> software DAC (clears REC_DDS+en)", fn_dac  },
     { "AWG",  -1, "<hz> [amp] [off] [0-3|sin|tri|sq|saw]",    fn_awg  },
-    { "BODE", -1, "[4..16] sweep AWG->FFT, 12 points default", fn_bode },
+    { "BODE", -1, "[4..32] sweep AWG->FFT, 12 points default", fn_bode },
     { "RVLOAD", -1, "[hex...] load IROM + start the RV soft core", fn_rvload },
     { "FEATX",  0, "compare 10 softcore features with ARM (mismatch)", fn_featx },
 };
@@ -7416,11 +7416,11 @@ static int fn_fft(int argc, char **argv)
 /* =============================================================================
  * 11.13 BODE —— 扫频幅频/相频（v2.1 第 19 条命令；契约 docs/SPEC_v2_增量.md §2.3）
  * -----------------------------------------------------------------------------
- * 语法   BODE [points]        缺省 12；允许 4..16
+ * 语法   BODE [points]        缺省 12；允许 4..32
  * 成功   # BODE n=12 f=100,162,…,19953 a=<mag>,…
  *        # BODE re=<s32>,… im=<s32>,…
  *        # BODE done=<0|1>
- * 失败   # ERR 400 bad_arg (BODE points=4..16)
+ * 失败   # ERR 400 bad_arg (BODE points=4..32)
  *        # ERR 500 hw_fail (adc regs unreadable)
  *        # ERR 501 not_impl (AWG_CFG idx22 not decoded: idx58 unchanged)
  *        # ERR 503 fifo_timeout
@@ -7451,22 +7451,40 @@ static int fn_fft(int argc, char **argv)
  *   2908 4707 7618 12328 19953）。它们正好是 **round(100·10^(2.3·i/11))**，i=0..11
  *   （逐点核对过；档案末点 19953 = round(100·10^2.3)）。所以 n=12 **直接抄表**，
  *   不经过定点递推 —— 递推的 Q16 累计误差会把 12328 变成 12324、末点变成 19945。
- * ★ 其它 n（4..16）：同一条等比规则，f_i = round(f_{i-1}·r_n)，r_n = 10^(2.3/(n-1))
- *   的 Q16 常量（13 个；离线算好，固件不做开方/对数），首点 100、末点**钉死** 19953。
- *   这 13 个常量是"档位表"，不是"数学"：n 只有 13 种取值，查表比引入 libm 稳。
+ * ★ 其它 n（4..32）：同一条等比规则，f_i = round(f_{i-1}·r_n)，r_n = 10^(2.3/(n-1))
+ *   的 Q16 常量（29 个；离线算好，固件不做开方/对数），首点 100、末点**钉死** 19953。
+ *   这 29 个常量是"档位表"，不是"数学"：n 只有 29 种取值，查表比引入 libm 稳。
+ *   ★ 32 点时 r_32 ≈ 1.1866 —— **小于 1.2**，所以 host 自测里"相邻比 ≥1.2"那条
+ *     对 n > 16 必须放宽到 1.1（等比本身决定的，不是噪声：100 → 119 → 141 …）。
+ *
+ * ★ 看门狗（J2 第一阶段的代价，别删）：
+ *   每点 = settle(max(10 ms, 5 个周期)) + 2 帧取数 + 128 点 FFT ≈ **67 ms**（上板实测），
+ *   32 点 ≈ **2.14 s > 2 s** 的 A9 私有看门狗超时 ⇒ 循环体里**逐点** wdt_feed()。
+ *   这**不削弱**看门狗的意义：真卡死（AXI 挂住 / wait_ms 死循环 / frame_grab 等不到
+ *   帧）时那一行永远执行不到，2 s 后照样复位；喂狗只证明"32 次迭代还在往前走"。
+ *   tick_poll() 同时让 g_ms/节拍继续走 —— 否则整条命令的 2.14 s 在 STAT 的时间账和
+ *   duty 的 1 s 窗口里都是"不存在的时间"。
  * ========================================================================== */
 
 static const u16 BODE_F_ARCH[SCOPE_BODE_ARCH_PTS] = {
     100U, 162U, 262U, 424U, 686U, 1110U, 1797U, 2908U, 4707U, 7618U, 12328U, 19953U
 };
 
-/* n = 4..16 的等比因子（Q16）。index = n − 4；值 = round(10^(2.3/(n−1)) × 65536)。 */
-static const u32 BODE_RATIO_Q16[13] = {
+/* n = 4..32 的等比因子（Q16）。index = n − SCOPE_BODE_PTS_MIN；
+ * 值 = round(10^(2.3/(n−1)) × 65536)。表长跟 SCOPE_BODE_PTS_MAX 自动同步（别再写死 13）。 */
+static const u32 BODE_RATIO_Q16[SCOPE_BODE_PTS_MAX - SCOPE_BODE_PTS_MIN + 1U] = {
     382956U,   /* n=4  */  246310U,   /* n=5  */  189009U,   /* n=6  */
     158422U,   /* n=7  */  139654U,   /* n=8  */  127052U,   /* n=9  */
     118042U,   /* n=10 */  111296U,   /* n=11 */  106065U,   /* n=12 */
     101894U,   /* n=13 */   98493U,   /* n=14 */   95668U,   /* n=15 */
-     93285U    /* n=16 */
+     93285U,   /* n=16 */
+    /* ---- J2 第一阶段加档：17..32（索引 13..28）---- */
+     91249U,   /* n=17 */   89490U,   /* n=18 */   87954U,   /* n=19 */
+     86603U,   /* n=20 */   85404U,   /* n=21 */   84334U,   /* n=22 */
+     83373U,   /* n=23 */   82505U,   /* n=24 */   81717U,   /* n=25 */
+     80999U,   /* n=26 */   80342U,   /* n=27 */   79738U,   /* n=28 */
+     79181U,   /* n=29 */   78667U,   /* n=30 */   78189U,   /* n=31 */
+     77745U    /* n=32 */
 };
 
 /* 频点表：n 点、严格递增、首 100 Hz、末 19953 Hz。n=12 走档案表（逐字一致）。 */
@@ -7529,7 +7547,7 @@ static int fn_bode(int argc, char **argv)
     s32 res[SCOPE_BODE_PTS_MAX]  = { 0 };
     s32 ims[SCOPE_BODE_PTS_MAX]  = { 0 };
     u16 f[SCOPE_BODE_PTS_MAX]    = { 0U };
-    char b[320];
+    char b[SCOPE_BODE_LINE_MAX];    /* 单行缓冲（不是帧！）—— 见 scope_v1.h 的算式 */
     char *p;
 
     if (argc > 2) {
@@ -7539,7 +7557,7 @@ static int fn_bode(int argc, char **argv)
     if (argc >= 2) {
         if ((parse_u32(argv[1], &npts) != 0)
             || (npts < SCOPE_BODE_PTS_MIN) || (npts > SCOPE_BODE_PTS_MAX)) {
-            err_reply(ERR_BAD_ARG, "bad_arg (BODE points=4..16)");
+            err_reply(ERR_BAD_ARG, "bad_arg (BODE points=4..32)");
             return ERR_BAD_ARG;
         }
     }
@@ -7599,6 +7617,16 @@ static int fn_bode(int argc, char **argv)
         res[i] = g_fft_re[bin];
         ims[i] = g_fft_im[bin];
         if (vpp[i] == 0U) { all = 0U; }      /* 平线/没波形 ⇒ done=0（a=0 仍照打） */
+
+        /* ★ J2 第一阶段：32 点 ≈ 2.14 s > 2 s 的 A9 私有看门狗，**必须逐点喂**
+         *   （写法照 ETS 的 256 步扫描）。为什么这不等于"把狗关掉"：喂狗这一行在
+         *   每点**算完之后**才执行 —— 真卡死在 wait_ms()/frame_grab() 里（FIFO 永远
+         *   不满、AXI 挂住、死循环）就永远走不到这里，2 s 后照样复位。它只证明
+         *   "32 次迭代还在往前走"，而单点最坏 ≈67 ms ≪ 2 s，所以每点之间是安全的。
+         * tick_poll()：让 g_ms/节拍继续走。不加的话整条命令的 2.14 s 在 STAT 的
+         *   时间账、duty 的 1000 ms 窗口里都是"不存在的时间"（与 ETS 同一条理由）。 */
+        wdt_feed();
+        tick_poll();
     }
 
     awg_off();                       /* 恢复：DAC 回 idx34，`DAC n` 立刻生效 */
@@ -8580,6 +8608,21 @@ static int hline_after(const char *needle, char *dst, u32 cap)
         return 1;
     }
     return 0;
+}
+
+/* 数 g_out 里 [a, b) 之间字符 c 的个数；a/b 为空或 b < a ⇒ 0xFFFFFFFF（= 判据直接红）。
+ * 为什么需要它：BODE 32 点的"每行数字个数"用**逗号个数 + 1** 来数最不容易写错
+ *   （数字本身位数不定，按长度算会跟着数值漂）。 */
+static u32 hcount_between(const char *a, const char *b, char c)
+{
+    u32 n = 0U;
+
+    if ((a == NULL) || (b == NULL) || (b < a)) { return 0xFFFFFFFFU; }
+    while (a < b) {
+        if (*a == c) { n++; }
+        a++;
+    }
+    return n;
 }
 
 /* host 自测专用：把字节写进假 OCM 的脚本窗口（假内存是字数组，这里做字节合并）。 */
@@ -10063,19 +10106,24 @@ int main(void)
                           && (fl[7] == 2908U) && (fl[8] == 4707U) && (fl[9] == 7618U)
                           && (fl[10] == 12328U) && (fl[11] == 19953U));
 
-            /* 4..16：点数、首末点、严格递增、相邻比 ∈ [1.2, 6.0] */
+            /* 4..32：点数、首末点、严格递增、相邻比。
+             * ★ 下界分两段：n ≤ 16 沿用原来的 1.2（老档位一个字都没松）；
+             *   n > 16 只能到 1.1 —— 100→19953 摊到 32 点，等比 r_32 ≈ 1.1866
+             *   **本来就 < 1.2**（100 → 119 → 141 …），拿 6/5 会假 FAIL。 */
             for (n2 = SCOPE_BODE_PTS_MIN; n2 <= SCOPE_BODE_PTS_MAX; n2++) {
                 bode_freq_list(n2, fl);
                 if ((fl[0] != SCOPE_BODE_F_LO)
                     || (fl[n2 - 1U] != SCOPE_BODE_F_HI)) { geom_ok = 0U; }
                 for (k2 = 0U; (k2 + 1U) < n2; k2++) {
                     if (fl[k2 + 1U] <= fl[k2]) { geom_ok = 0U; }
-                    if (fl[k2 + 1U] < ((u32)fl[k2] * 6U / 5U)) { geom_ok = 0U; }
+                    if (n2 <= 16U) {
+                        if (fl[k2 + 1U] < ((u32)fl[k2] * 6U / 5U)) { geom_ok = 0U; }
+                    } else if (fl[k2 + 1U] < ((u32)fl[k2] * 11U / 10U)) { geom_ok = 0U; }
                     if (fl[k2 + 1U] > ((u32)fl[k2] * 6U)) { geom_ok = 0U; }
                 }
                 if ((n2 == SCOPE_BODE_PTS_DEF) && (fl[10] != 12328U)) { geom_ok = 0U; }
             }
-            bad += hcheck("BODE 4..16 geometric, 100..19953, monotone", geom_ok);
+            bad += hcheck("BODE 4..32 geometric, 100..19953, monotone", geom_ok);
             bad += hcheck("BODE settle >=5 periods, 10 ms floor",
                           (bode_settle_ms(100U) == 50U)     /* 5 个周期 = 50 ms */
                           && (bode_settle_ms(19953U) == SCOPE_BODE_SETTLE_MINMS)
@@ -10092,12 +10140,13 @@ int main(void)
             hsend("NS 128");                     /* 后续 BODE 测试用 128 点帧 */
             bad += hcheck("BODE vpp window back to 128", bode_win_len() == 128U);
 
-            /* 参数错误：3 / 17 / 非数字 / 多参数 */
+            /* 参数错误：3 / 33 / 非数字 / 多参数（33 = 新上限 32 的越界） */
             hsend("BODE 3");
             bad += hcheck("BODE 3 points -> 400", (g_last_rc == (u32)ERR_BAD_ARG)
-                          && (strstr(g_out, "# ERR 400 bad_arg (BODE points=4..16)") != NULL));
-            hsend("BODE 17");
-            bad += hcheck("BODE 17 points -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+                          && (strstr(g_out, "# ERR 400 bad_arg (BODE points=4..32)") != NULL));
+            hsend("BODE 33");
+            bad += hcheck("BODE 33 points -> 400 (range is 4..32)",
+                          g_last_rc == (u32)ERR_BAD_ARG);
             hsend("BODE abc");
             bad += hcheck("BODE non-numeric -> 400", g_last_rc == (u32)ERR_BAD_ARG);
             hsend("BODE 8 9");
@@ -10233,6 +10282,79 @@ int main(void)
                           (g_last_rc == (u32)ERR_HW)
                           && (strstr(g_out, "# ERR 500 hw_fail") != NULL));
             g_mm[IDX_SYS_ID] = SCOPE_RTL_MAGIC;
+
+            /* ============ ★ J2 第一阶段（v1.1.1-dev）：16 → 32 点 =============
+             * 三条判据。顺序有意：**先钉老回包一个字节都不许动**，再钉新上限，
+             * 这样"改坏了 16 点"和"32 点没做对"在输出里一眼能分开。
+             * 夹具 = 方波（周期 100 点、低 100 / 高 900）：任何 128 点窗口都同时
+             * 含两个电平 ⇒ 每点 vpp 必然 800。假模型每帧都从 g_host_src[0] 重放
+             * （见 host_frame_arm），一帧只吃 128 个点 ⇒ 1024 点的夹具足够跑 32 点，
+             * 不需要把 HOST_SRC_MAX 放大（放大的是"一条文本行"，不是帧）。 */
+
+            /* ③ 16 点回包与**改动前逐字节相同**。快照来源：fd25a6d 的固件源码 +
+             *   同一夹具 + 同一位置（临时副本里只在 host main() 末尾插了一段 dump，
+             *   BODE 代码一个字没动），所以这串字节就是"改之前 BODE 16 打出来的
+             *   三行"的 host 等价物。★ 谁动了字段顺序/分隔符/格式（哪怕一个逗号、
+             *   一个空格），这条立刻红 —— 它守的就是"16 点及以下完全不变"。 */
+            {
+                static const char snap16[] =
+                    "# BODE n=16 f=100,142,202,288,410,584,831,1183,1684,2397,"
+                    "3412,4857,6914,9841,14008,19953 a=800,800,800,800,800,800,"
+                    "800,800,800,800,800,800,800,800,800,800\r\n"
+                    "# BODE re=-91379,-91379,-91379,-91379,-91379,37614,37614,37614,"
+                    "9282,-2212,2053,-159,-273,-1454,550,219 im=0,0,0,0,0,9751,"
+                    "9751,9751,-6835,-2349,5046,-1976,-1176,-541,-608,949\r\n"
+                    "# BODE done=1\r\n";
+
+                hsend("RATE 1");
+                hsend("NS 128");
+                hsend("CH 1");
+                hsend("TRG 0");
+                host_fifo_fill(0U);
+                for (i = 0; i < 1024; i++) {
+                    host_fifo_push((u32)(((i % 100) < 50) ? 100U : 900U));
+                }
+                hsend("BODE 16");
+                bad += hcheck("BODE 16 reply byte-identical to the pre-change snapshot",
+                              (g_out_len == (u32)(sizeof(snap16) - 1U))
+                              && (memcmp(g_out, snap16, sizeof(snap16) - 1U) == 0));
+            }
+
+            /* ① 32 点：三行都在、n=32、每行 32 个数、done=1，且两个长行真的
+             *   塞进单行缓冲（SCOPE_BODE_LINE_MAX）—— 缓冲不够就是栈写穿，
+             *   在 host 上往往表现为后面某条无关判据突然红，很难查。 */
+            hsend("NS 128");
+            host_fifo_fill(0U);
+            for (i = 0; i < 1024; i++) {
+                host_fifo_push((u32)(((i % 100) < 50) ? 100U : 900U));
+            }
+            hsend("BODE 32");
+            {
+                const char *l1 = strstr(g_out, "# BODE n=32 f=100,119,141,");
+                const char *l2 = strstr(g_out, "# BODE re=");
+                const char *l3 = strstr(g_out, "# BODE done=");
+                const char *fa = (l1 != NULL) ? strstr(l1, " a=") : NULL;
+                const char *im = (l2 != NULL) ? strstr(l2, " im=") : NULL;
+                const char *n1 = (l1 != NULL) ? strchr(l1, '\n') : NULL;
+                const char *n2 = (l2 != NULL) ? strchr(l2, '\n') : NULL;
+
+                bad += hcheck("BODE 32 ok: n=32, three lines in order, done=1",
+                              (g_last_rc == 0U)
+                              && (l1 != NULL) && (l2 != NULL) && (l3 != NULL)
+                              && (l1 < l2) && (l2 < l3)
+                              && (strstr(l3, "done=1") != NULL)
+                              && (strstr(g_out, ",19953 a=") != NULL));
+                bad += hcheck("BODE 32: 32 numbers in every list (31 commas x 4)",
+                              (hcount_between(l1, fa, ',') == 31U)
+                              && (hcount_between(fa, l2, ',') == 31U)
+                              && (hcount_between(l2, im, ',') == 31U)
+                              && (hcount_between(im, l3, ',') == 31U));
+                bad += hcheck("BODE 32: both long lines fit SCOPE_BODE_LINE_MAX",
+                              (n1 != NULL) && (n2 != NULL)
+                              && ((u32)(n1 - l1) < SCOPE_BODE_LINE_MAX)
+                              && ((u32)(n2 - l2) < SCOPE_BODE_LINE_MAX));
+            }
+
             hsend("NS 1024");            /* 还原默认帧长 */
         }
 
