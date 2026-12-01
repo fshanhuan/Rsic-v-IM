@@ -121,13 +121,39 @@
  *     host 自测：296 → **312** 条 `ok`（新增 16 条 W2 判据 + 把 1 条旧判据
  *     "f = ceil(bin·fs/N)" 改写成新口径），0 FAIL。
  *
+ *   ★ v3.4（2026-12-01，W3 采样节拍 + W4 深存储 + fp 双帧相邻）实测账单：
+ *     `arm-none-eabi-size`：text 45,888 / data 76 / bss 40,048 / total 86,012。
+ *     ★ bss 数字比 v2.6 的 41,504 **小**，不是"省了内存"：size 把 `.sd_buf` 的
+ *       NOLOAD 填充（一直填到 0x15000）也算进 bss，.text 涨了 1 KB，填充就短 1 KB；
+ *       真正的 RAM 占用（.bss+stack+irq_stack）是 **37,944 B，与 v2.6 逐字节相同**：
+ *       g_samp 2,048 → 4,096（frame_grab(2n) 要两帧），g_fft_prev 2,048 → 0
+ *       （两帧都在 g_samp 里，副本不需要了），正好抵消；新增 g_period/g_pre 8 B
+ *       落在原有对齐填充里。
+ *     `.sd_buf` 基址 0x15000、可用 45,040 B ≥ 16 KB（链接期 ASSERT 已过）。
+ *     host 自测：312 → **338** 条 `ok`（新增 22 条：W3 11 + fp 相邻 3 + W4 8），0 FAIL。
+ *     （按"行首是 ok"的口径数出来是 312 → 333：有 5 条 ok 被前一条二进制帧的
+ *       可打印字节回显粘在同一行上，这 5 条里的 1 条是 W4 新增的。）
+ *
+ *   ★ v3.5（2026-12-01，W5A：`FMT 5` = ETS 放大视图）实测账单：
+ *     `arm-none-eabi-size`：text 46,892 / data 76 / bss 43,144 / total 90,112
+ *     （对 v3.4 的 45,856/76/40,080/86,012：**+1,036 text**、+3,064 bss）。
+ *     真 RAM 占用（.bss 31,816 + .stack 6,144 + .irq_stack 2,048）= **40,008 B**，
+ *     比 v3.4 的 37,944 多 **+2,064**（g_ets_bin 2,048 + g_ets_busy 等对齐）。
+ *     `.sd_buf` 基址 0x16000、可用 40,944 B ≥ 16 KB（链接期 ASSERT 已过）。
+ *     host 自测：行首 `ok` 口径 333 → **347**（新增 16 条 W5A 判据，其中 2 条被
+ *     前一条二进制帧的可打印回显粘在行尾；按"出现次数"数是 338 → 354），0 FAIL。
+ *     ★ 一句话结论：ETS 是**纯固件**改动 —— RTL 侧只有 W5A 的 idx71 相位偏置
+ *       （`sim/tb_ets_phase.sv` 17 项已证），本文件之外一行 RTL 都没动。
+ *
  * 本文件的每一个全局量（全部静态分配，无 malloc）：
  *   g_jtag_line[64]  char         64 B   JTAG 命令邮箱的数据区（非 static，见 §8）
  *   g_jtag_len       u32           4 B   邮箱长度（非 static）
  *   g_jtag_req       u32           4 B   邮箱投递标志（非 static）
  *   g_cmdline[64]    char         64 B   一条命令的文本副本
  *   g_argv[8]        char*        32 B   参数指针（SCOPE_ARG_MAX+2）
- *   g_samp[1024]     u16       2,048 B   一帧原始样本（12 位码）
+ *   g_samp[2048]     u16       4,096 B   两帧原始样本（FFT 的 fp= 要严格相邻的两帧；
+ *                                         其余命令只用前 n ≤ 1024 个）
+ *   g_ets_bin[1024]  u16       2,048 B   W5A：ETS 重建视图（bin = i×256 + k，见 §11.7c）
  *   g_env[256]       u16         512 B   128 对 MIN/MAX（存全 12 位）
  *   实测 fshw/fclk 状态 u32×10      40 B   g_fshw_meas / g_fclk_meas / g_fs_win_*（见 §1.6）
  *   其余状态/计数器  u32×~20      80 B   g_rate/g_ns/g_ch/...（见 §1）
@@ -193,6 +219,13 @@ static char *g_argv[SCOPE_ARG_MAX + 2];                    /* 32 B */
  * 编码器 / host 自测的逐点比对 —— 全部以 n 或 g_ns 为界，没有一处读满数组。 */
 static u16 g_samp[SCOPE_SAMP_MAX];                         /* 4,096 B 两帧样本 */
 static u16 g_env[SCOPE_ENV_VALS];                          /*   512 B 包络 128 对 */
+/* ★ v3.5（W5A）：ETS 重建结果，**1024 个 u16 = 2 KB**。
+ * bin 下标 = i×256 + k（i = 采样间隔 0..3，k = 相位步 0..255）：第 k 帧的前 4 个
+ * 样本按 i 铺开，于是整个数组按时间**单调**排列 —— bin j 对应时刻 (j + 1/256)
+ * 个采样间隔里的第 j/256 个，分辨率 = 1/256 采样间隔。
+ * 为什么单独一块：frame_grab() 每步都会把 g_samp[0..1023] 重写一遍，重建结果
+ * 必须活在"取下一帧"之外（g_samp 只有 2×帧长，装不下 256 帧的交错）。 */
+static u16 g_ets_bin[SCOPE_ETS_BINS];                      /* 2,048 B ETS 视图 */
 
 /* --- 1.4 影子状态 ---------------------------------------------------------
  * 为什么全是"影子"而不是读回：
@@ -216,7 +249,13 @@ static u32 g_fmt;       /* 4 B  请求的输出档：0=CSV 1=二进制 2=12bit 3
  * 时必须回落到 FMT 2（协议 §3.7），这个"回落"必须在 STAT 里看得见；同理包络帧
  * （ENV 1）永远走 LE16 老路（= FMT 1 语义）。只在 frame_send() 里更新，
  * FMT/ENV 命令自己也同步一次（"设了但还没发帧"时 fmt= 立刻反映请求档）。 */
-static u32 g_fmt_eff;   /* 4 B  最近一次真正发出去的帧的档（0..3） */
+static u32 g_fmt_eff;   /* 4 B  最近一次真正发出去的帧的档（0..5） */
+static u32 g_ets_busy;  /* 4 B  1 = ETS 相位扫描进行中（见 frame_grab 的 W7 段）
+                         *      ★ W5A：这一个标志**只**干一件事 —— 让 frame_grab 在
+                         *      扫描期间不武装 W7 的 tap（不写 idx32、不做 rvz 校验），
+                         *      每帧省 ~1.6 ms；256 步就省 0.4 s，而且 ETS 要的是"同一
+                         *      位置重复采一帧"，根本不需要压缩流。正常帧看到它恒为 0
+                         *      ⇒ 行为逐字节不变。 */
 static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控（v2.1 起 2 还开块门控） */
 
 /* --- 1.4b v2.1：块门控影子（idx38.bit3 = ADC_CTL blk）---------------------
@@ -1162,6 +1201,64 @@ static u32  g_host_cfg_addr;           /* idx23 的影子 */
 static u32  g_host_cfg_data;           /* idx24 的影子 */
 static u32  g_host_ch0;                /* idx39.ch0：采样器现在读哪一路 */
 
+/* --- v3.5（W5A）：假硬件的 ETS 模型 -------------------------------------
+ * 真板上的事实（docs/寄存器表_v1.md §13）：idx71 是 DDS 的**相位偏置**，
+ * `ph_out = ph + phase_off`，改它只平移输出的时间轴、不改频率。所以"第 k 个
+ * 相位步"那一帧看到的是**同一个波形、起点平移 k/256 个采样间隔**：
+ *     v_k[i] = w(i + k/256)          （w 以"采样间隔"为单位连续）
+ * 本模型就是这么造的：
+ *   · host_ets_wave(t256) 是定点余弦（t256 单位 = 1/256 采样间隔）；
+ *   · host_ets_frame() 按 idx71 的高 8 位（= k）把 g_host_src 整帧重写成 w(i+k/256)；
+ *   · 于是固件那 256 次 frame_grab 拿到的 256 帧拼起来正好是一条**光滑**曲线
+ *     （相邻 bin 的差 ≈ 每间隔斜率/256），这就是 host 判据②依赖的输入。
+ * 谁打开它：ets_capture() 在扫描前调 host_ets_begin()、结束后 host_ets_end()
+ * （`#ifdef SCOPE_HOST_TEST` 里的两行）。**正常帧不受影响**：run=0 时
+ * host_frame_arm 的行为与 v3.4 逐字节相同。
+ * ★ 为什么不是"写 idx71 就切换"：k=0 写的是 0（与复位值相同），假硬件分不出
+ *   "开始扫描"和"根本没扫"，所以需要这个显式的开关。 */
+#define HOST_ETS_PERIOD  4U          /* 假波形周期 = 4 个采样间隔（= 真板 29106 Hz 那档） */
+#define HOST_ETS_PI      3.14159265358979323846
+
+static u32   g_host_ets_phase;         /* idx71 的影子（写什么读什么） */
+static u32   g_host_ets_present = 1U;  /* 1 = 这颗位流译码了 idx71；0 = 老位流（读回 0） */
+static u32   g_host_ets_run;           /* 1 = 正在 ETS 扫描（波形随相位平移） */
+static u32   g_host_ets_wr;            /* idx71 的写次数（判据：探针 + 256 步 + 还原） */
+static u32   g_host_ets_seen_cnt;      /* 见过的相位步个数（判据：必须 256） */
+static u8    g_host_ets_seen[SCOPE_ETS_PHASES];
+
+/* w 的定点余弦：t256 是"1/256 采样间隔"为单位的时刻；周期 = 4×256 刻度。
+ * 值域 2048 ± 1900（12 位码，两端各留 148）⇒ 中点 2048。
+ * ★ **+0.5 个 bin 的相位偏移不是装饰**：没有它，过零点正好落在 bin 256/768 上，
+ *   那两个 bin 的值 == 中点 ⇒ 固件的"变号才算过零"一个都数不到（zero=0、
+ *   period_bins=0）。偏移半格之后过零落在两 bin 之间，重建视图里 zc=2、
+ *   period_bins=1024（= 一个完整周期，正好是 4 个采样间隔 × 256）。
+ *   数值是算好的（C 的截断语义下）：min=148 max=3947 mid=2047 rms=8，
+ *   而同一波形按 1 个采样间隔直采的相邻差分 RMS = 1899 ⇒ 比值 ≈ 256×。 */
+#define HOST_ETS_OFFS    0.5
+
+static u32 host_ets_wave(u32 t256)
+{
+    u32 per = HOST_ETS_PERIOD * 256U;
+    double th = (2.0 * HOST_ETS_PI * ((double)(t256 % per) + HOST_ETS_OFFS)) / (double)per;
+
+    return ((u32)(2048.0 + (1900.0 * cos(th)))) & SCOPE_ADC_MASK;
+}
+
+/* 第 k 步的那一帧：g_host_src[i] = w(i + k/256)。k 取 idx71 的高 8 位 ——
+ * 固件写的正是 k<<24（= k·2^32/256），所以"高 8 位"就是相位步。 */
+static void host_ets_frame(void)
+{
+    u32 i, k = (g_host_ets_phase >> 24) & 0xFFU;
+
+    for (i = 0U; i < HOST_SRC_MAX; i++) {
+        g_host_src[i] = host_ets_wave((i * SCOPE_ETS_PHASES) + k);
+    }
+    g_host_src_n = HOST_SRC_MAX;
+}
+
+static void host_ets_begin(void) { g_host_ets_run = 1U; }
+static void host_ets_end(void)   { g_host_ets_run = 0U; }
+
 static inline u32 mmio_rd(u32 idx)
 {
     host_note_mmio();
@@ -1219,6 +1316,12 @@ static inline u32 mmio_rd(u32 idx)
     if (idx == IDX_AWG_CFG) {
         if ((g_host_awg_present == 0U) || (g_host_awg_rb == 0U)) { return 0U; }
         return g_mm[IDX_AWG_CFG] & ~(u32)0x8U;
+    }
+    /* ★ v3.5（W5A）：idx71 ETS_PHASE 的读回 —— 简单影子（rec_mmio 的 `7'd71`：
+     * 写什么读什么，全 32 位原样，不钳位、无动作位）。老位流没有这个号 ⇒
+     * g_host_ets_present=0 时读回 0，固件的探针就会判 501（与真板一致）。 */
+    if (idx == IDX_ETS_PHASE) {
+        return (g_host_ets_present != 0U) ? g_host_ets_phase : 0U;
     }
     /* W7（idx26..33）：假 rv_zip 的读口（语义逐条见 scope_v1.h 的 W7 段）。
      * ★ idx33 返回 g_host_zip_ver：测试把它拨成 0 就等于"老位流没译码这 8 个号"
@@ -1486,6 +1589,23 @@ static inline void mmio_wr(u32 idx, u32 v)
             g_host_dds_tuning = v;
             g_host_awg_run    = g_host_awg_en | ((v != 0U) ? 1U : 0U);
         }
+    } else if (idx == IDX_ETS_PHASE) {
+        /* v3.5（W5A）：idx71 = DDS 相位偏置影子。**不钳位、不做任何加工** ——
+         * 0xFFFF_FFFF 就是 -1 LSB 相位（RTL 靠 32 位自然回绕）。
+         * 顺手记两笔给 host 判据用：写次数、以及"哪些相位步真的被走过"
+         * （第 k 步 = 高 8 位 k；256 步必须全到，少一步就是网格有洞）。 */
+        if (g_host_ets_present != 0U) {
+            g_host_ets_wr++;
+            g_host_ets_phase = v;
+            if ((v & 0xFFU) == 0U) {
+                u32 step = (v >> 24) & 0xFFU;
+
+                if (g_host_ets_seen[step] == 0U) {
+                    g_host_ets_seen[step] = 1U;
+                    g_host_ets_seen_cnt++;
+                }
+            }
+        }
     }
 }
 
@@ -1533,8 +1653,15 @@ static void host_src_fill(u32 code, u32 n)
 }
 
 /* 测试驱动（v2.4）：frame_grab() 排空完陈旧样本后调它，告诉假模型"该续帧了"。
- * ★ v3.4：从 g_host_src[0] 重新开始，并按 FIFO 空位分块续（见 host_src_replay_chunk）。 */
-static void host_frame_arm(void) { g_host_arm = 1U; g_host_replay_pos = 0U; }
+ * ★ v3.4：从 g_host_src[0] 重新开始，并按 FIFO 空位分块续（见 host_src_replay_chunk）。
+ * ★ v3.5（W5A）：ETS 扫描期间（见上面的 host_ets_begin）这里改按 idx71 的相位
+ *   重新生成"当前输入波形" —— 见 host_ets_frame 的注释。 */
+static void host_frame_arm(void)
+{
+    g_host_arm        = 1U;
+    g_host_replay_pos = 0U;
+    if (g_host_ets_run != 0U) { host_ets_frame(); }
+}
 
 static void host_out(char c)
 {
@@ -2362,7 +2489,7 @@ static void fs_meas_poll(void)
  *   RATE_DIV 的抽点发生在"转换 → 入 FIFO"之间，只改每帧收几个样本，**不改转换率**。
  *   所以 `fshw` 永远应该等于 `fclk/312`，与 rate 无关；把 rate 乘进去会在 rate>1
  *   时报一个 100% 的假偏差（上板 RATE 2 就会看到 fsbad=1，其实一切正常）。
- *   真正随 rate 变的是 `STAT fs=`（抽取后的**有效**采样率 = fclk/312/rate），
+ *   真正随 rate 变的是 `STAT fs=`（抽取后的**有效**采样率 = fclk/period/rate），
  *   两者本来就该不同，这不是异常。 */
 static int fs_meas_bad(void)
 {
@@ -3174,11 +3301,16 @@ static u32 frame_grab(u32 want)
      * res_done 还挂着，采样器按 §2.1 只置 tap_drop，新帧永远冻不住。
      * 老位流（idx33 读 0）连这一步都不做：rvz_feature() 缓存住判定，之后一个
      * 字节都不多读；状态被压回 none（= STAT 的 rvz=none，判据 ⑤ 要读的就是它）。
-     * 点数不是 1024 时 tap 根本不会冻结（规格 §3.2 的前提）⇒ 只留 skip。 */
+     * 点数不是 1024 时 tap 根本不会冻结（规格 §3.2 的前提）⇒ 只留 skip。
+     * ★ v3.5（W5A）：ETS 相位扫描期间（g_ets_busy）**也不武装** —— 扫描要的是
+     *   "同一位置重复采 256 帧然后交错"，压缩流对这一帧没有任何用处，而每帧的
+     *   tap 武装 + 等 res_done + 拉结果 + 解压 + 逐点比对 ≈ 1.6 ms，256 帧白扔
+     *   0.4 s。所以这一条与"want != 1024"合并成同一个 else：只在扫描外才 rvz_try。
+     *   扫描期间状态记 skip（诚实：这一帧确实没有压缩流），不假装 rvz=ok。 */
     if (rvz_feature() != 0) {
         rvz_ack();
-        if (want == RV_ZIP_NS_REQUIRED) { rvz_try = 1U; }
-        else                            { g_rvz_state = (u8)RVZ_ST_SKIP; }
+        if ((want == RV_ZIP_NS_REQUIRED) && (g_ets_busy == 0U)) { rvz_try = 1U; }
+        else { g_rvz_state = (u8)RVZ_ST_SKIP; }
     } else if (g_rvz_state != (u8)RVZ_ST_NONE) {
         /* 这颗位流没有 W7（含"位流被换掉"这种 host 才有的情形）：
          * 尾字段必须回到 none/0/0/0，不能留着上一次的 skip/ok。 */
@@ -3274,14 +3406,17 @@ static void env_build(const u16 *s, u32 n)
 /* FMT 2：n 个 12 位样本按 **LSB-first** 紧打包（无差分、无 RLE，先保证简单可逆）。
  * 位流 = v0 | v1<<12 | v2<<24 | ...，再按字节小端切开 ⇒ 1024 点时正好 1536 B。
  * ★ 与 RVZ 的区别：这一档**不需要 W7 位流**，core_e5 上也能用（协议 §3.6）；
- *   压缩率是固定的 1.5 B/样本（2048 → 1536），好处是零依赖、解码是纯移位。 */
-static void frame_bin_pack12(u32 n, u8 flags)
+ *   压缩率是固定的 1.5 B/样本（2048 → 1536），好处是零依赖、解码是纯移位。
+ * ★ v3.5（W5A）：编码器改成"从哪块缓冲取数"由参数给 —— FMT 2 传 g_samp，
+ *   FMT 5（ETS 视图）传 g_ets_bin，**字节流 / CRC / ns 字段逐位同一套代码**，
+ *   所以协议 §3.6 的解码步骤（含 tools/protocol.py 的 unpack12）对 FMT 5 直接适用。 */
+static void frame_bin_pack12_src(const u16 *s, u32 n, u8 flags)
 {
     u32 i, acc = 0U, nbits = 0U;
 
     bin_begin(n, flags | SCOPE_FLAG_PACK12);
     for (i = 0U; i < n; i++) {
-        acc |= ((u32)g_samp[i] & SCOPE_ADC_MASK) << nbits;
+        acc |= ((u32)s[i] & SCOPE_ADC_MASK) << nbits;
         nbits += 12U;
         while (nbits >= 8U) {
             tx_byte_crc((u8)(acc & 0xFFU));
@@ -3293,6 +3428,11 @@ static void frame_bin_pack12(u32 n, u8 flags)
     bin_end();
     g_samples += n;
     g_frames++;
+}
+
+static void frame_bin_pack12(u32 n, u8 flags)
+{
+    frame_bin_pack12_src(g_samp, n, flags);
 }
 
 /* FMT 3：直接把 W7 软核已经算好的 RVZ-v1 压缩流当 payload 发出去（协议 §3.7）。
@@ -3359,13 +3499,13 @@ static int frame_send(int trig_only)
     b0 = g_tx_bytes_all;
 
     if (g_env_on != 0U) {
-        /* 包络帧只有 LE16 一种宽度（协议 §3.2）：FMT 2/3 在 ENV 1 下一律按 FMT 1
+        /* 包络帧只有 LE16 一种宽度（协议 §3.2）：FMT 2/3/5 在 ENV 1 下一律按 FMT 1
          * 的二进制包络发（不是 CSV），**g_fmt_eff 记 1** —— STAT 的 fmt= 会把这次
          * 回落如实报出来（判据要看的是"这一帧到底按哪档编的"，不是"请求过什么"）。 */
         env_build(g_samp, n);
         if (g_fmt != 0U) { g_fmt_eff = 1U; frame_bin_env(SCOPE_ENV_PAIRS, flags); }
         else             { g_fmt_eff = 0U; frame_csv_env(SCOPE_ENV_PAIRS); }
-    } else if ((g_fmt >= 2U) && (g_fmt != SCOPE_FMT_DEEP)) {
+    } else if ((g_fmt >= 2U) && (g_fmt != SCOPE_FMT_DEEP) && (g_fmt != SCOPE_FMT_ETS)) {
         /* v3.3（W1）：新两档。FMT 3 的**唯一**条件 = 这一帧 rvz=ok（软核压出来的流
          * 已经与 ARM 手里的 g_samp 逐点比对过）+ len 非 0 + ns 正好 1024（规格 §3.2
          * 的前提）。任一不成立就回落到 FMT 2 —— 老位流 / 软核没载 zip 镜像 / 短帧 /
@@ -3381,10 +3521,14 @@ static int frame_send(int trig_only)
             g_fmt_eff = 2U;
             frame_bin_pack12(n, flags);
         }
-    } else if ((g_fmt == 1U) || (g_fmt == SCOPE_FMT_DEEP)) {
+    } else if ((g_fmt == 1U) || (g_fmt == SCOPE_FMT_DEEP)
+               || (g_fmt == SCOPE_FMT_ETS)) {
         /* ★ v3.4（W4）：FMT 4（深存储记录）只对 `CAP` 有意义；PRE/PROD 这类"连续
          * 出帧"走到 frame_send 时按 FMT 1 的二进制 LE16 发（g_fmt_eff=1，STAT 里
-         * 看得见这次回落），**绝不**把 4 当成"更大的打包档"落进 FMT 2 分支。 */
+         * 看得见这次回落），**绝不**把 4 当成"更大的打包档"落进 FMT 2 分支。
+         * ★ v3.5（W5A）：FMT 5（ETS 放大视图）同理 —— 它只对 `CAP` 有意义
+         * （一条 CAP 做 256 个相位步），`PRE`/`PROD` 走到这里按 FMT 1 发、
+         * g_fmt_eff 记 1；`ENV 1` 的那条分支在上面，也按 FMT 1 的包络发。 */
         g_fmt_eff = 1U;
         frame_bin_samples(n, flags);
     } else {
@@ -3418,12 +3562,16 @@ static int frame_send(int trig_only)
  *   按 RTL 写；**这个差异要报给 lead**（见本条 + docs/协议_v1.md §2.5 第 15 条）。
  * ========================================================================== */
 
-/* DDS 节拍频率：fs_conv = fclk/312。fclk 用**实测值**（g_fclk_meas，与 STAT/FFT
- * 同源），老位流没有 idx42 时才退回常量 —— 这是 11-22 的老坑"拿编译期常数算 DDS"。*/
+/* DDS 节拍频率：fs_conv = fclk/period。fclk 用**实测值**（g_fclk_meas，与 STAT/FFT
+ * 同源），老位流没有 idx42 时才退回常量 —— 这是 11-22 的老坑"拿编译期常数算 DDS"。
+ * ★ v3.4（W3）：分母从编译期 312 换成运行时 g_period —— DDS 相位**每个采样节拍
+ *   推进一步**，而节拍就是 fclk/period。period=312（缺省）时逐位等于旧值 115,740；
+ *   period=104 时 DDS 的转换节拍是 3 倍，`AWG 1000` 才仍然是 1 kHz（而不是 3 kHz）。 */
 static u32 awg_fs_conv(void)
 {
     u32 fclk = (g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ;
-    u32 fs   = fclk / SCOPE_FS_DEN;
+    u32 per  = (g_period != 0U) ? g_period : SCOPE_PERIOD_DEF;
+    u32 fs   = fclk / per;
 
     return (fs != 0U) ? fs : 1U;
 }
@@ -3861,7 +4009,7 @@ struct alias {
 static const struct alias ALIASES[] = {
     { "STOP", "PROD" },     /* STOP        == PROD 0 */
     { "EDGE", "TRG"  },     /* EDGE R|F    == TRG <保持开关> R|F */
-    { "FMT",  "ENV"  },     /* FMT 0|1     == 输出档 CSV/二进制（ENV 的另一半） */
+    { "FMT",  "ENV"  },     /* FMT 0..5   == 输出档 CSV/LE16/12bit/RVZ/DEEP/ETS */
 };
 
 /* -------------------------------- 11.1 HELP ------------------------------ */
@@ -3954,7 +4102,7 @@ static char *fmt_hex8(char *p, u32 v)
  *   fclk = **实测值**（§5b 同一窗口的 idx42 差分）；只有老位流没有 idx42 时
  *          才退回 SCOPE_FCLK_HZ 兜底常量；
  *   fshw = **实测值**（§5b 的 idx40 差分）—— 不再是 SCOPE_FS_HW 那个常量；
- *   fs   = fclk/312/rate，用**同一个实测 fclk** 现算（不一半实测一半常量）；
+ *   fs   = fclk/period/rate，用**同一个实测 fclk** 现算（不一半实测一半常量）；
  *   判据：每样本拍数（Δidx42/Δidx40）与 312 偏差 >2%，或老位流下 fshw 与
  *   fclk/(312*rate) 偏差 >2%（还没测到 / 计数字段不可信）⇒ 追加 fsbad=1。
  * env/fmt 是本固件自己的档位（"全部状态"的一部分，S4 按名字取即可），位置不变。
@@ -4224,13 +4372,15 @@ static int fn_ns(int argc, char **argv)
     uart_nl();
     return 0;
 }/* -------------------------------- 11.5 ENV / FMT ------------------------- */
-/* FMT <0..3> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
+/* FMT <0..5> / ENV <0..1>：同一个处理函数（FMT 是 ENV 的**别名**，命令表里不动，
  * 仍是 21 条 + 3 别名 —— 见 docs/协议_v1.md §2.4）。
  * ★ v3.3（W1）：FMT 的参数域从 0|1 扩到 0..3，**0/1 的语义一个字都没变**：
  *     0 = CSV 档          1 = 二进制 LE16（老档，逐点 2 B）
  *     2 = 二进制 12 bit 打包（1.5 B/样本，无依赖，老位流也能用）
  *     3 = RVZ-v1 压缩流（需要 W7 位流 + 本帧 rvz=ok；否则自动回落 2）
- *   ENV 仍然只收 0|1（"包络"是正交开关，不是格式档；ENV 1 时 FMT 2/3 按 FMT 1
+ * ★ v3.4（W4）：4 = 深存储记录；★ v3.5（W5A）：5 = ETS 放大视图 —— 4/5 都只对
+ *   `CAP` 有意义，`PRE`/`PROD`/`ENV 1` 下一律回落 FMT 1（见 frame_send）。
+ *   ENV 仍然只收 0|1（"包络"是正交开关，不是格式档；ENV 1 时 FMT 2/3/5 按 FMT 1
  *   的二进制包络发，见 frame_send 的注释）。
  * ★ g_fmt 是**请求**，g_fmt_eff 是**实际发出**的那一档（STAT 的 fmt= 打 eff：
  *   回落要在 STAT 里看得见 —— 这是 W1 任务书的要求）。 */
@@ -4241,12 +4391,12 @@ static int fn_env(int argc, char **argv)
 
     vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 1U;
     if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > vmax)) {
-        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..4)" : "bad_arg (ENV 0|1)");
+        err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..5)" : "bad_arg (ENV 0|1)");
         return ERR_BAD_ARG;
     }
 
     if (is_fmt != 0) {
-        g_fmt     = v;                 /* 请求档（0=CSV 1=LE16 2=12bit 3=RVZ） */
+        g_fmt     = v;                 /* 请求档（0=CSV 1=LE16 2=12bit 3=RVZ 4=DEEP 5=ETS） */
         g_fmt_eff = v;                 /* 还没发帧时先如实显示请求档 */
         ok_begin();
         uart_puts("FMT ");
@@ -4788,6 +4938,158 @@ static int deep_capture(void)
     return 0;
 }
 
+/* =============================================================================
+ * 11.7c ★ v3.5（W5A）：`FMT 5` + `CAP` = ETS 放大视图（256 相位步 × 4 个采样间隔）
+ * -----------------------------------------------------------------------------
+ * 要解决的事：116,425 Sa/s 的一帧（1024 点 = 8.8 ms）里，29,106 Hz 的自产信号
+ * **只有 4 个点/周期** —— 屏幕上就是个四边形，看不出波形。ETS（等效时间采样）
+ * 用"同一个波形、换个起点再采一帧"把它拼细：DDS 的相位偏置 idx71 不动频率、
+ * 只平移查表相位（RTL 半边，sim/tb_ets_phase.sv 17 项已证"2^32/4 ⇒ 精确平移
+ * 64/256 个样本"），所以
+ *     for k in 0..255:  写 idx71 = k·2^32/256（= k/256 个周期）→ 取一帧
+ * 之后第 k 帧的前 4 个样本就是"时刻 i + k/256"（i = 0..3）那一批采样点。
+ * 按 bin = i×256 + k 铺开，就得到 **1024 点、覆盖 4 个采样间隔、分辨率 1/256
+ * 个采样间隔** 的视图。4 个间隔 = 1 个完整周期（29,106 / 116,425 = 4.0 样本/周期）
+ * ⇒ 1024 点的视图里正好看到一整个周期。
+ *
+ * 与 `FMT 4` 完全平行的三条约定：
+ *   · 只对 `CAP` 有意义；`PRE`/`PROD`/`ENV 1` 一律回落 `FMT 1`（STAT fmt= 看得见）；
+ *   · 老位流没有 idx71 ⇒ 写一个非零相位再读回来对不上 ⇒ `501 not_impl`，不假装做过；
+ *   · 帧体 = **FMT 2 的 12 bit 打包**（1024 点 → 1536 B）+ flags.bit5(ETS)，见协议 §3.8。
+ *
+ * 看门狗：256 × (8.8 ms 采集 + 开销) ≈ 2.3 s，**超过 2 s 的看门狗超时**，所以
+ * 每个相位步喂一次狗（与 deep_capture 的回读循环同一个写法：wdt_feed()）。
+ * 喂不了才降相位 —— 本实现能喂，所以 phases 恒为 256，回包里打的就是实测值。
+ *
+ * ★★ 上板前必须知道的一条（本版**没有**解决，host 也测不出来）★★
+ *   网格能拼起来的前提是"每一帧的**起点**落在固定的采样节拍网格上"：相位偏置只
+ *   补 k/256 个周期，帧与帧之间起点相差的整数个采样间隔（≈ 1/4 周期/个）它补不了。
+ *   而 frame_grab() 每帧都会 fifo_flush_stale() 丢掉"帧间开销期间攒下的样本"，
+ *   丢掉的个数（0..几个）只要不是常量，就会给每个 bin 叠加一个 ±1/4 周期的相位
+ *   跳动 ⇒ 重建被抹平（`# ETS` 里表现为 rms 变大、period_bins 抖动/为 0）。
+ *   host 假模型按设计前提出数（`v_k[i] = w(i + k/256)`，起点天然对齐），所以
+ *   host 全绿**不代表**上板也绿。上板判据就看 `rms`/`period_bins` 稳不稳：
+ *   若真被抹平，下一步是把扫描改成"只在开头 flush 一次、之后每帧严格排空 1024 点"
+ *   （改 frame_grab 的 flush 条件，是**一次单独的设计决定**，本版没做）。
+ *   这一条与"ETS 只对 AWG 自产信号成立"是两件事：前者是网格对齐，后者是信号来源。
+ *
+ * 收尾：`# ETS phases=256 span=4 samples period_bins=<n> rms=<m> zero=<z> awg=<0|1>`
+ *   phases      实际扫过的相位步数（诚实报；将来若降级会变小）
+ *   span        视图覆盖的采样间隔数（4；` samples` 是它的单位后缀，不是 key=value）
+ *   period_bins 过零点估出的周期（单位 bin；0 = 数不出一个完整周期）
+ *   rms         相邻 bin 差分的均方根（12 位码值；判"重建得干不干净"）
+ *   zero        过零点数（相邻 bin 跨中点变号）
+ *   awg         重建时 DDS 是否拥有 DAC（0 ⇒ 这不是自产信号的网格，只能看个热闹）
+ * ========================================================================== */
+static u32 isqrt_u64(u64 v);       /* 定义在 §11.11 的 FFT 段；这里先声明 */
+
+static int ets_capture(void)
+{
+    u32 k, i, n, phases, t0, rms, zc, period_bins, mn, mx, mid, ok;
+    u64 sum2;
+    u8  flags = (u8)SCOPE_FLAG_ETS;
+
+    if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
+        || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
+        err_reply(ERR_HW, "hw_fail (adc regs unreadable)");
+        return ERR_HW;
+    }
+    blk_off();                        /* 一次性取帧：退出块模式 */
+
+    /* ---- 1. 探"这颗位流有没有 idx71"：写一个**非零**相位再读回来 ----
+     * 老位流上未译码的 idx 读回 0 ⇒ 一定对不上 ⇒ 501（命令没错，硬件没有）。
+     * 探完立刻回 0：ETS 的语义是"相对**当前**相位平移 k/256 个周期"，起点必须是 0
+     * （否则 256 个 bin 的网格整体偏了一个固定相位，而 period_bins 反而看不出来）。*/
+    mmio_wr(IDX_ETS_PHASE, SCOPE_ETS_STEP);
+    if (mmio_rd(IDX_ETS_PHASE) != SCOPE_ETS_STEP) {
+        mmio_wr(IDX_ETS_PHASE, 0U);
+        err_reply(ERR_NOT_IMPL, "not_impl (ETS_PHASE idx71 not decoded)");
+        return ERR_NOT_IMPL;
+    }
+    mmio_wr(IDX_ETS_PHASE, 0U);
+
+    /* ---- 2. 256 个相位步，各取一帧，只取前 4 个样本 ---- */
+    phases = SCOPE_ETS_PHASES;
+    g_ets_busy = 1U;                  /* frame_grab 据此不武装 W7 tap（省 1.6 ms/帧） */
+#ifdef SCOPE_HOST_TEST
+    host_ets_begin();                 /* 假硬件：波形随 idx71 相位平移（见 §3a） */
+#endif
+    tick_poll();
+    t0  = g_ms;
+    ok  = 1U;
+    for (k = 0U; k < phases; k++) {
+        mmio_wr(IDX_ETS_PHASE, k * SCOPE_ETS_STEP);
+        n = frame_grab(SCOPE_ETS_GRAB);
+        if (n < SCOPE_ETS_SPAN) { ok = 0U; break; }
+        for (i = 0U; i < SCOPE_ETS_SPAN; i++) {
+            g_ets_bin[(i * phases) + k] = (u16)(g_samp[i] & SCOPE_ADC_MASK);
+        }
+        wdt_feed();                   /* ★ 2.3 s 的循环必须自己喂狗（见头注释） */
+        tick_poll();                  /* g_ms 前进：超时判据与 STAT 的时间账 */
+        if (elapsed_ms(t0) > SCOPE_ETS_TIMEOUT_MS) { ok = 0U; break; }
+    }
+    g_ets_busy = 0U;
+    mmio_wr(IDX_ETS_PHASE, 0U);       /* 还原：ETS 之后与改前逐点相同（phase_off=0） */
+#ifdef SCOPE_HOST_TEST
+    host_ets_end();
+#endif
+    if (ok == 0U) {
+        err_reply(ERR_TIMEOUT, "ets_timeout (short frame / no 256 steps in 8 s)");
+        return ERR_TIMEOUT;
+    }
+
+    /* ---- 3. 重建质量：相邻 bin 差分的 RMS + 过零点 → 周期（单位 bin）----
+     * rms = floor(sqrt(Σd²/(BINS−1)))，d 是 12 位码值差（±4095 ⇒ 平方 1.7e7，
+     * 1023 项和可达 1.7e10 > 2^32 ⇒ 必须走 u64）。整条链路**没有一个浮点**：
+     * isqrt_u64 是 §11.11 的逐位整数开方（与 FFT 的 mag= 同一份）。
+     * 过零：对"中点"（min/max 的中点，不是常数 2048 —— 偏置/交流耦合骗不了它）
+     * 变号计一次；一整个周期有 2 次 ⇒ period_bins = 2×BINS/zero（四舍五入）。
+     * zero < 2（不足一个周期/平线）⇒ period_bins=0，**不猜**。 */
+    mn = 0xFFFFU;
+    mx = 0U;
+    for (i = 0U; i < SCOPE_ETS_BINS; i++) {
+        u32 v = (u32)g_ets_bin[i] & SCOPE_ADC_MASK;
+
+        if (v < mn) { mn = v; }
+        if (v > mx) { mx = v; }
+    }
+    mid  = (mn + mx) / 2U;
+    sum2 = 0ULL;
+    zc   = 0U;
+    for (i = 1U; i < SCOPE_ETS_BINS; i++) {
+        s32 a = (s32)((u32)g_ets_bin[i - 1U] & SCOPE_ADC_MASK) - (s32)mid;
+        s32 b = (s32)((u32)g_ets_bin[i] & SCOPE_ADC_MASK) - (s32)mid;
+        s32 d = b - a;
+
+        sum2 += (u64)(d * d);
+        if (((a > 0) && (b < 0)) || ((a < 0) && (b > 0))) { zc++; }
+    }
+    rms         = isqrt_u64(sum2 / (u64)(SCOPE_ETS_BINS - 1U));
+    period_bins = (zc >= 2U) ? ((2U * SCOPE_ETS_BINS + (zc / 2U)) / zc) : 0U;
+
+    /* ---- 4. 发帧：FMT 2 的 12 bit 打包（1536 B）+ flags.bit5(ETS) ---- */
+    if ((mmio_rd(IDX_ADC_ST) & ADC_ST_OVF) != 0U) { flags |= SCOPE_FLAG_OVF; }
+    g_fmt_eff = SCOPE_FMT_ETS;
+    frame_bin_pack12_src(g_ets_bin, SCOPE_ETS_BINS, flags);
+    g_seq++;
+
+    /* ---- 5. 收尾行：只追加字段，PC 侧按名字取 ---- */
+    uart_puts("# ETS phases=");
+    uart_put_u32(phases);
+    uart_puts(" span=");
+    uart_put_u32(SCOPE_ETS_SPAN);
+    uart_puts(" samples period_bins=");
+    uart_put_u32(period_bins);
+    uart_puts(" rms=");
+    uart_put_u32(rms);
+    uart_puts(" zero=");
+    uart_put_u32(zc);
+    uart_puts(" awg=");
+    uart_put_u32((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) ? 1U : 0U);
+    uart_nl();
+    return 0;
+}
+
 static int fn_cap(int argc, char **argv)
 {
     int rc;
@@ -4799,6 +5101,13 @@ static int fn_cap(int argc, char **argv)
      * 其它档位仍是原来的一帧 frame_send（逐字节不变）。 */
     if (g_fmt == SCOPE_FMT_DEEP) {
         return deep_capture();
+    }
+    /* ★ v3.5（W5A）：FMT 5 是"ETS 放大视图" —— 一条 CAP 做 256 次相位步进采集，
+     * 回包里先 1536 B 的 12 bit 打包帧，再一行 `# ETS ...`。
+     * ★ `ENV 1` 时**不做** ETS，交回 frame_send 走 FMT 1 的包络帧（与 FMT 2/3/4
+     *   的回落规则一致）：包络只有 LE16 一种宽度，没有"包络版的 ETS 视图"。 */
+    if ((g_fmt == SCOPE_FMT_ETS) && (g_env_on == 0U)) {
+        return ets_capture();
     }
     rc = frame_send(0);
     if (rc < 0) {
@@ -6877,11 +7186,13 @@ static int hcheck(const char *what, int cond)
     return 1;
 }
 
-/* 从 g_out（最近一条回复）里取 `key` 后面的十进制数：`key` 必须带前导空格，
- * 这样 " cnt=" 不会误匹配 " cnt64l="（v2 的 STAT 尾字段就靠这个区分）。 */
-static int hfield(const char *key, u32 *out)
+/* 从 `hay` 里取 `key` 后面的十进制数（hfield 的通用版：调用者给缓冲）。
+ * ★ 为什么要这一版：`FMT 4`/`FMT 5` 的回包里**前面是二进制帧**，payload 里必然
+ *   有 0x00 ⇒ strstr(g_out, …) 在第一个 0x00 就停了，收尾行的字段一个也取不到。
+ *   所以先用 hline_after() 把收尾行**拷成一段纯文本**，再用这个函数解析。 */
+static int hfield_in(const char *hay, const char *key, u32 *out)
 {
-    const char *p = strstr(g_out, key);
+    const char *p = strstr(hay, key);
     u32 v = 0U;
     int n = 0;
 
@@ -6898,6 +7209,13 @@ static int hfield(const char *key, u32 *out)
     return 0;
 }
 
+/* 从 g_out（最近一条回复）里取 `key` 后面的十进制数：`key` 必须带前导空格，
+ * 这样 " cnt=" 不会误匹配 " cnt64l="（v2 的 STAT 尾字段就靠这个区分）。 */
+static int hfield(const char *key, u32 *out)
+{
+    return hfield_in(g_out, key, out);
+}
+
 /* 在**整段** g_out[0..g_out_len) 里找一段文本。
  * ★ 为什么不能用 strstr：`FMT 4` 的回复里前面是二进制帧，payload 里必然有 0x00，
  *   strstr 会在第一个 0x00 停住 —— 收尾那行 `# DEEP ...` 就永远找不到。
@@ -6910,6 +7228,28 @@ static int hout_has(const char *needle)
     if ((n == 0U) || (g_out_len < n)) { return 0; }
     for (i = 0U; (i + n) <= g_out_len; i++) {
         if (memcmp(&g_out[i], needle, n) == 0) { return 1; }
+    }
+    return 0;
+}
+
+/* 把 g_out 里 `needle` 起到行尾的那一段**拷成纯文本**（dst 以 NUL 结尾）。
+ * 返回 1 = 找到了。为什么需要它：收尾行在二进制 payload **之后**，而 payload 里
+ * 必然有 0x00 ⇒ strstr(g_out, …) 到那儿就停了（FMT 4 的 `# DEEP` 已经付过一次账）。
+ * 拷出来之后就能用 hfield_in() 按名字取字段了。 */
+static int hline_after(const char *needle, char *dst, u32 cap)
+{
+    u32 n = (u32)strlen(needle);
+    u32 i, j;
+
+    if ((n == 0U) || (cap < 2U) || (g_out_len < n)) { return 0; }
+    for (i = 0U; (i + n) <= g_out_len; i++) {
+        if (memcmp(&g_out[i], needle, n) != 0) { continue; }
+        for (j = 0U; ((i + j) < g_out_len) && ((j + 1U) < cap); j++) {
+            dst[j] = g_out[i + j];
+            if (dst[j] == '\n') { j++; break; }
+        }
+        dst[j] = '\0';
+        return 1;
     }
     return 0;
 }
@@ -7132,7 +7472,7 @@ int main(void)
      *   ② flags.bit3(PACK12)=1、bit4(RVZ)=0、ns 字段仍是 1024（不是字节数）；
      *   ③ payload 按 LSB-first 解回来逐点等于刚发出去的 g_samp；
      *   ④ CRC16 仍覆盖 ver..payload 末尾（帧尾两字节自洽）。
-     * 另外两条钉参数域：FMT 5 / ENV 2 都必须 400（FMT 扩到 0..4，ENV 仍 0|1）。
+     * 另外两条钉参数域：FMT 6 / ENV 2 都必须 400（FMT 扩到 0..5，ENV 仍 0|1）。
      * ====================================================================== */
     hsend("NS 1024");
     hsend("ENV 0");
@@ -7175,8 +7515,8 @@ int main(void)
         bad += hcheck("W1 STAT fmt= reports the format actually sent (2)",
                       hfield(" fmt=", &fv) == 0 && fv == 2U);
     }
-    hsend("FMT 5");
-    bad += hcheck("W1 FMT 5 rejected (domain is 0..4)", g_last_rc == (u32)ERR_BAD_ARG);
+    hsend("FMT 6");
+    bad += hcheck("W1 FMT 6 rejected (domain is 0..5)", g_last_rc == (u32)ERR_BAD_ARG);
     hsend("ENV 2");
     bad += hcheck("W1 ENV 2 still rejected (domain stays 0|1)",
                   g_last_rc == (u32)ERR_BAD_ARG);
@@ -9000,7 +9340,7 @@ int main(void)
      * v3.4（W4）：`FMT 4` + `CAP` = 深存储记录（idx65..70）
      * 假 deep_mem 见 §3a：arm 锁存 pre/post、force 立刻 done、回读图案
      * ((addr*7)&0xFFF)<<4。锁四件事：
-     *   ① FMT 域扩到 0..4（FMT 5 仍 400），FMT 4 被接受；
+     *   ① FMT 域扩到 0..4（FMT 5 在 W5A 里单独验，FMT 6 仍 400），FMT 4 被接受；
      *   ② `PRE 2` ⇒ pre=2048、post=1024 ⇒ n=3072 = **3 帧**，逐帧 2061 B（FMT 1 帧型）；
      *   ③ 帧体逐点等于 idx68/69 的回读值（证明走的是深存储通道，不是 g_samp 残留）；
      *   ④ 收尾行 `# DEEP n=3072 frames=3`；老位流（无 W4 寄存器面）⇒ 501。
@@ -9015,8 +9355,8 @@ int main(void)
         hsend("FMT 4");
         bad += hcheck("W4 FMT 4 accepted (deep record mode)",
                       (g_last_rc == 0U) && (strstr(g_out, "# OK FMT 4") != NULL));
-        hsend("FMT 5");
-        bad += hcheck("W4 FMT 5 rejected (FMT domain 0..4)",
+        hsend("FMT 6");
+        bad += hcheck("W4 FMT 6 rejected (FMT domain 0..5)",
                       g_last_rc == (u32)ERR_BAD_ARG);
         host_fifo_fill(1024U);
         hsend("PRE 2");
@@ -9057,6 +9397,149 @@ int main(void)
         g_host_deep_present = 1U;
         hsend("FMT 1");                  /* 还原，后面的 housekeeping 用 */
         hsend("PRE 1");
+    }
+
+    /* =========================================================================
+     * v3.5（W5A）：`FMT 5` + `CAP` = ETS 放大视图（256 相位步 × 4 个采样间隔）
+     * 假硬件见 §3a：idx71 是**简单影子**（写什么读什么，全 32 位不钳位），
+     * ETS 扫描期间 host_frame_arm() 按 idx71 的高 8 位（= k）把"当前输入波形"
+     * 重写成 w(i + k/256)（w = 周期 4 个采样间隔的 12 位余弦，见 host_ets_wave）。
+     * 判据（任务书的 ①②③④ 全在，另加三条硬锁）：
+     *   ① `CAP` 发 1536 B 的 12 bit 打包 payload + 收尾 `# ETS phases=..` 行；
+     *      flags = PACK12|ETS、ns 字段仍是 1024；逐 bin 解回来 == 固件的重建缓冲
+     *      == 假模型的等效时间波形（三方对齐）；
+     *   ② 重建视图的相邻差分 RMS < 原始帧的（256× 细分真的更细：实测 8 vs 1899）；
+     *   ③ `ENV 1` 回落 FMT 1（525 B 包络帧、无 PACK12/ETS 位、STAT fmt=1）；
+     *      `PRE 1` 也回落 FMT 1（2061 B LE16 帧、STAT fmt=1）；
+     *   ④ `FMT 6` → 400（域是 0..5；这一条在 W1/W4 两段各钉过一次）；
+     *   ⑤ 256 个相位步 k<<24 **全到**（假硬件记 bitmask），扫完 idx71 必须回 0；
+     *   ⑥ 扫描期间**不武装 W7 tap**（假软核一次都没发布 ⇒ pub_cnt 不涨）；
+     *   ⑦ 老位流（idx71 读回恒 0）⇒ 501 not_impl，不发垃圾帧。
+     * ====================================================================== */
+    {
+        u32 fv = 0U, ph = 0U, per = 0U, rms = 0U, zero = 0U, i, okpay = 1U;
+        u64 raw2 = 0ULL;
+        u32 raw_rms, pub0, wr0, z;
+        const u32 pay_bytes = (SCOPE_ETS_BINS * 12U) / 8U;   /* 1536 */
+        const u32 frame_bytes = SCOPE_PKT_OVERHEAD + pay_bytes;   /* 1549 */
+        char ets[128];
+        u8  f5 = 0U;
+
+        hsend("TRG 0");
+        hsend("NS 1024");
+        hsend("ENV 0");
+        /* AWG 29106 Hz = fs/4 ⇒ 4.0 样本/周期，正是 ETS 要放大的那档。
+         * 它只影响回包里的 awg=<0|1>（重建时 DDS 有没有拥有 DAC），不影响扫描。 */
+        hsend("AWG 29106 200 128 0");
+
+        hsend("FMT 5");
+        bad += hcheck("W5A FMT 5 accepted (ETS magnified view)",
+                      (g_last_rc == 0U) && (strstr(g_out, "# OK FMT 5") != NULL));
+
+        for (z = 0U; z < SCOPE_ETS_PHASES; z++) { g_host_ets_seen[z] = 0U; }
+        g_host_ets_seen_cnt = 0U;
+        host_fifo_fill(1024U);
+        wr0  = g_host_ets_wr;
+        pub0 = g_host_pub_cnt;
+        hsend("CAP");
+        f5 = (u8)g_out[10];
+        /* 收尾行在 1536 B 二进制 payload 之后 ⇒ 必须拷出来再按名字取（见 hline_after） */
+        ets[0] = '\0';
+        bad += hcheck("W5A CAP+FMT5: 1536 B payload + '# ETS phases=256 span=4' trailer",
+                      (g_tx_bytes > frame_bytes)
+                      && (g_tx_bytes < (frame_bytes + 128U))
+                      && (hline_after("# ETS phases=", ets, (u32)sizeof ets) != 0)
+                      && (strstr(ets, "# ETS phases=256 span=4 samples") != NULL));
+        bad += hcheck("W5A FMT5 flags: PACK12|ETS set, ENV/RVZ clear, ns field 1024",
+                      ((f5 & SCOPE_FLAG_PACK12) != 0U)
+                      && ((f5 & SCOPE_FLAG_ETS) != 0U)
+                      && ((f5 & SCOPE_FLAG_ENV) == 0U)
+                      && ((f5 & SCOPE_FLAG_RVZ) == 0U)
+                      && ((((u32)(u8)g_out[7]) | ((u32)(u8)g_out[8] << 8))
+                          == SCOPE_ETS_BINS));
+        /* 逐 bin 解回 payload（LSB-first 12 bit，与 FMT 2 同一套解包）：三方对齐 */
+        for (i = 0U; (i < SCOPE_ETS_BINS) && (okpay != 0U); i++) {
+            u32 kk, rr = 0U;
+
+            for (kk = 0U; kk < 12U; kk++) {
+                u32 bp = (i * 12U) + kk;
+
+                if ((((u32)(u8)g_out[11U + (bp >> 3)]) >> (bp & 7U)) & 1U) {
+                    rr |= (1U << kk);
+                }
+            }
+            if ((u16)rr != g_ets_bin[i]) { okpay = 0U; }
+            if (rr != host_ets_wave(i))  { okpay = 0U; }
+        }
+        bad += hcheck("W5A payload == g_ets_bin == w(j) (1024 bins, 1/256 interval step)",
+                      okpay != 0U);
+        bad += hcheck("W5A trailer fields: phases=256 span=4 samples",
+                      (hfield_in(ets, " phases=", &ph) == 0) && (ph == SCOPE_ETS_PHASES)
+                      && (hfield_in(ets, " span=", &ph) == 0)
+                      && (ph == (SCOPE_ETS_SPAN * 1U)));
+        bad += hcheck("W5A trailer fields: period_bins=1024 zero=2 (one whole period)",
+                      (hfield_in(ets, " period_bins=", &per) == 0) && (per == 1024U)
+                      && (hfield_in(ets, " zero=", &zero) == 0) && (zero == 2U));
+        /* ② 判据：同一波形按 **1 个采样间隔**直采的相邻差分 RMS。
+         * 注意这就是"原始帧"本身：k=0 那一帧假硬件给的是 v[i] = w(i + 0/256) = w(i)，
+         * 也就是 ADC 一帧里的 1024 个样本 —— 所以这条比的正是"重建视图 vs 原始帧"。
+         * 期望：重建 ≈ 8 码、原始 ≈ 1899 码 ⇒ 约 256× 更细。 */
+        for (i = 1U; i < SCOPE_ETS_BINS; i++) {
+            s32 d = (s32)host_ets_wave(i * SCOPE_ETS_PHASES)
+                  - (s32)host_ets_wave((i - 1U) * SCOPE_ETS_PHASES);
+
+            raw2 += (u64)(d * d);
+        }
+        raw_rms = isqrt_u64(raw2 / (u64)(SCOPE_ETS_BINS - 1U));
+        bad += hcheck("W5A trailer rms << raw-frame rms (reconstruction is 256x finer)",
+                      (hfield_in(ets, " rms=", &rms) == 0)
+                      && (rms >= 1U) && (rms <= 20U)
+                      && (raw_rms > 1000U) && ((rms * 50U) < raw_rms));
+        bad += hcheck("W5A all 256 phase steps k<<24 walked (no hole in the grid)",
+                      (g_host_ets_seen_cnt == SCOPE_ETS_PHASES)
+                      && ((g_host_ets_wr - wr0) >= (SCOPE_ETS_PHASES + 2U)));
+        bad += hcheck("W5A idx71 restored to 0 after the scan (phase_off=0)",
+                      g_host_ets_phase == 0U);
+        bad += hcheck("W5A ETS scan does not arm the W7 tap (no softcore publish)",
+                      g_host_pub_cnt == pub0);
+        hsend("STAT");
+        bad += hcheck("W5A STAT fmt=5 after a real ETS frame",
+                      (hfield(" fmt=", &fv) == 0) && (fv == 5U));
+
+        /* ---- ③ FMT 5 在 ENV 1 / PRE 下回落 FMT 1（与 FMT 4 一样）---- */
+        hsend("ENV 1");
+        hsend("FMT 5");
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        bad += hcheck("W5A FMT5+ENV1 falls back to the FMT1 envelope (525 B, no ETS bits)",
+                      (g_tx_bytes == (SCOPE_PKT_OVERHEAD + 512U))
+                      && (((u8)g_out[10]
+                           & (u8)(SCOPE_FLAG_PACK12 | SCOPE_FLAG_ETS)) == 0U));
+        hsend("STAT");
+        bad += hcheck("W5A STAT fmt=1 after the FMT5+ENV1 fallback",
+                      (hfield(" fmt=", &fv) == 0) && (fv == 1U));
+
+        hsend("ENV 0");
+        hsend("FMT 5");
+        host_fifo_fill(1024U);
+        hsend("PRE 1");
+        bad += hcheck("W5A FMT5+PRE falls back to a FMT1 LE16 frame (2061 B)",
+                      (g_tx_bytes == (SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U)))
+                      && (((u8)g_out[10]
+                           & (u8)(SCOPE_FLAG_PACK12 | SCOPE_FLAG_ETS)) == 0U));
+        hsend("STAT");
+        bad += hcheck("W5A STAT fmt=1 after the FMT5->FMT1 fallback on PRE",
+                      (hfield(" fmt=", &fv) == 0) && (fv == 1U));
+
+        /* ---- ⑦ 老位流：idx71 没译码（读回恒 0）⇒ 501，不假装扫过 ---- */
+        g_host_ets_present = 0U;
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        bad += hcheck("W5A CAP+FMT5 without idx71 -> 501 not_impl",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("ETS_PHASE") != 0));
+        g_host_ets_present = 1U;
+        hsend("FMT 1");                  /* 还原，后面的 housekeeping 用 */
     }
 
     housekeeping();

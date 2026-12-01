@@ -201,6 +201,16 @@ typedef signed long long   s64;
 #define IDX_DEEP_DATA     69
 #define IDX_DEEP_ST       70
 
+/* ---- W5A（2026-12-01）：第二页 idx71 ETS_PHASE（docs/寄存器表_v1.md §13）-----
+ *   71 ETS_PHASE  RW  [31:0] 相位偏置，**原样存、原样读回**（不钳位、无动作位）
+ * ★ 只改 `awg_dds` 的**查表相位**（`ph_out = ph + phase_off`）：
+ *   不改频率、不改 valid/code 的更新时刻；运行中写 ⇒ 输出相位跳变（这正是 ETS 要的）。
+ * `2^32/256` = `0x0100_0000` 正好是 1/256 个周期 ⇒ 256 步拼成一张等效时间网格。
+ * ★ 复位值 0 ⇒ 与加这个寄存器之前**逐点相同**；固件用完必须写回 0（见 ets_capture）。
+ * ★ 老位流（rec_mmio 没译码 71）读回 0 ⇒ 固件写一个非零相位再读回来自证，
+ *   对不上就回 501，**不假装**做过（与 FMT 4 的 DEEP_PRE/POST 探针同一套纪律）。 */
+#define IDX_ETS_PHASE     71
+
 /* v3.4（W3）：SAMPLE_PERIOD 的两个已标定取值（docs §11.2）。
  *   312 = 4(DCLK→ADCCLK) × 3(序列通道) × 26(ADCCLK/conv) ⇒ fs = fclk/312
  *   104 = 4 × 1 × 26                                  ⇒ fs = fclk/104（3×）
@@ -637,11 +647,13 @@ typedef signed long long   s64;
  *     payload | crc16(2, LE)
  *     crc16 = CCITT-FALSE，init 0xFFFF，poly 0x1021，覆盖 ver..payload 末尾
  *
- *   payload 的长度由 flags 的**帧型位**唯一决定（v3.3 起有三档，宏见下面）：
+ *   payload 的长度由 flags 的**帧型位**唯一决定（v3.3 起有三档，v3.5 起四档）：
  *     bit0=0 且 bit3=0 且 bit4=0：payload = ns*2 字节（ns 个 LE16；FMT 1）
  *     bit0=1（包络）             ：payload = ns*2 字节（ns 个 LE16，交错 MIN/MAX）
- *     bit3=1（PACK12，FMT 2）    ：payload = ceil(12*ns/8) 字节，12 bit LSB-first
+ *     bit3=1（PACK12，FMT 2/5）  ：payload = ceil(12*ns/8) 字节，12 bit LSB-first
  *     bit4=1（RVZ，FMT 3）       ：payload = 4*len 字节（RVZ-v1 流，长度自带）
+ *     bit5=1（ETS，只配 FMT 5）  ：**不是**长度位，是"来源位"—— 它必须与 bit3 同时
+ *                                  出现（payload 仍是 12 bit 打包），单独出现就是坏帧。
  *
  *   ★★ ENV（包络）帧到底发多少：SPEC §4 有**两个数字互相矛盾** ★★
  *     "256 对 MIN/MAX（512 字节）"：12 位采样下 256 对 = 512 个 u16 = 1024 字节。
@@ -669,14 +681,46 @@ typedef signed long long   s64;
  *     bit3 PACK12 = payload 是 12 bit 打包（FMT 2，1.5 B/样本，无压缩）
  *     bit4 RVZ    = payload 是 W7 的 RVZ-v1 压缩流（FMT 3，4*len 字节）
  *   两者都不与 bit0(ENV) 同时出现：包络帧永远走 LE16 那条老路（FMT 1 语义）。 */
-#define SCOPE_FLAG_PACK12 0x08U     /* bit3 12 bit 打包（FMT 2） */
+#define SCOPE_FLAG_PACK12 0x08U     /* bit3 12 bit 打包（FMT 2 / FMT 5 的 payload） */
 #define SCOPE_FLAG_RVZ    0x10U     /* bit4 RVZ-v1 压缩流（FMT 3） */
+/* ★ v3.5（W5A）：bit5 = ETS **来源位**（不是新的 payload 编码）。
+ * 为什么不能只置 bit5：§3.5 的长度规则是"bit3 ⇒ ceil(12*ns/8)"，只置 bit5 会让
+ *   解码器按 bit0=0/bit3=0 算出 ns*2 = 2048 B，而实际只有 1536 B ⇒ 整帧被当成
+ *   坏帧丢掉（或者更糟：把 CRC 位置算错）。所以 FMT 5 的帧**同时**置 bit3 与 bit5：
+ *     bit3 决定长度与解码方式（12 bit LSB-first，与 FMT 2 逐字节同一套），
+ *     bit5 只回答"这 1024 个值是不是相位扫描重建出来的等效时间视图"。
+ *   好处：老的 PC 解码器（tools/protocol.py 的 decode_frame，只认 bit0/3/4）
+ *   拿到 bit5 会忽略它、按 PACK12 正常解出 1024 个值 —— 一个字节都不用改。
+ * 互斥：bit5 不许与 bit0（ENV）、bit4（RVZ）同时出现；bit5=1 而 bit3=0 是坏帧。 */
+#define SCOPE_FLAG_ETS    0x20U     /* bit5 ETS 重建视图（FMT 5，只与 bit3 同现） */
 
 /* FMT 的合法档位：0=CSV，1=二进制 LE16（老档），2=二进制 12 bit 打包，3=RVZ 压缩，
  * 4=深存储记录（v3.4 / W4：只对 `CAP` 有意义 —— 它把 idx65..70 的 131072 点环形
- * 记录按 1024 点一帧连续发出来，帧体仍是 FMT 1 的二进制 LE16）。 */
-#define SCOPE_FMT_MAX     4U
+ * 记录按 1024 点一帧连续发出来，帧体仍是 FMT 1 的二进制 LE16），
+ * 5=ETS 放大视图（v3.5 / W5A：只对 `CAP` 有意义 —— 256 个相位步各取一帧、
+ * 交错重建 1024 点 × 4 个采样间隔，见 docs/协议_v1.md §3.8）。 */
+#define SCOPE_FMT_MAX     5U
 #define SCOPE_FMT_DEEP    4U
+#define SCOPE_FMT_ETS     5U
+
+/* ---- W5A：ETS 放大视图的规模（全部是"契约数字"，不是实现细节）---------------
+ *   SCOPE_ETS_PHASES  相位步数（每步 1/256 周期 = 2^32/256）
+ *   SCOPE_ETS_SPAN    视图覆盖的**采样间隔数**（= 4）
+ *   SCOPE_ETS_BINS    输出点数 = PHASES × SPAN = 1024
+ *   为什么 SPAN 是 4：fs = 116,425 Sa/s、AWG 最高档 29,106 Hz ⇒ **4.0 样本/周期**
+ *   ⇒ 一个周期正好 = 4 个采样间隔 ⇒ 1024 bin 的视图里能看到一整个周期，
+ *   分辨率 = 1/256 采样间隔（等效 29.8 MSa/s）。
+ *   GRAB = 每一帧真正要取的原始点数（一个采样间隔的 256 个相位 bin 只用其中
+ *   前 SPAN 个样本 ⇒ 取 SPAN 个就够；但 frame_grab 的语义/短帧判据按一帧走，
+ *   取 SCOPE_ETS_GRAB=1024 与其它命令一致，且不依赖 NS 的当前值）。 */
+#define SCOPE_ETS_PHASES  256U
+#define SCOPE_ETS_SPAN    4U
+#define SCOPE_ETS_BINS    (SCOPE_ETS_PHASES * SCOPE_ETS_SPAN)   /* 1024 */
+#define SCOPE_ETS_STEP    0x01000000UL        /* 2^32 / 256 = 1/256 周期 */
+#define SCOPE_ETS_GRAB    SCOPE_NS_MAX        /* 每步取一帧 = 1024 点 */
+/* 整条扫描的时间预算：256 × (8.8 ms 采集 + 开销) ≈ 2.3 s；给 8 s 上限只是为了
+ * "坏位流不挂死"（每个相位步喂一次狗，正常路径远不会碰到这个上限）。 */
+#define SCOPE_ETS_TIMEOUT_MS 8000U
 
 /* CRC16/CCITT-FALSE 参数（不要改成反射版，PC 侧按这个校） */
 #define SCOPE_CRC_INIT    0xFFFFU
