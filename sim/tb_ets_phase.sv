@@ -30,6 +30,16 @@
  *      300 点逐点等于"相位减 1"的期望值、每拍 valid=1、全程无 X/Z，并且 ph=0
  *      那一拍取到的是表的**最后一格**（32 位借位回绕，不是越界）。
  *
+ *   ★ W5A 第二步（2026-12-01）：`awg_dds` 的查表加了**线性插值**，所以本台的参考模型同步，
+ *     期望值 = BASE[p] + ((BASE[p+1]-BASE[p])·frac) >>> 24（frac = ph_out[23:0]）：
+ *       · 1b（非整格步长 0x1234_5678）与 5（off=-1 ⇒ frac=0xFFFFFF）的 frac ≠ 0，
+ *         期望值必须走插值（1b 以前是"查表值"，现在差 1 个码以内、且逐位可算）；
+ *       · 整格步长（INC_1 / OFF_Q / k·2^32/8）的 frac **恒为 0** ⇒ 期望值与插值前
+ *         逐位相同。若这些组红了，是插值实现错了，**不许**去改期望值迁就；
+ *       · 新增第 6 条专门抓插值本身：亚格扫描逐位等于参考、相邻差 ≤1 码、端点对、
+ *         以及锯齿在 p=255 的 `p+1` 必须**回绕到 0**（不是钳位）。
+ *     参考数据一律来自本文件写死的 `BASE[]`，**不是**复用 RTL 的函数。
+ *
  * 观察方式：`dut.ph` 用**层次引用**直接看（这是 tb，不是 RTL）；`code`/`valid`
  * 一律走端口，在 negedge 采样（RTL 在 posedge 之后更新，code 与 valid 同拍）。
  *
@@ -136,13 +146,15 @@ module tb_ets_phase;
     logic   finished;                   // 主流程跑完（给总看门狗用）
     integer i, k, g, kk, s;
     integer nbad, nbad2, ncross, last_x, nfound, found, p0;
-    bit     ok;
+    integer pt, fi, nb_cont;            // W5A 第 6 条：亚格扫描
+    bit     ok, ok_start, ok_end, have_last;
 
-    logic [ 7:0] c, e8, prev, c0;
+    logic [ 7:0] c, e8, prev, c0, clast;
     logic        v;
     logic [31:0] acc;                   // tb 自己的相位累加器（与 DUT 无关地对拍）
     logic [31:0] ph2;
     logic [31:0] off_t;
+    logic [23:0] frac_t;                // 亚格相位（ph_out[23:0]）
     logic [ 7:0] oq   [0:255];          // 用例 2 抓到的 256 个输出（用来反推平移量）
     logic [ 7:0] vals [0:7];            // 用例 3 的 8 个相位步输出
 
@@ -178,6 +190,32 @@ module tb_ets_phase;
             if      (s32 < 0)   ref_amp = 8'd0;
             else if (s32 > 255) ref_amp = 8'd255;
             else                ref_amp = s32[7:0];
+        end
+    endfunction
+
+    /* -------------------------------------------------------------------------
+     * W5A 参考插值 —— **与 RTL 同一公式，但数据来自本文件自己的 BASE[]**
+     *   期望 = BASE[p] + ((BASE[p+1] - BASE[p]) · frac) >>> 24
+     *   ★ 这里绝不复用 RTL 的 shape_raw / sine_u：BASE[] 是上面写死的数值抄本，
+     *     RTL 的表或插值若被改动/改错，只有这份独立数据能发现（"自己等于自己"
+     *     不构成证明）。
+     *   ★ 乘积必须 64 位：|Δ| ≤ 255、frac < 2^24 ⇒ 255·2^24 = 4,278,190,080 >
+     *     2^31-1，用 `integer`（32 位）会溢出翻号 —— RTL 里对应的是
+     *     `logic signed [39:0] prod`，同一个坑。
+     *   ★ `>>>` 是算术右移（= 向下取整）；负的 Δ 若用 `>>` 会截成 0 或错 1 码。
+     * ---------------------------------------------------------------------- */
+    function automatic int ref_lerp(input int q0, input int q1, input int frac);
+        longint prod;
+        begin
+            prod = (longint'(q1) - longint'(q0)) * longint'(frac);
+            ref_lerp = q0 + int'(prod >>> 24);
+        end
+    endfunction
+
+    /* p / p+1 都按 256 取模：RTL 的 `p + 8'd1` 在 255 之后自然回绕到 0。 */
+    function automatic int ref_interp(input int p, input int frac);
+        begin
+            ref_interp = ref_lerp(int'(BASE[p & 255]), int'(BASE[(p + 1) & 255]), frac);
         end
     endfunction
 
@@ -254,14 +292,15 @@ module tb_ets_phase;
         acc = 32'd0; nbad = 0; ok = 1'b1;
         for (i = 0; i < 320; i = i + 1) begin
             tick_get(c, v);
-            e8 = BASE[acc[31:24]];
+            /* W5A：步长不是整格 ⇒ frac = acc[23:0] ≠ 0，期望值走插值参考 */
+            e8 = ref_interp(acc[31:24], acc[23:0]);
             if ((c !== e8) || (v !== 1'b1)) begin
                 ok = 1'b0; nbad = nbad + 1;
-                if (nbad <= 3) $display("       [i=%0d] code=%0d，基线=%0d，valid=%0d", i, c, e8, v);
+                if (nbad <= 3) $display("       [i=%0d] code=%0d，插值基线=%0d，valid=%0d", i, c, e8, v);
             end
             acc = acc + tuning;
         end
-        check($sformatf("1b) off=0 / 非整格步长(0x12345678)：320 点逐点相同（错 %0d 点）", nbad), ok);
+        check($sformatf("1b) off=0 / 非整格步长(0x12345678)：320 点与插值参考逐点相同（错 %0d 点）", nbad), ok);
 
         /* amp/offset ≠ 单位增益：证明"改相位没有顺手改到输出公式" */
         do_reset();
@@ -387,9 +426,12 @@ module tb_ets_phase;
             tick_get(c, v);
             /* 本拍的查表相位用**采样时刻**的 ph（= acc，尚未加这一拍的 inc） */
             ph2 = acc + OFF_M1;                        // 32 位自然回绕
-            e8 = BASE[ph2[31:24]];
+            /* W5A：ph2 的低 24 位 = 0xFFFFFF ⇒ frac ≠ 0，期望值必须走插值。
+             * （正弦表 p=255 与 p=0 都 = 128，所以这一条实际仍等于 128；但公式上
+             *   是插值算出来的，不是假设，换成别的表也成立。） */
+            e8 = ref_interp(ph2[31:24], ph2[23:0]);
             if (i == 0) c0 = c;
-            if (!dleq(c, e8, 1)) begin
+            if (c !== e8) begin
                 ok = 1'b0; nbad = nbad + 1;
                 if (nbad <= 3) $display("       [i=%0d] code=%0d，期望=%0d（ph_out=%08h）", i, c, e8, ph2);
             end
@@ -397,12 +439,91 @@ module tb_ets_phase;
             acc = acc + tuning;
             if (dut.ph !== acc) nbad2 = nbad2 + 1;
         end
-        check($sformatf("5a) off=0xFFFFFFFF：300 点 = 相位减 1 的期望值（±1 LSB，错 %0d 点）", nbad), ok);
+        check($sformatf("5a) off=0xFFFFFFFF：300 点 = 相位减 1 的插值期望值（逐位，错 %0d 点）", nbad), ok);
         check($sformatf("5b) off=0xFFFFFFFF：每拍 valid=1、code 无 X/Z、ph 增量不变（异常 %0d 次）", nbad2),
               (nbad2 == 0));
-        check($sformatf("5c) off=0xFFFFFFFF：ph=0 那一拍取到表最后一格 p=0xFF（code=%0d，应为 %0d=回绕不是越界）",
-                        c0, BASE[255]),
-              (c0 === BASE[255]));
+        check($sformatf("5c) off=0xFFFFFFFF：ph=0 那一拍取到表最后一格 p=0xFF（code=%0d，插值期望=%0d=回绕不是越界）",
+                        c0, ref_interp(8'hFF, 24'hFF_FFFF)),
+              (c0 === ref_interp(8'hFF, 24'hFF_FFFF)));
+
+        /* ================= 6) 亚格相位（W5A 插值）：frac 真的改变输出 =================
+         * 这一条是插值的核心。加插值前，`phase_off` 的低 24 位（亚格）**完全不改变
+         * 输出码**（查表只看 ph_out[31:24]），所以 ETS 走 4 个 bin 才跳一格。现在输出
+         * 必须在 BASE[p] 与 BASE[p+1] 之间随 frac 连续移动。
+         * 做法：ph 停在 p0=37 格（tuning=INC_1 走 37 拍），phase_off 的整格部分补
+         * (pt-p0) 格、低 24 位给 frac ⇒ 本拍查表相位正好是 pt·2^24 + frac。
+         *   (a) 每个 frac 的输出必须**逐位**等于 tb 自己的插值参考 ref_interp；
+         *   (b) frac 从 0 扫到 2^24-1，相邻输出差 ≤ 1 码（连续，不跳格）；
+         *   (c) frac=0 等于 BASE[p]、frac 最大时距 BASE[p+1] ≤ 1 码（两个端点都对）。
+         * pt 取 0（升 3 码/格）/ 140（降 3 码/格）/ 250（升 4 码/格）。 */
+        nbad = 0; nb_cont = 0; ok = 1'b1; ok_start = 1'b1; ok_end = 1'b1;
+        for (g = 0; g < 3; g = g + 1) begin
+            pt = (g == 0) ? 0 : ((g == 1) ? 140 : 250);
+            p0 = 37;
+            have_last = 1'b0;
+            for (fi = 0; fi <= 256; fi = fi + 1) begin
+                /* fi=0..255 步长 2^16（0 … 0xFF0000）；fi=256 取最靠近下一格的
+                 * 0xFFFFFF，把"几乎已经到 p+1"这个端点也钉住。 */
+                frac_t = (fi == 256) ? 24'hFF_FFFF : (fi * 65536);
+                do_reset();
+                tuning = INC_1;
+                for (i = 0; i < p0; i = i + 1) tick_only();
+                phase_off = (((pt - p0) & 255) << 24) | {8'd0, frac_t};
+                tick_get(c, v);
+                e8 = ref_interp(pt, frac_t);
+                if ((c !== e8) || (v !== 1'b1)) begin
+                    ok = 1'b0; nbad = nbad + 1;
+                    if (nbad <= 3)
+                        $display("       [p=%0d frac=%06h] code=%0d，插值期望=%0d，valid=%0d",
+                                 pt, frac_t, c, e8, v);
+                end
+                if (have_last && (((c > clast) ? (c - clast) : (clast - c)) > 1)) begin
+                    nb_cont = nb_cont + 1;
+                    if (nb_cont <= 3)
+                        $display("       [p=%0d frac=%06h] 相邻码跳了 %0d（%0d → %0d）",
+                                 pt, frac_t, ((c > clast) ? (c - clast) : (clast - c)), clast, c);
+                end
+                if (fi == 0) begin
+                    if (c !== BASE[pt]) ok_start = 1'b0;
+                end
+                clast = c; have_last = 1'b1;
+                if ((g == 0) && (fi == 128))
+                    $display("[INFO] 亚格 p=0 frac=2^23：code=%0d（查表不插值会一直是 %0d）", c, BASE[0]);
+            end
+            if (!dleq(clast, BASE[(pt + 1) & 255], 1)) begin
+                ok_end = 1'b0;
+                $display("       [p=%0d] frac 最大时 code=%0d，p+1 的表项=%0d",
+                         pt, clast, BASE[(pt + 1) & 255]);
+            end
+        end
+        check($sformatf("6a) 亚格扫描：3 个 p × 257 个 frac 逐位等于插值参考（错 %0d 点）", nbad), ok);
+        check($sformatf("6b) 亚格连续：相邻 frac 的输出差 ≤1 码（超差 %0d 次）", nb_cont), (nb_cont == 0));
+        check($sformatf("6c) 亚格端点：frac=0 → BASE[p]，frac 最大 → BASE[p+1]±1（端点错 %0d 次）",
+                        (ok_start ? 0 : 1) + (ok_end ? 0 : 1)),
+              (ok_start && ok_end));
+
+        /* 6d) 表尾回绕：锯齿 shape=3 的 p=255，`p+1` 必须回到 0（不是钳成 255）。
+         *    q0=255、q1=0 ⇒ frac=0 → 255；frac=2^23 → 127；frac 最大 → 0。
+         *    若 RTL 把 p+1 钳位/截断，后两点都会还是 255 ⇒ 立刻红。 */
+        nbad = 0; ok = 1'b1; p0 = 37; shape = 2'd3;
+        for (fi = 0; fi < 3; fi = fi + 1) begin
+            if      (fi == 0) frac_t = 24'd0;
+            else if (fi == 1) frac_t = 24'h80_0000;
+            else              frac_t = 24'hFF_FFFF;
+            do_reset();
+            tuning = INC_1;
+            for (i = 0; i < p0; i = i + 1) tick_only();
+            phase_off = (((255 - p0) & 255) << 24) | {8'd0, frac_t};
+            tick_get(c, v);
+            e8 = ref_lerp(8'd255, 8'd0, frac_t);   // 锯齿 p=255 的 p+1 = 0（回绕）
+            if ((c !== e8) || (v !== 1'b1)) begin
+                ok = 1'b0; nbad = nbad + 1;
+                $display("       [锯齿 p=255 frac=%06h] code=%0d，回绕期望=%0d", frac_t, c, e8);
+            end
+            $display("[INFO] 锯齿 p=255 回绕格：frac=%06h → code=%0d（期望 %0d）", frac_t, c, e8);
+        end
+        check($sformatf("6d) 锯齿 p=255：p+1 回绕到 0（frac=0/2^23/max 三点，错 %0d 点）", nbad), ok);
+        shape = 2'd0;
 
         /* ------------------------------ 收尾 ------------------------------ */
         $display("-------------------------------------------------------------");

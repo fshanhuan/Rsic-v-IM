@@ -1201,6 +1201,14 @@ static u32  g_host_cfg_addr;           /* idx23 的影子 */
 static u32  g_host_cfg_data;           /* idx24 的影子 */
 static u32  g_host_ch0;                /* idx39.ch0：采样器现在读哪一路 */
 
+/* 前向声明：定义在 §2b（`awg_inc_coarse` 之后），但下面的假硬件模型与 §11.7c
+ * 都要用。★ 它必须在 `g_awg_cfg/g_awg_inc`（§1.8）之后才有定义 —— v3.8 第一版
+ * 曾把它插在 `g_ets_busy` 后面（那一段是注释块），编译器同时报
+ * `'g_awg_inc' undeclared` 和"注释里套了注释"两条，白白多跑一轮门禁。 */
+static u32 ets_step_for_awg(void);
+static u32 ets_delta_for_awg(void);
+static u32 ets_k_of_phase(u32 phase);
+
 /* --- v3.5（W5A）：假硬件的 ETS 模型 -------------------------------------
  * 真板上的事实（docs/寄存器表_v1.md §13）：idx71 是 DDS 的**相位偏置**，
  * `ph_out = ph + phase_off`，改它只平移输出的时间轴、不改频率。所以"第 k 个
@@ -1244,16 +1252,28 @@ static u32 host_ets_wave(u32 t256)
     return ((u32)(2048.0 + (1900.0 * cos(th)))) & SCOPE_ADC_MASK;
 }
 
-/* 第 k 步的那一帧：g_host_src[i] = w(i + k/256)。k 取 idx71 的高 8 位 ——
- * 固件写的正是 k<<24（= k·2^32/256），所以"高 8 位"就是相位步。 */
+/* 第 k 步的那一帧：g_host_src[i] = w(i + k/256)。k 由**相位值反解** ——
+ * ★ v3.8：固件写的不是 `k·step` 而是 `k·delta`（delta = step − 1024·inc，
+ *   用来抵消"第 k 帧比第 0 帧晚了 1024 个采样"这件事），所以 `k = phase/step`
+ *   不成立，改用 `ets_k_of_phase()` 按同一份 delta 搜一遍（与固件共用函数）。
+ * ★ v3.9：仿真的"一帧"从 HOST_SRC_MAX(2048) 缩到 **SCOPE_ETS_GRAB(1024)**。
+ *   为什么必须缩：回放是**按 FIFO 空位分块**续的（host_src_replay_chunk），生成
+ *   2048 点、一帧只弹 1024 点 ⇒ 剩下的 1024 点在下一次 `ADC_ST` 读里被补进 FIFO
+ *   （每一次 push 都让 idx40 +1）、紧接着被 fifo_flush_stale() 丢掉 ⇒ 假硬件的
+ *   ADC_CNT 每帧涨 **2048**，于是新固件量出来的 `idxk − idx0` 变成 2048k，
+ *   `off_k = k·step − (idxk−idx0)·inc` 就不再等于老公式 `k·delta` 了。
+ *   ETS 一步只要 1024 点（frame_grab(SCOPE_ETS_GRAB)），所以假帧也只造 1024 点：
+ *   回放一次正好放完、arm 自动清 0 ⇒ idx40 每帧精确 +1024，与真板"每帧一次
+ *   采样推进"同构（真板是 1024 + 丢样本）。波形内容一个点都没变。 */
 static void host_ets_frame(void)
 {
-    u32 i, k = (g_host_ets_phase >> 24) & 0xFFU;
+    u32 i, k = ets_k_of_phase(g_host_ets_phase);
 
-    for (i = 0U; i < HOST_SRC_MAX; i++) {
+    if (k >= SCOPE_ETS_PHASES) { k = 0U; }
+    for (i = 0U; i < SCOPE_ETS_GRAB; i++) {
         g_host_src[i] = host_ets_wave((i * SCOPE_ETS_PHASES) + k);
     }
-    g_host_src_n = HOST_SRC_MAX;
+    g_host_src_n = SCOPE_ETS_GRAB;    /* 见头注释：多造的点会让 idx40 每帧多涨 1024 */
 }
 
 static void host_ets_begin(void) { g_host_ets_run = 1U; }
@@ -1593,17 +1613,21 @@ static inline void mmio_wr(u32 idx, u32 v)
         /* v3.5（W5A）：idx71 = DDS 相位偏置影子。**不钳位、不做任何加工** ——
          * 0xFFFF_FFFF 就是 -1 LSB 相位（RTL 靠 32 位自然回绕）。
          * 顺手记两笔给 host 判据用：写次数、以及"哪些相位步真的被走过"
-         * （第 k 步 = 高 8 位 k；256 步必须全到，少一步就是网格有洞）。 */
+         * （第 k 步 = 值 / step，step 与固件共用 ets_step_for_awg()；256 步必须全到，
+         *  少一步就是网格有洞）。
+         * ★ v3.8：原来按"高 8 位 = k"取（step 恒 2^24 时才对），现在 step 不是 2 的幂，
+         *   必须真做除法；且**只在扫描窗口里**记（`g_host_ets_run`）——否则探针那一次
+         *   `写 SCOPE_ETS_STEP` 会被误认成第 4 步。 */
         if (g_host_ets_present != 0U) {
+            u32 k = ets_k_of_phase(v);
+
             g_host_ets_wr++;
             g_host_ets_phase = v;
-            if ((v & 0xFFU) == 0U) {
-                u32 step = (v >> 24) & 0xFFU;
-
-                if (g_host_ets_seen[step] == 0U) {
-                    g_host_ets_seen[step] = 1U;
-                    g_host_ets_seen_cnt++;
-                }
+            /* 只在扫描窗口里记（探针/还原不是相位步）；k 必须是合法步号 */
+            if ((g_host_ets_run != 0U) && (k < SCOPE_ETS_PHASES)
+                && (g_host_ets_seen[k] == 0U)) {
+                g_host_ets_seen[k] = 1U;
+                g_host_ets_seen_cnt++;
             }
         }
     }
@@ -3624,6 +3648,195 @@ static u32 awg_inc_coarse(u32 div)
     return 0x80000000UL / div;
 }
 
+/* =============================================================================
+ * ★ v3.8（W5A 收尾，2026-12-01）：ETS 每一步该往 idx71 写多少相位
+ * -----------------------------------------------------------------------------
+ * 物理（`board/awg_dds.sv` 头注释 + `sim/tb_ets_phase.sv` 17 项）：
+ *   ph_out = ph + phase_off ，查表用 ph_out[31:24]，而 ph **每个采样节拍只加 inc**。
+ *   所以偏置 d 等价于把波形沿时间轴**提前 d/inc 个采样间隔**（d 是相位 LSB，
+ *   inc 是一个采样间隔的相位增量；tb 里 inc=2^24、d=2^30 ⇒ 实测平移 64 个样本，
+ *   与 d/inc 逐位相符）。**偏置不进累加器 ⇒ 不改频率。**
+ *
+ * 要的分辨率是 **1/256 个采样间隔** ⇒
+ *       step = inc / 256        （等价于 2^24 / spp，spp = 2^32/inc = 每周期样本数）
+ * 自洽性检查（spp=4 ⇒ inc=2^30）：step = 2^22，256 步合计 2^22×256 = 2^30
+ *   = 1 个采样间隔；一帧取 4 个样本 ⇒ bin = i×256+k 的时刻 = i + k/256，
+ *   1024 个 bin 正好铺满 4 个采样间隔 = 1 个周期 ⇒ `period_bins=1024`、`zero=2`。
+ *
+ * ★★ 上一版写死 `SCOPE_ETS_STEP = 0x01000000`（= 2^24）的错在哪：
+ *   · 那是"每步 1/256 个**周期**"——**永远是 1/256 个周期**，与 spp 无关；换成采样间隔是
+ *   · 本板 spp = 2（div=1）…116（1 kHz）⇒ 步长偏大 spp 倍（spp=4 时偏大 4 倍）；
+ *   · 后果不是"糊"，而是**每 256 个 bin 走完一个周期、块与块之间错 1/4 周期**
+ *     ⇒ 上板 `zero=9…13`、`period_bins=158…228`（= 2×1024/9…13）正是这个特征。
+ *   · `docs/决策_ETS_TDC方案.md` §6.9 里那个 "SPAN/(256·spp)" 也多了 SPAN=4：
+ *     4 个间隔不是靠"256 步扫过去"拿到的，而是靠**每帧取 4 个样本**拿到的。
+ *
+ * 三个来源按优先级：
+ *   ① `g_awg_inc != 0`：细调路径，idx51 就是相位增量本身；
+ *   ② `g_awg_cfg.en` 且 div 有效：粗调路径，RTL 用 div 常量表（idx51 写的是 0，
+ *      所以 `g_awg_inc` 是 0 —— 这一步最容易漏，漏了就会 4 倍步长）；
+ *   ③ 都没有（`AWG 0` / 从没配过 AWG）：返回 0，调用方各自回落。
+ * ========================================================================== */
+static u32 ets_eff_inc(void)
+{
+    u32 inc = g_awg_inc;
+
+    if (inc == 0U) {
+        if ((g_awg_cfg & AWG_CFG_EN) != 0U) {
+            inc = awg_inc_coarse((u32)((g_awg_cfg >> 4) & 0x0FU));
+        }
+    }
+    return inc;
+}
+
+static u32 ets_step_for_awg(void)
+{
+    u32 inc = ets_eff_inc();
+
+    if (inc == 0U) { return (u32)SCOPE_ETS_STEP; }
+    return (u32)((((u64)inc) + 128ULL) / 256ULL);   /* 四舍五入；u64 不能省 */
+}
+
+/* =============================================================================
+ * ★★ v3.8（W5A 收尾，第二条）：**减掉"帧与帧之间的整数个采样"**
+ * -----------------------------------------------------------------------------
+ * 上面那个 step 只解决"帧**内**的 1/256 采样间隔"。但第 k 帧的起点比第 0 帧晚了
+ * **整整 1024 个采样**（v3.8 起 ETS 扫描期间不排空 ⇒ 帧是连续的），于是 DDS 相位
+ * 白跑了 `1024·inc`：
+ *
+ *     帧 k 第 i 个样本的相位 = ph0 + (1024k + i)·inc + off_k
+ *     我们要的时刻         = i + k/256   （单位：采样间隔）
+ *     ⇒ off_k = k·(inc/256) − k·1024·inc = k · delta,  delta = step − 1024·inc
+ *
+ * ★ v3.9：`delta` 现在只是**标称**的一帧增量（收尾行里还留着，语义改成"如果每帧
+ *   正好走 1024 个采样该补多少"）。真正写进 idx71 的量由 ets_next_index() **量出来**
+ *   的帧起点算（见下面那三个小函数的头注释）—— 因为真板 FIFO 深 1024、帧间会
+ *   丢样本，"1024" 这个数不成立。
+ *
+ * `delta` 是 32 位自然回绕（phase_off 本来就是 32 位加法），所以这一条**对任意
+ * 频率都成立**，不再要求"一帧正好整数个周期"。
+ * 两条都必须有：
+ *   · 只修 step 不修 delta ⇒ 29106 那档 `1024·inc mod 2^32 ≈ −9.4e7`（≈ −22.5 bin/帧），
+ *     255 帧累计漂 ≈ −5.6 个周期 ⇒ 周期数都不对；
+ *   · 只修 delta 不修 step ⇒ 回到 old 常量的错（每步 1/256 个**周期**）。
+ * ★ 前提是"帧与帧**连续**"（`g_ets_busy` 时不 flush，见 frame_grab）：
+ *   只要有一帧被排空过，`1024·inc` 这个补偿量就不成立。
+ *   ★ v3.9 之后 `ets_capture()` **每帧都主动排空**（为了拿到精确的帧起点），所以
+ *   "连续"这个前提已经被"实测的 idxk − idx0"取代；本函数只剩诊断意义，不要拿它
+ *   当补偿量往 idx71 里写（真正写进去的是 ets_capture 里的 `off`）。
+ * ★ 没有任何 AWG 时（inc=0）没有相位可言，delta 回落成 step（网格无意义，awg=0）。
+ * ========================================================================== */
+static u32 ets_delta_for_awg(void)
+{
+    u32 inc   = ets_eff_inc();
+    u32 step  = ets_step_for_awg();
+    u32 fadv;
+
+    if (inc == 0U) { return step; }
+    fadv = (u32)(((u64)inc) * (u64)SCOPE_ETS_GRAB);   /* 1024·inc，mod 2^32 */
+    return step - fadv;                               /* 自然回绕 */
+}
+
+/* =============================================================================
+ * ★★ v3.9（2026-12-01，真板定位之后）：ETS 帧起点**量出来**，不再假设 1024
+ * -----------------------------------------------------------------------------
+ * v3.8 的补偿量是 `k·(step − 1024·inc)`，它假设第 k 帧的首样本正好是第 0 帧之后
+ * 第 `1024k` 个采样。真板不成立：ADC FIFO 深度就是 1024（board/xadc_sampler.sv 的
+ * `FIFO_AW=10`），而 fs ≈ 116.4 kSa/s、一帧 1024 点 = 8.8 ms，帧间开销期间采样器
+ * 照样在转换 ⇒ FIFO 满之后 `wr_ovf` **静默丢样本**（RTL：`do_wr = … && !full`，
+ * 而 `sample_cnt` 不带这个闸门）。丢几个既是常量偏置又带抖动 ⇒ "第 k 帧首样本比
+ * 第 0 帧晚 1024k 个采样"这句话本身是错的。真板 AWG 29106 那档 `period_bins=293/256`、
+ * `zero=7/8` 就是它：相位步对、整块在飘（差 ~4 个采样 ≈ 1 个周期）。
+ *
+ * 正确的时间基是 **idx40 ADC_CNT**：它在 `cap_now` 那一拍 +1，FIFO 满 / 块门控 /
+ * 触发不放行都**不影响**它（见 board/xadc_sampler.sv 头注释）⇒ 它就是"第几次转换"。
+ * 于是每次取帧之前（**必须**在写 idx71 之前：相位偏置要在那一帧的采样时刻之前就位）
+ * 在"FIFO 已空"的前提下读两次 ADC_CNT：两次相同且 level==0 ⇒ 这个窗口里没有新样本
+ * 写入 ⇒ 下一个被写进 FIFO 的样本序号就**精确**等于这个读数（不靠猜）。
+ * 扫描循环写 `off_k = k·step − (idxk − idx0)·inc`，其中 `(idxk − idx0)` 是**实测**的
+ * 采样推进量（u32 自然回绕 ⇒ 乘法溢出正是我们要的 mod 2^32）。
+ * 假硬件不丢样本 ⇒ `idxk − idx0 = 1024k` ⇒ off_k 逐位还原成老公式 `k·delta`。
+ * ========================================================================== */
+#define ETS_DRAIN_MAX 4096U     /* 一次排空最多读这么多次 idx35；超了返回 -1（不死循环） */
+#define ETS_IDX_TRIES 8U        /* ets_next_index() 的重试上限 */
+
+/* FIFO 里现在有多少个样本（0..1024）。
+ * ★ 为什么不是"从 ADC_ST 里取个数"：idx36 的 bit2 只有"非空"**一位**
+ *   （rec_mmio.sv:805 `{29'b0, (adc_level != 0), ovf, full}`），**个数**在 idx37
+ *   ADC_LVL（rec_mmio.sv:806 `{21'b0, adc_level}`，高 21 位恒 0）。所以：
+ *   · 非空判据用**已有的位段** ADC_ST_LEVEL（rec_capture.h 那个 "0x94 当状态位" 的
+ *     坑的正确写法就是它）；
+ *   · 个数直接读 idx37 —— RTL 已经零扩展到 32 位，不需要自己造移位/掩码。 */
+static u32 ets_fifo_level(void)
+{
+    if ((mmio_rd(IDX_ADC_ST) & ADC_ST_LEVEL) == 0U) { return 0U; }
+    return mmio_rd(IDX_ADC_LVL);
+}
+
+/* 把 FIFO 排空到 level == 0。0 = 成功；-1 = 读满 ETS_DRAIN_MAX 还没空。
+ * 每次只按"刚读到的 level"弹那么多个，然后**复查** —— 弹的过程中采样器还会写进新
+ * 样本（116 kSa/s，弹 1024 个约 0.5 ms ⇒ 多出几十个），所以要循环到真的空。
+ * ★ 有界：坏位流（level 恒非 0）下读满 4096 次就返回 -1，交给调用方报超时。 */
+static int ets_fifo_empty(void)
+{
+    u32 reads = 0U;
+
+    for (;;) {
+        u32 lvl = ets_fifo_level();
+        u32 i;
+
+        if (lvl == 0U) { return 0; }
+        for (i = 0U; i < lvl; i++) {
+            if (reads >= ETS_DRAIN_MAX) { return -1; }
+            (void)mmio_rd(IDX_ADC_DATA);                      /* 只窥视队头 */
+            mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));  /* 真弹出（bit2） */
+            reads++;
+        }
+    }
+}
+
+/* 在 FIFO **已空**的前提下拿"下一个将被写入的样本序号" = 该帧的时间基。
+ * 窗口：c1 → level → c2。两次 cnt 相同且 level==0 ⇒ 整个窗口里既没有样本落进 FIFO、
+ * 也没有转换完成 ⇒ 下一个写入的样本序号就是 c2，**精确**（不靠"每帧 1024"这种猜）。
+ * 否则说明窗口里刚好来了一拍：先**排空**再重试。★ 重试必须带排空 —— 只重读的话
+ * level 会一直是非 0，8 次重试必定全失败，整条 ETS 就会误报超时（真板 116 kSa/s，
+ * 一次窗口 ~0.5 µs ⇒ 每一帧都有几个百分点会撞上）。最多 ETS_IDX_TRIES 次。 */
+static int ets_next_index(u32 *out)
+{
+    u32 tries;
+
+    for (tries = 0U; tries < ETS_IDX_TRIES; tries++) {
+        u32 c1  = mmio_rd(IDX_ADC_CNT);
+        u32 lvl = ets_fifo_level();
+        u32 c2  = mmio_rd(IDX_ADC_CNT);
+
+        if ((c1 == c2) && (lvl == 0U)) {
+            *out = c2;
+            return 0;
+        }
+        if (ets_fifo_empty() != 0) { return -1; }
+    }
+    return -1;
+}
+
+/* 反解：相位值 → 第几步（host 假硬件用；0xFFFFFFFF = 这不是任何一步）。
+ * 有了 delta，`phase / step` 不再等于 k，只能按"哪一步会写出这个值"搜一遍。
+ * 256 次比较，host 自测里总共也就几万次，无关性能。
+ * ★ 只有假硬件用它（ARM 侧不需要反解）⇒ 用 `#ifdef` 包起来，
+ *   否则 arm-none-eabi-gcc 报 `-Wunused-function`（本工程要求 0 warning）。 */
+#ifdef SCOPE_HOST_TEST
+static u32 ets_k_of_phase(u32 phase)
+{
+    u32 delta = ets_delta_for_awg();
+    u32 k;
+
+    for (k = 0U; k < SCOPE_ETS_PHASES; k++) {
+        if ((u32)(k * delta) == phase) { return k; }
+    }
+    return 0xFFFFFFFFU;
+}
+#endif /* SCOPE_HOST_TEST */
+
 /* 细调增量：inc = round(hz × 2^32 / fs)，四舍五入（+fs/2 再整除）。 */
 static u32 awg_inc_fine(u32 hz, u32 fs)
 {
@@ -4962,11 +5175,14 @@ static int deep_capture(void)
  * 用"同一个波形、换个起点再采一帧"把它拼细：DDS 的相位偏置 idx71 不动频率、
  * 只平移查表相位（RTL 半边，sim/tb_ets_phase.sv 17 项已证"2^32/4 ⇒ 精确平移
  * 64/256 个样本"），所以
- *     for k in 0..255:  写 idx71 = k·2^32/256（= k/256 个周期）→ 取一帧
+ *     for k in 0..255:  写 idx71 = k·step − (idxk − idx0)·inc（见下面 v3.9 那段）→ 取一帧
  * 之后第 k 帧的前 4 个样本就是"时刻 i + k/256"（i = 0..3）那一批采样点。
  * 按 bin = i×256 + k 铺开，就得到 **1024 点、覆盖 4 个采样间隔、分辨率 1/256
  * 个采样间隔** 的视图。4 个间隔 = 1 个完整周期（29,106 / 116,425 = 4.0 样本/周期）
  * ⇒ 1024 点的视图里正好看到一整个周期。
+ * ★ v3.8：`step` 由 `ets_step_for_awg()` 算（= inc/256）。**本版之前写死的
+ *   `k·2^32/256` 是"1/256 个**周期**"（折成采样间隔 = spp/256 个）——
+ *   上板 `zero=9…13`/`period_bins=158…228` 就是那个 4 倍步长的指纹。见该函数头注释。
  *
  * 与 `FMT 4` 完全平行的三条约定：
  *   · 只对 `CAP` 有意义；`PRE`/`PROD`/`ENV 1` 一律回落 `FMT 1`（STAT fmt= 看得见）；
@@ -4977,31 +5193,50 @@ static int deep_capture(void)
  * 每个相位步喂一次狗（与 deep_capture 的回读循环同一个写法：wdt_feed()）。
  * 喂不了才降相位 —— 本实现能喂，所以 phases 恒为 256，回包里打的就是实测值。
  *
- * ★★ 上板前必须知道的一条（本版**没有**解决，host 也测不出来）★★
- *   网格能拼起来的前提是"每一帧的**起点**落在固定的采样节拍网格上"：相位偏置只
- *   补 k/256 个周期，帧与帧之间起点相差的整数个采样间隔（≈ 1/4 周期/个）它补不了。
- *   而 frame_grab() 每帧都会 fifo_flush_stale() 丢掉"帧间开销期间攒下的样本"，
- *   丢掉的个数（0..几个）只要不是常量，就会给每个 bin 叠加一个 ±1/4 周期的相位
- *   跳动 ⇒ 重建被抹平（`# ETS` 里表现为 rms 变大、period_bins 抖动/为 0）。
- *   host 假模型按设计前提出数（`v_k[i] = w(i + k/256)`，起点天然对齐），所以
- *   host 全绿**不代表**上板也绿。上板判据就看 `rms`/`period_bins` 稳不稳：
- *   若真被抹平，下一步是把扫描改成"只在开头 flush 一次、之后每帧严格排空 1024 点"
- *   （改 frame_grab 的 flush 条件，是**一次单独的设计决定**，本版没做）。
+ * ★ 帧起点对齐（v3.8 已处理，写在这里免得下次重新踩）★
+ *   网格能拼起来的前提是"每一帧的**起点**落在固定的采样节拍网格上"。v3.5 每帧都
+ *   fifo_flush_stale()，丢掉的个数不是常量 ⇒ 每个 bin 叠一个 ±1/4 周期的乱跳。
+ *   v3.8 改成：`g_ets_busy` 时不排空（见 frame_grab 里的 `if (g_ets_busy == 0U)`），
+ *   每帧严格接上一帧的 1024 个**连续**样本 ⇒ 帧起点等间隔，剩余偏移是常量
+ *   （只让整幅视图旋转一个固定角度）。上板 `nlast=1024` 证明帧是满的。
  *   这一条与"ETS 只对 AWG 自产信号成立"是两件事：前者是网格对齐，后者是信号来源。
  *
- * 收尾：`# ETS phases=256 span=4 samples period_bins=<n> rms=<m> zero=<z> awg=<0|1>`
+ * ★ v3.9（2026-12-01，真板定位之后）：上面 v3.8 那条只消掉了**抖动**，没消掉**偏置**。
+ *   ADC FIFO 深度正好 1024（board/xadc_sampler.sv 的 FIFO_AW=10），固件每帧只排空
+ *   1024 个，而 fs ≈ 116.4 kSa/s ⇒ 一帧 8.8 ms 里采样器多产出 ~4 个，FIFO 满之后
+ *   `wr_ovf` **静默丢样本**（`do_wr` 带 !full，`sample_cnt` 不带）。于是第 k 帧首样本
+ *   比第 0 帧晚的**不是** 1024k，而是 1024k 减去这 k 个帧边界上丢掉的个数 ⇒
+ *   `delta = step − 1024·inc` 这个补偿量不成立（差 ~4 个采样 ≈ 1 个周期，正好把视图
+ *   抹花：真板 `period_bins=293/256`、`zero=7/8` —— 相位步对、整块在飘）。
+ *   现在**量**而不假设：每帧写 idx71 **之前**先排空 FIFO、再用 idx40 ADC_CNT 读出
+ *   "下一个将被写入的样本序号"（两次 cnt 相同且 level==0 才采信），写
+ *       off_k = k·step − (idxk − idx0)·inc          （u32 自然回绕 = mod 2^32）
+ *   ADC_CNT 按**真实转换次数**计（cap_now 一次 +1），FIFO 满 / 块门控 / 触发不放行都
+ *   不影响它 ⇒ 它是可靠的时间基；序号必须在写 idx71 之前取，因为相位偏置必须在那一帧
+ *   的采样时刻之前就位。丢掉的样本也已经计进 `idxk − idx0`，对齐不再受它影响。
+ *   `delta=` 只作为"标称的一帧增量"留在收尾行里；新的 `dN=` 才是实测的帧推进量。
+ *   排空/读序号失败走**已有的** `ok = 0` 分支（`504 ets_timeout`），不新增错误码。
+ *
+ * 收尾：`# ETS phases=256 span=4 samples period_bins=<n> rms=<m> zero=<z> awg=<0|1>
+ *                step=<s> delta=<d> dN=<n> nlast=<k>`
  *   phases      实际扫过的相位步数（诚实报；将来若降级会变小）
  *   span        视图覆盖的采样间隔数（4；` samples` 是它的单位后缀，不是 key=value）
  *   period_bins 过零点估出的周期（单位 bin；0 = 数不出一个完整周期）
  *   rms         相邻 bin 差分的均方根（12 位码值；判"重建得干不干净"）
  *   zero        过零点数（相邻 bin 跨中点变号）
  *   awg         重建时 DDS 是否拥有 DAC（0 ⇒ 这不是自产信号的网格，只能看个热闹）
+ *   step        v3.8：每步的相位增量（= inc/256；AWG 29106 时 4194304）
+ *   delta       v3.8：**标称**的一帧增量（= step − 1024·inc；v3.9 起只是诊断量）
+ *   dN          v3.9：实测的帧推进量 = 最后一帧的 idxk − idx0。不丢样本时 =
+ *               1024×(phases−1) = 261120；真板上略大于它，差的就是丢掉的样本数
+ *   nlast       最后一帧 frame_grab 拿到的样本数（1024 = 帧是满的）
  * ========================================================================== */
 static u32 isqrt_u64(u64 v);       /* 定义在 §11.11 的 FFT 段；这里先声明 */
 
 static int ets_capture(void)
 {
-    u32 k, i, n, phases, t0, rms, zc, period_bins, mn, mx, mid, ok;
+    u32 k, i, n, phases, t0, rms, zc, period_bins, mn, mx, mid, ok, step, delta;
+    u32 inc, idx0, idxk, dN;
     u64 sum2;
     u8  flags = (u8)SCOPE_FLAG_ETS;
 
@@ -5014,27 +5249,61 @@ static int ets_capture(void)
 
     /* ---- 1. 探"这颗位流有没有 idx71"：写一个**非零**相位再读回来 ----
      * 老位流上未译码的 idx 读回 0 ⇒ 一定对不上 ⇒ 501（命令没错，硬件没有）。
-     * 探完立刻回 0：ETS 的语义是"相对**当前**相位平移 k/256 个周期"，起点必须是 0
-     * （否则 256 个 bin 的网格整体偏了一个固定相位，而 period_bins 反而看不出来）。*/
-    mmio_wr(IDX_ETS_PHASE, SCOPE_ETS_STEP);
-    if (mmio_rd(IDX_ETS_PHASE) != SCOPE_ETS_STEP) {
+     * 探完立刻回 0：ETS 的语义是"相对**当前**相位平移 k/256 个**采样间隔**"，
+     * 起点必须是 0（否则 256 个 bin 的网格整体偏了一个固定相位，而 period_bins
+     * 反而看不出来）。
+     * ★ v3.8：探针写的就是第 1 步的正式值（`delta`，见 ets_delta_for_awg 头注释）——
+     *   这样"写进去能读回来"与"这个值在硬件上真的会挪 1/256 个采样间隔"是同一件事。
+     * ★ v3.9：改成写 `step`（纯 1/256 个采样间隔的相位量）。理由：每帧真正写进
+     *   idx71 的 off_k 现在依赖"量出来的帧起点"，扫描前还不知道；而 `step` 是
+     *   标称的、保证非零的那个量（inc==0 时是 SCOPE_ETS_STEP 回落值），拿它当探针
+     *   仍然只考"这颗位流有没有译码 idx71"，与补偿无关。 */
+    step  = ets_step_for_awg();
+    delta = ets_delta_for_awg();          /* v3.9：只作标称值打给收尾行 */
+    inc   = ets_eff_inc();                /* 一个采样间隔的相位增量（0 = 没有 AWG） */
+    mmio_wr(IDX_ETS_PHASE, step);
+    if (mmio_rd(IDX_ETS_PHASE) != step) {
         mmio_wr(IDX_ETS_PHASE, 0U);
         err_reply(ERR_NOT_IMPL, "not_impl (ETS_PHASE idx71 not decoded)");
         return ERR_NOT_IMPL;
     }
     mmio_wr(IDX_ETS_PHASE, 0U);
 
-    /* ---- 2. 256 个相位步，各取一帧，只取前 4 个样本 ---- */
+    /* ---- 2. 256 个相位步，各取一帧，只取前 4 个样本 ----
+     * ★ v3.9：写的是**按实测帧起点补偿**的相位
+     *       off_k = k·step − (idxk − idx0)·inc       （u32 自然回绕 = mod 2^32）
+     *   idxk = 第 k 帧首样本的真实序号（FIFO 已空 + 两次 ADC_CNT 相同才采信）。
+     *   所以 (idxk − idx0) 是**真实的**采样推进量 —— 不再假设它等于 1024k。
+     *   真板 FIFO 深 1024、帧间会丢样本，那个假设正是"整块在飘"的根因（见 §11.7c）。
+     *   ★ 顺序是硬要求：先排空 → 再取序号 → **最后**才写 idx71，因为相位偏置必须在
+     *     这一帧的采样时刻之前生效；反过来写就只能补偿"下一帧"。 */
     phases = SCOPE_ETS_PHASES;
     g_ets_busy = 1U;                  /* frame_grab 据此不武装 W7 tap（省 1.6 ms/帧） */
 #ifdef SCOPE_HOST_TEST
     host_ets_begin();                 /* 假硬件：波形随 idx71 相位平移（见 §3a） */
 #endif
     tick_poll();
-    t0  = g_ms;
-    ok  = 1U;
-    for (k = 0U; k < phases; k++) {
-        mmio_wr(IDX_ETS_PHASE, k * SCOPE_ETS_STEP);
+    t0   = g_ms;
+    ok   = 1U;
+    n    = 0U;                        /* 提前退出时 nlast= 也是确定的，不是栈垃圾 */
+    idx0 = 0U;
+    idxk = 0U;
+    dN   = 0U;
+    /* 第一帧之前：把 FIFO 排空，再记住"下一个会被写进去的样本序号"（整幅网格的原点） */
+    if (ets_fifo_empty() != 0) { ok = 0U; }
+    if ((ok != 0U) && (ets_next_index(&idx0) != 0)) { ok = 0U; }
+    for (k = 0U; (ok != 0U) && (k < phases); k++) {
+        u32 off;
+
+        if (k > 0U) {
+            /* 上一帧刚取完 ⇒ 这一帧的起点必须重新量（每帧正好 1024 个不成立） */
+            if (ets_fifo_empty() != 0)      { ok = 0U; break; }
+            if (ets_next_index(&idxk) != 0) { ok = 0U; break; }
+        } else {
+            idxk = idx0;              /* 第 0 帧就是原点：off_0 = 0 */
+        }
+        off = (k * step) - ((idxk - idx0) * inc);   /* 都是 u32：溢出正是要的 mod 2^32 */
+        mmio_wr(IDX_ETS_PHASE, off);
         n = frame_grab(SCOPE_ETS_GRAB);
         if (n < SCOPE_ETS_SPAN) { ok = 0U; break; }
         for (i = 0U; i < SCOPE_ETS_SPAN; i++) {
@@ -5044,13 +5313,14 @@ static int ets_capture(void)
         tick_poll();                  /* g_ms 前进：超时判据与 STAT 的时间账 */
         if (elapsed_ms(t0) > SCOPE_ETS_TIMEOUT_MS) { ok = 0U; break; }
     }
+    dN = idxk - idx0;                 /* 最后一帧首样本相对第 0 帧的真实推进量 */
     g_ets_busy = 0U;
     mmio_wr(IDX_ETS_PHASE, 0U);       /* 还原：ETS 之后与改前逐点相同（phase_off=0） */
 #ifdef SCOPE_HOST_TEST
     host_ets_end();
 #endif
     if (ok == 0U) {
-        err_reply(ERR_TIMEOUT, "ets_timeout (short frame / no 256 steps in 8 s)");
+        err_reply(ERR_TIMEOUT, "ets_timeout (short frame / fifo drain / no 256 steps in 8 s)");
         return ERR_TIMEOUT;
     }
 
@@ -5059,7 +5329,8 @@ static int ets_capture(void)
      * 1023 项和可达 1.7e10 > 2^32 ⇒ 必须走 u64）。整条链路**没有一个浮点**：
      * isqrt_u64 是 §11.11 的逐位整数开方（与 FFT 的 mag= 同一份）。
      * 过零：对"中点"（min/max 的中点，不是常数 2048 —— 偏置/交流耦合骗不了它）
-     * 变号计一次；一整个周期有 2 次 ⇒ period_bins = 2×BINS/zero（四舍五入）。
+     * 变号计一次（**bin 恰好等于中点时沿用前一个符号**，见下面的块注释）；
+     * 一整个周期有 2 次 ⇒ period_bins = 2×BINS/zero（四舍五入）。
      * zero < 2（不足一个周期/平线）⇒ period_bins=0，**不猜**。 */
     mn = 0xFFFFU;
     mx = 0U;
@@ -5072,13 +5343,30 @@ static int ets_capture(void)
     mid  = (mn + mx) / 2U;
     sum2 = 0ULL;
     zc   = 0U;
-    for (i = 1U; i < SCOPE_ETS_BINS; i++) {
-        s32 a = (s32)((u32)g_ets_bin[i - 1U] & SCOPE_ADC_MASK) - (s32)mid;
-        s32 b = (s32)((u32)g_ets_bin[i] & SCOPE_ADC_MASK) - (s32)mid;
-        s32 d = b - a;
+    {
+        /* ★ v3.8：过零改成**带符号记忆**，不再是"相邻两 bin 严格变号"。
+         * 真板上出过这事：重建干净了（period_bins 本应 1024、zero 本应 2），
+         * 但恰好有 2 个 bin **精确等于** mid ⇒ `(a>0 && b<0)` 两边都不成立
+         * ⇒ zero=1 ⇒ `period_bins=0`（固件报"数不出一个完整周期"，其实数得出）。
+         * 现在：bin == mid 时**沿用前一个符号**（相当于零点被夹在两个样本之间，
+         * 由下一个非零 bin 决定），与 `tools/protocol.py` 的鲁棒过零同一口径。 */
+        s32 prev = 0;
 
-        sum2 += (u64)(d * d);
-        if (((a > 0) && (b < 0)) || ((a < 0) && (b > 0))) { zc++; }
+        for (i = 0U; i < SCOPE_ETS_BINS; i++) {
+            s32 v = (s32)((u32)g_ets_bin[i] & SCOPE_ADC_MASK) - (s32)mid;
+            s32 sg = (v > 0) ? 1 : ((v < 0) ? -1 : 0);
+
+            if (i != 0U) {
+                s32 a = (s32)((u32)g_ets_bin[i - 1U] & SCOPE_ADC_MASK) - (s32)mid;
+                s32 d = v - a;
+
+                sum2 += (u64)(d * d);      /* rms 仍按"相邻 bin 差分"算，与判据一致 */
+            }
+            if (sg != 0) {
+                if ((prev != 0) && (sg != prev)) { zc++; }
+                prev = sg;
+            }
+        }
     }
     rms         = isqrt_u64(sum2 / (u64)(SCOPE_ETS_BINS - 1U));
     period_bins = (zc >= 2U) ? ((2U * SCOPE_ETS_BINS + (zc / 2U)) / zc) : 0U;
@@ -5102,6 +5390,22 @@ static int ets_capture(void)
     uart_put_u32(zc);
     uart_puts(" awg=");
     uart_put_u32((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) ? 1U : 0U);
+    /* ★ v3.8：本帧用的两个相位量（都是相位 LSB，诊断用）：
+     *   step  = inc/256（每步 1/256 个采样间隔）；
+     *   delta = step − 1024·inc（扣掉"帧起点晚了 1024 个采样"）。
+     *   AWG 29106/36.1 MHz 那档：step=4194304、delta 会是一个完全不同的数 ——
+     *   若 delta == step，说明 1024·inc mod 2^32 == 0（正好整数个周期，理论上也对）。*/
+    uart_puts(" step=");
+    uart_put_u32(step);
+    uart_puts(" delta=");
+    uart_put_u32(delta);
+    /* ★ v3.9：`dN` = 最后一帧的 idxk − idx0 = "第 255 帧的首样本比第 0 帧晚了多少个
+     * 采样"。不丢样本时它正好 = 1024×(phases−1) = 261120；真板上**略大于**它，
+     * 差值就是这 255 个帧边界上被 FIFO 满丢掉的样本数（丢的样本照样计进 ADC_CNT）。
+     * 诊断口径：dN < 261120 说明帧起点退化了（排空/读序号有问题）；dN 远大于 261120
+     * 说明丢样本很多（帧间开销太长 / FIFO 太小），而对齐本身仍然是对的。 */
+    uart_puts(" dN=");
+    uart_put_u32(dN);
     /* ★ 诊断字段（W5A 定位用）：最后一帧 frame_grab() 到底给了多少个样本。
      *   =1024 ⇒ 帧是满的，问题在别处（比如 idx71 没落到 DDS）；
      *   <1024 ⇒ 帧起点相隔 1024±j，ETS 的 bin 映射必错（fifo_drain 空转超时）。 */
@@ -9423,8 +9727,10 @@ int main(void)
     /* =========================================================================
      * v3.5（W5A）：`FMT 5` + `CAP` = ETS 放大视图（256 相位步 × 4 个采样间隔）
      * 假硬件见 §3a：idx71 是**简单影子**（写什么读什么，全 32 位不钳位），
-     * ETS 扫描期间 host_frame_arm() 按 idx71 的高 8 位（= k）把"当前输入波形"
-     * 重写成 w(i + k/256)（w = 周期 4 个采样间隔的 12 位余弦，见 host_ets_wave）。
+     * ETS 扫描期间 host_frame_arm() 按 `idx71 / ets_step_for_awg()`（= k）把
+     * "当前输入波形"重写成 w(i + k/256)（w = 周期 4 个采样间隔的 12 位余弦）。
+     * ★ v3.8：步长不再是常量 —— 假硬件与固件**共用** `ets_step_for_awg()`，
+     *   所以这一节同时钉住"步长公式"本身（§5.5 那条 0x400000 判据）。
      * 判据（任务书的 ①②③④ 全在，另加三条硬锁）：
      *   ① `CAP` 发 1536 B 的 12 bit 打包 payload + 收尾 `# ETS phases=..` 行；
      *      flags = PACK12|ETS、ns 字段仍是 1024；逐 bin 解回来 == 固件的重建缓冲
@@ -9433,12 +9739,14 @@ int main(void)
      *   ③ `ENV 1` 回落 FMT 1（525 B 包络帧、无 PACK12/ETS 位、STAT fmt=1）；
      *      `PRE 1` 也回落 FMT 1（2061 B LE16 帧、STAT fmt=1）；
      *   ④ `FMT 6` → 400（域是 0..5；这一条在 W1/W4 两段各钉过一次）；
-     *   ⑤ 256 个相位步 k<<24 **全到**（假硬件记 bitmask），扫完 idx71 必须回 0；
+     *   ⑤ 256 个相位步 k·step **全到**（假硬件记 bitmask），扫完 idx71 必须回 0；
+     *      且 `step` 必须等于 inc/256（spp=4 ⇒ 0x400000，不是旧的 0x1000000）；
      *   ⑥ 扫描期间**不武装 W7 tap**（假软核一次都没发布 ⇒ pub_cnt 不涨）；
      *   ⑦ 老位流（idx71 读回恒 0）⇒ 501 not_impl，不发垃圾帧。
      * ====================================================================== */
     {
         u32 fv = 0U, ph = 0U, per = 0U, rms = 0U, zero = 0U, i, okpay = 1U;
+        u32 stp = 0U;
         u64 raw2 = 0ULL;
         u32 raw_rms, pub0, wr0, z;
         const u32 pay_bytes = (SCOPE_ETS_BINS * 12U) / 8U;   /* 1536 */
@@ -9501,6 +9809,62 @@ int main(void)
         bad += hcheck("W5A trailer fields: period_bins=1024 zero=2 (one whole period)",
                       (hfield_in(ets, " period_bins=", &per) == 0) && (per == 1024U)
                       && (hfield_in(ets, " zero=", &zero) == 0) && (zero == 2U));
+        /* ★ v3.9：帧起点补偿量从"假设 1024"改成"用 ADC_CNT 量出来"。
+         * 假硬件**不丢样本** ⇒ (idxk − idx0) = 1024k ⇒
+         *   off_k = k·step − 1024k·inc = k·(step − 1024·inc) = k·delta
+         * 与旧公式**逐位相同**，所以上面那些逐 bin 的判据一条都不用改。
+         * 这两条新的钉住两件事：
+         *   ① 假模型的时间基真的在按"每帧 1024 个转换"走（dN 的期望值）；
+         *   ② 新公式在 host 上还原成旧公式（抽 0/1/127/255 四点反解回步号）。 */
+        {
+            u32 dn = 0U;
+
+            bad += hcheck("W5A dN = 1024*(phases-1) on the host fake (no drops)",
+                          (hfield_in(ets, " dN=", &dn) == 0)
+                          && (dn == (SCOPE_ETS_GRAB * (SCOPE_ETS_PHASES - 1U))));
+        }
+        {
+            const u32 probe_k[4] = { 0U, 1U, 127U, SCOPE_ETS_PHASES - 1U };
+            u32 dlt = ets_delta_for_awg();
+            u32 q, same = 1U;
+
+            for (q = 0U; q < 4U; q++) {
+                if (ets_k_of_phase(probe_k[q] * dlt) != probe_k[q]) { same = 0U; }
+            }
+            bad += hcheck("W5A off_k == k*delta on the host fake (identical to the old formula)",
+                          same != 0U);
+        }
+        /* ★ v3.8（W5A 收尾）：**步长公式本身**。上板拿到的 phase_off 增量必须按
+         * "当前信号每周期几个采样点"算，而不是写死：
+         *   偏置 d 让波形提前 d/inc 个采样间隔 ⇒ step = inc/256。
+         * 粗调档（idx51 写 0、inc 来自 div 常量表）是最容易漏掉的一条分支 ——
+         * `AWG 28935` 在 fs=115740 时正好落在 fs/4 的粗调网格上（div=2）。
+         * 旧常量 2^24 是"1/256 个**周期**" = spp/256 个采样间隔，本板 spp=4..116 ⇒ 偏大 16…29 倍。 */
+        hsend("AWG 28935 200 128 tri");
+        bad += hcheck("W5A step (coarse div=2): inc=2^30 => step=0x400000, x256 == inc",
+                      (g_awg_inc == 0U)
+                      && (ets_step_for_awg() == 0x00400000UL)
+                      && ((ets_step_for_awg() * 256U) == 0x40000000UL));
+        /* inc=2^30 时 1024·inc = 2^40 ≡ 0 (mod 2^32) ⇒ 帧起点天然对齐，delta == step */
+        bad += hcheck("W5A delta == step when 1024*inc == 0 mod 2^32 (frame-aligned)",
+                      ets_delta_for_awg() == ets_step_for_awg());
+        hsend("AWG 29106 200 128 tri");     /* 细调档：spp≈3.98，inc≈1.08e9 */
+        bad += hcheck("W5A step (fine): step x256 == inc (+-128) via u64, not the old 2^24",
+                      (g_awg_inc != 0U)
+                      && (ets_step_for_awg() != (u32)SCOPE_ETS_STEP)
+                      && (((ets_step_for_awg() * 256U) + 128U) >= g_awg_inc)
+                      && ((ets_step_for_awg() * 256U) <= (g_awg_inc + 128U)));
+        /* ★ 第二条：非整数周期档必须真的减掉 1024·inc（否则 255 帧累计漂几个周期） */
+        bad += hcheck("W5A delta = step - 1024*inc (frame advance compensated, mod 2^32)",
+                      (ets_delta_for_awg() != ets_step_for_awg())
+                      && (ets_delta_for_awg()
+                          == (u32)(ets_step_for_awg()
+                                   - (u32)((u64)g_awg_inc * (u64)SCOPE_ETS_GRAB))));
+        bad += hcheck("W5A trailer step=/delta= == what the RTL was given",
+                      (hfield_in(ets, " step=", &stp) == 0)
+                      && (stp == ets_step_for_awg())
+                      && (hfield_in(ets, " delta=", &stp) == 0)
+                      && (stp == ets_delta_for_awg()));
         /* ② 判据：同一波形按 **1 个采样间隔**直采的相邻差分 RMS。
          * 注意这就是"原始帧"本身：k=0 那一帧假硬件给的是 v[i] = w(i + 0/256) = w(i)，
          * 也就是 ADC 一帧里的 1024 个样本 —— 所以这条比的正是"重建视图 vs 原始帧"。
@@ -9516,7 +9880,7 @@ int main(void)
                       (hfield_in(ets, " rms=", &rms) == 0)
                       && (rms >= 1U) && (rms <= 20U)
                       && (raw_rms > 1000U) && ((rms * 50U) < raw_rms));
-        bad += hcheck("W5A all 256 phase steps k<<24 walked (no hole in the grid)",
+        bad += hcheck("W5A all 256 phase steps k*delta walked (no hole in the grid)",
                       (g_host_ets_seen_cnt == SCOPE_ETS_PHASES)
                       && ((g_host_ets_wr - wr0) >= (SCOPE_ETS_PHASES + 2U)));
         bad += hcheck("W5A idx71 restored to 0 after the scan (phase_off=0)",

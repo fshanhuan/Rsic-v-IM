@@ -704,7 +704,7 @@ typedef signed long long   s64;
 #define SCOPE_FMT_ETS     5U
 
 /* ---- W5A：ETS 放大视图的规模（全部是"契约数字"，不是实现细节）---------------
- *   SCOPE_ETS_PHASES  相位步数（每步 1/256 周期 = 2^32/256）
+ *   SCOPE_ETS_PHASES  相位步数（每步 1/256 个**采样间隔**）
  *   SCOPE_ETS_SPAN    视图覆盖的**采样间隔数**（= 4）
  *   SCOPE_ETS_BINS    输出点数 = PHASES × SPAN = 1024
  *   为什么 SPAN 是 4：fs = 116,425 Sa/s、AWG 最高档 29,106 Hz ⇒ **4.0 样本/周期**
@@ -716,7 +716,11 @@ typedef signed long long   s64;
 #define SCOPE_ETS_PHASES  256U
 #define SCOPE_ETS_SPAN    4U
 #define SCOPE_ETS_BINS    (SCOPE_ETS_PHASES * SCOPE_ETS_SPAN)   /* 1024 */
-#define SCOPE_ETS_STEP    0x01000000UL        /* 2^32 / 256 = 1/256 周期 */
+/* ★ v3.8：**这个常量不再是步长**，只是"没有 AWG 时"的回落值 / 老位流探针值。
+ *   真正的步长 = inc/256，由 `ets_step_for_awg()` 在运行时算（scope_v1.c §2b）：
+ *   偏置 d 让波形沿时间轴提前 d/inc 个**采样间隔**，要 1/256 个采样间隔 ⇒
+ *   step = inc/256（= 2^24/spp）。写死 2^24 只在 spp=256 时对，本板 spp=2..116。 */
+#define SCOPE_ETS_STEP    0x01000000UL        /* 回落值：无 AWG 时用（= 1/256 周期@spp=256） */
 #define SCOPE_ETS_GRAB    SCOPE_NS_MAX        /* 每步取一帧 = 1024 点 */
 /* 整条扫描的时间预算：256 × (8.8 ms 采集 + 开销) ≈ 2.3 s；给 8 s 上限只是为了
  * "坏位流不挂死"（每个相位步喂一次狗，正常路径远不会碰到这个上限）。 */
