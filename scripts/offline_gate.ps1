@@ -8,7 +8,7 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the eleven testbenches;
+#   * compile + run of the thirteen testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC);
 #   * the committed generated files (prog.hex, sw/ps/rv_prog.h,
 #     sw/ps/rv_zip_prog.h, sw/ps/rv_deep_prog.h, sim/prog_zip.hex,
