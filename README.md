@@ -247,7 +247,7 @@ iverilog -g2012 -o nul board/rec_mmio.sv
   `wdt_feed()`）。**命令会占住约 9.4 s**（`fn_bode()` 里出不来）—— 要"≤5 ms 返回 + 后台扫"得等
   PL 扫频器，见 [`docs/决策_J2_BODE.md`](docs/决策_J2_BODE.md) §7。本版顺带修掉 BODE 每帧白等
   W7 tap **222 ms**（128 点 **65.8 s → 4.72 s**），并给每点加硬超时（超限 ⇒ `503 bode_timeout`）
-- 门禁 `scripts\offline_gate.ps1` **35 项**、`diag/test_raw_replay.py` 32 项、
+- 门禁 `scripts\offline_gate.ps1` **37 项**、`diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项、
   `tools/protocol.py`（自测，含 FMT 5 + 三条坏帧禁令）与
   `tools/plot_capture.py --selftest`（**17 项**）

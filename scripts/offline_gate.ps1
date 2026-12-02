@@ -516,6 +516,34 @@ Invoke-Sim -Name 'tb_rv_deep' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_rv_deep.sv', 'board\rv_deep.sv')
 
+# --- J1: the deep-envelope PROGRAM on a real CPU -------------------------------
+# `tb_rv_deep` only drives the register window with bus transactions; it never
+# executes sim/prog_deep.hex.  This bench runs the real myCPU against the real
+# rv_deep + a behavioural deep_mem and compares all 1024 buckets byte for byte
+# against sim/deep_env_ref.hex over 5 vectors (n up to the full 131072 ring),
+# plus the "PS steals idx17 on the very cycle the CPU samples it" case.
+$deepProgSources = @('-I', 'rtl', 'sim\tb_rv_deep_prog.sv',
+    'board\board_top.sv', 'board\rv_bridge.sv', 'board\rv_deep.sv',
+    'board\rec_mmio.sv', 'board\axil_slave.sv', 'board\soc_bus.sv',
+    'board\sync_mem.sv', 'board\sync_mem_dp.sv', 'board\dram_shared.sv',
+    'board\reset_sync.sv', 'board\ps_ctrl.sv', 'board\uart_tx.sv',
+    'board\uart_rx.sv', 'board\trigger_unit.sv', 'board\awg_dds.sv',
+    'board\dac0832.sv', 'board\xadc_sampler.sv', 'board\boot_loader.sv')
+$deepProgSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
+                      ForEach-Object { $_.FullName })
+Invoke-Sim -Name 'tb_rv_deep_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources $deepProgSources
+
+# --- J2: the PL sweep engine (idx72..78) ---------------------------------------
+# Arm once, walk N geometric points, fill a 256x16 table; the firmware only packs
+# the reply.  Covers the register face (reset values, no clamping, idx79 free),
+# bit-exact `tuning`, the table vs a Python fixed-point reference, abort, cfg_err,
+# the frame_grab collision (pop_err) and the sample watchdog (stall_err).
+Invoke-Sim -Name 'tb_bode_eng' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_bode_eng.sv', 'board\bode_eng.sv', 'board\rec_mmio.sv')
+
 # The compressor program itself.  The RV32 image sim\prog_zip.hex is executed by
 # the real myCPU against a behavioural model of idx26..33, and the 198-word
 # stream it produces must equal the Python reference encoder byte for byte

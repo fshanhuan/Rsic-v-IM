@@ -35,6 +35,17 @@
  *   iverilog -g2012 -o sim/build/tb_awg.vvp sim/tb_awg.sv \
  *       board/rec_mmio.sv board/xadc_sampler.sv board/awg_dds.sv board/dac0832.sv
  *   vvp sim/build/tb_awg.vvp
+ *
+ * ★★ R5-lite（2026-12-02）：`awg_dds` 的输出改成**三级流水**（WNS 门禁逼的，
+ *    见 board/awg_dds.sv 文件头）⇒ `code`/`valid` 相对 `sample_tick` 从 1 拍
+ *    变成 3 拍。**本台子一个判据都没改**，原因写清楚（免得后人以为漏了）：
+ *      · 所有抓码都走 `cap_codes()`：它等 `awg_valid` 才记一个码，**与延迟无关**
+ *        （每个 tick 恰好一个 valid，序列逐值不变）；
+ *      · `chk_shape8()` 本来就允许循环移位（相位起点未知），晚 2 拍只改起点；
+ *      · T5 的 `dac_d === awg_code` 比的是**稳态**：dac0832 在 `awg_valid` 那一拍
+ *        锁存 `code`，两者仍然同拍产生 ⇒ 锁存关系不变（只多等了两拍才落定）。
+ *    改流水段数时**不需要**动本文件；只有"tick 之后第 N 拍读"的台子
+ *    （`sim/tb_ets_phase.sv` 的 PIPE_LAT）才需要跟着改。
  * ============================================================================= */
 module tb_awg;
 

@@ -78,7 +78,7 @@ v1 的尾部顺序是 `… fmt= env= [fsbad=1] dbg=…`。v2 在其后按**固�
 ### 2.3 `BODE` —— 扫频幅频（需要 AWG）
 
 ```
-语法   BODE [points]            缺省 12；允许 4..16
+语法   BODE [points]            缺省 12；允许 4..256
 成功   # BODE n=<points> f=<hz>,<hz>,… a=<vpp>,<vpp>,…
                                   第一行：频率表与各点**时域峰峰值**（12 位码）
        # BODE re=<n>,… im=<n>,…    第二行：128 点 FFT 的实部/虚部（档案口径）

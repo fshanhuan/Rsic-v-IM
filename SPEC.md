@@ -105,7 +105,7 @@
 | `PROD <0\|1\|2>`（别名 `STOP`） | 连续出帧；2 = 触发门控 + **块门控**（`idx38.bit3`，v2.1） | `# OK PROD 2` / `# OK STOP`；块门控生效时 `STAT blk=1` |
 | `DAC <0..255>` | 软件写 DAC（先清 idx22.en + idx51，两条都交还 DDS） | `# OK DAC 128 dds=0` |
 | `AWG <hz> [amp] [off] [shape]`（`AWG 0` 关） | 硬件波形发生器（v2.1：`idx22`/`idx51` 已译码；shape = 0/1/2/3 或 sin/tri/sq/saw） | `# OK AWG hz=1000 f=1000 div=15 inc=0x0232e872 shape=1 amp=128 off=128 mode=fine` / `# OK AWG off` |
-| `BODE [points]` | 扫频幅频/相频（4..16 点，缺省 12；v2.1，依赖 AWG）；`a=` 为**时域峰峰值**（12 位码），`re/im` 为 128 点 FFT | 三行：`# BODE n=12 f=100,…,19953 a=…` / `# BODE re=… im=…` / `# BODE done=1` |
+| `BODE [points]` | 扫频幅频/相频（**4..256** 点，缺省 12；v2.1 起，依赖 AWG）；`a=` 为**时域峰峰值**（12 位码），`re/im` 为 128 点 FFT。v1.2.0 起点数到 256（命令占住约 9.4 s，逐点喂狗）；v1.3.0 起另有 `BODE <n> auto`（PL 自主扫，立刻返回，只出 `a=`） | 三行：`# BODE n=12 f=100,…,19953 a=…` / `# BODE re=… im=…` / `# BODE done=1` |
 
 > 计数口径：命令表 **v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条，v2.2 = 21 条**
 > （`= 固件 CMDS[]` 的正式命令数，`HELP` 逐条打出来）。

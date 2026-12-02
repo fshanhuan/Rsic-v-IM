@@ -76,6 +76,20 @@
  *     ② `.INIT_48(16'h011B)`（bit8 使能 + 通道 0x1B），INIT_41/42 一位没动；
  *     ③ 新端口 `adc_p11/adc_n11` + `vauxp_bus/vauxn_bus`，其余 15 对仍钉 0。
  *   ⇒ `CH 0/1/2`、`idx39` 从此真的生效；判据 #11/#12/#13/#14/#15/#21 全部吊在这上面。
+ *
+ * ★★ J2（2026-12-02）：**BODE 自主扫频器的硬件半边**（`board/bode_eng.sv`）。
+ *   一句话：ARM 写一次描述字（f0 / 等比 Q16 / 点数 / 幅度）+ arm 就返回，PL 在
+ *   后台按等比序列逐点改 AWG → 等 settle → 弹 1024 个样本算 min/max（vpp）→ 存表。
+ *   **软核不参与**（6 位 MMIO 索引到不了 idx72..78，见 docs/决策_J2_BODE.md §7.2）。
+ *   本文件只改三处（都不动既有契约）：
+ *     ① idx72..78 的边带接进 rec_mmio（§3 的 u_rec 端口列表）；
+ *     ② FIFO 弹出通路合并：`adc_rd_en_total = adc_rd_en | adc_rd_en_bode`，
+ *        采样器的 `rd_en` 与 rv_zip 的 tap 抽头都改用它（**多一个主、不另开路径**）；
+ *     ③ tuning/amp 的 2:1 mux，并且**先打一拍**再给 awg_dds（§3e）——
+ *        `u_awg` 是全设计最差 setup 路径，mux 打进组合链会直接压穿 WNS。
+ *   互斥：bode_eng 忙时如果固件那一路弹了 FIFO（`CAP`/`MEAS` 的 fifo_drain），
+ *   bode_eng **立刻收工**并置 ST.pop_err，绝不产出一张静默少样本的表（§3e ②）。
+ *   顶层端口、BD、XDC **一个都没动**（全部端口在模块内部）。
  * ============================================================================= */
 module board_top_ps_rec #(
     parameter IROM_WORDS = 16384,
@@ -371,6 +385,26 @@ module board_top_ps_rec #(
     logic        deep_rd_en_cpu;
     logic [16:0] deep_rd_addr_cpu;
 
+    /* ★ J2（2026-12-02）：BODE 扫频器（board/bode_eng.sv）的边带
+     *   —— 描述字/状态 ↔ rec_mmio（idx72..78），FIFO 弹出 ↔ xadc_sampler，
+     *   tuning/amp ↔ awg_dds（经 §3e 的 2:1 mux + **打一拍**）。
+     *   声明放在这里是因为 rec_mmio 的例化（下面）比 §3e 更早。 */
+    logic        bode_arm, bode_abort;
+    logic [31:0] bode_f0, bode_ratio_q16;
+    logic [ 8:0] bode_n;
+    logic [ 7:0] bode_amp;
+    logic [15:0] bode_settle_us;
+    logic [ 7:0] bode_tbl_addr;
+    logic        bode_tbl_wr;
+    logic [15:0] bode_vpp;
+    logic        bode_busy, bode_done, bode_cfg_err, bode_pop_err, bode_stall_err;
+    logic [ 7:0] bode_ndone, bode_cur;
+    logic [31:0] bode_tuning;         // bode_eng 的当前点频率字
+    logic [ 7:0] bode_tune_amp;       // bode_eng 的幅度（idx76 的影子）
+    logic        bode_owns;           // 1 = bode_eng 在驱动 tuning/amp
+    logic        adc_rd_en_bode;      // bode_eng 的弹出单拍
+    logic        adc_rd_en_total;     // = PS 弹出 | bode 弹出 → 采样器 rd_en
+
     /* v3.0 配置写通道边带：rec_mmio（idx23/24/25）↔ xadc_sampler（DRP 低优先级写）
      * 为什么要在板级连这一对：XADC 的序列器只能在运行时用 DRP 改，
      * 而 DRP 总线是采样器独占的 ⇒ 写请求必须交进采样器，由它在空闲拍插入。 */
@@ -399,9 +433,12 @@ module board_top_ps_rec #(
     /* ★ W7 tap 抽在**弹出**上（不是 FIFO 写入）：`pop_en` 必须与采样器内部的
      *   `do_rd = rd_en && (cnt != 0)` 逐拍同义，所以由顶层这三根现成信号合成；
      *   数据就是被弹出的那个队头样本。抓 pop 才按构造对齐 ARM 的那一帧
-     *   （fifo_drain 是边到边弹，FIFO 永远不满，见 board/rv_zip.sv 端口注释）。 */
+     *   （fifo_drain 是边到边弹，FIFO 永远不满，见 board/rv_zip.sv 端口注释）。
+     * ★ J2（2026-12-02）：弹出通路现在有**两个主**（PS 的 idx38.bit2 与 bode_eng，
+     *   见 §3e）⇒ tap 抽的是**合并后**的总弹出（谁弹的都算一次）。 */
     logic        adc_pop;
-    assign adc_pop = adc_rd_en && (adc_level != 11'd0);
+    assign adc_rd_en_total = adc_rd_en | adc_rd_en_bode;
+    assign adc_pop = adc_rd_en_total && (adc_level != 11'd0);
     /* ★ J1：rv_deep（idx16..20 深存储只读窗口）的 PS 读视图也并进来 —— rec_mmio
      *   的读数据是纯 OR（`rdata = rd_adc | rd_sys | rv_rdata`，rec_mmio.sv:871），
      *   三路互不重叠（rv_bridge 认 21/55..63，rv_zip 认 26..33，rv_deep 认
@@ -437,6 +474,11 @@ module board_top_ps_rec #(
      *   dac_src_awg = awg_en | (dds_tuning != 0)
      *   ⇒ `AWG_CFG.en=1` **赢过** idx34；`REC_DDS != 0` 也让 DDS 拥有 DAC（H4）。
      *   要交还软件 DAC：写 idx22 的 en=0 **且** 写 idx51=0。
+     * ★ J2（2026-12-02）：第二项现在比的是 **`awg_tuning_q`**（tuning 经过 §3e 的
+     *   mux + 打拍之后的那个寄存器值），不再是 `dds_tuning` 本身 —— 因为 BODE
+     *   扫频期间 DDS 看到的是 bode_eng 的频率字，而固件可能压根没写过 idx51。
+     *   判据必须与 awg_dds 内部 `run = en | (tuning != 0)` 用同一根线，否则会出现
+     *   一拍"tuning 非 0 但 DAC 仍选软件通路"的错位。idx51 的行为本身逐位不变。
      * ★ 写脉冲也跟着切：AWG 模式下 DAC 只在 `awg_valid`（每个采样节拍一拍）更新，
      *   idx34 的写脉冲根本到不了 dac0832 —— 这就是 H4 说的"idx34 写无效"。
      * ======================================================================= */
@@ -449,6 +491,11 @@ module board_top_ps_rec #(
      * 一根线直连 rec_mmio.ets_phase → awg_dds.phase_off，中间没有任何加工：
      * 写寄存器 = 下一拍查表相位就偏了（ETS 靠这个平移时间轴）。 */
     logic [31:0] ets_phase;
+    /* ★ J2（2026-12-02）：tuning / amp 的 2:1 mux（PS 的 idx51/idx22 vs bode_eng）
+     * 与**必须存在的那一拍寄存器**（§3e）。
+     *   awg_tuning_q / awg_amp_q 才是送进 awg_dds 的线 —— 频率字延迟 1 拍无害。 */
+    logic [31:0] awg_tuning_mux, awg_tuning_q;
+    logic [ 7:0] awg_amp_mux,    awg_amp_q;
     logic [ 7:0] awg_code;
     logic        awg_valid;
     logic        dac_sw_wr;           // rec_mmio → idx34 写脉冲（软件 DAC）
@@ -546,6 +593,26 @@ module board_top_ps_rec #(
         /* ★ W5A（2026-12-01）：idx71 ETS_PHASE → awg_dds.phase_off（§3c 的 .phase_off） */
         .ets_phase (ets_phase),
 
+        /* ★ J2（2026-12-02）：idx72..78 BODE 扫频器（bode_eng，见 §3e）。
+         *   7 个号全是 PS 专页（软核 6 位索引到不了）⇒ 这里没有 CPU 写口。 */
+        .bode_arm       (bode_arm),
+        .bode_abort     (bode_abort),
+        .bode_f0        (bode_f0),
+        .bode_ratio_q16 (bode_ratio_q16),
+        .bode_n         (bode_n),
+        .bode_amp       (bode_amp),
+        .bode_settle_us (bode_settle_us),
+        .bode_tbl_addr  (bode_tbl_addr),
+        .bode_tbl_wr    (bode_tbl_wr),
+        .bode_vpp       (bode_vpp),
+        .bode_busy      (bode_busy),
+        .bode_done      (bode_done),
+        .bode_cfg_err   (bode_cfg_err),
+        .bode_pop_err   (bode_pop_err),
+        .bode_stall_err (bode_stall_err),
+        .bode_ndone     (bode_ndone),
+        .bode_cur       (bode_cur),
+
         // ADC / FIFO
         .adc_en (adc_en), .adc_clr_ovf (adc_clr_ovf), .adc_rd_en (adc_rd_en),
         .adc_ch0 (adc_ch0), .adc_ch1 (adc_ch1), .adc_ch1_en (adc_ch1_en),
@@ -637,7 +704,10 @@ module board_top_ps_rec #(
         .ch0 (adc_ch0), .ch1 (adc_ch1), .ch1_en (adc_ch1_en),
         .daddr (drp_daddr), .den (drp_den), .dwe (drp_dwe), .di (drp_di),
         .do_ (drp_do), .drdy (drp_drdy),
-        .rd_en (adc_rd_en), .clr_ovf (adc_clr_ovf),
+        /* ★ J2：弹出请求 = PS 那一路（idx38.bit2）| bode_eng 那一路（§3e）。
+         *   采样器内部仍然是 `do_rd = rd_en && (cnt != 0)`，**一行没改**；
+         *   两条路都只是"请求弹出"，谁也不会绕过队列。 */
+        .rd_en (adc_rd_en_total), .clr_ovf (adc_clr_ovf),
         .rd_data (adc_rd_data), .level (adc_level),
         .full (adc_full), .overflow (adc_ovf), .sample_cnt (adc_cnt),
         .last_data (adc_last), .sample_stb (adc_sample_stb),
@@ -758,8 +828,119 @@ module board_top_ps_rec #(
         .depth    (deep_depth)
     );
 
+    /* ================= 3e. J2（2026-12-02）：BODE 扫频器 bode_eng =================
+     * 一句话：**arm 一次、后台自己扫完**。寄存器面（idx72..78）在 rec_mmio，
+     * 状态机 + 256×16 结果表在 `board/bode_eng.sv`，这里只做三件事：
+     *   ① 把描述字/状态接过去；
+     *   ② 把 bode_eng 的弹出请求并进**同一条** FIFO 弹出通路（不另开采样路径）；
+     *   ③ tuning / amp 的 2:1 mux，**并且先把 mux 输出打一拍**再给 awg_dds。
+     *
+     * ★★★ 为什么 ②③ 要这样接（这两条是本模块最容易被改坏的地方）：
+     *
+     * ② FIFO 通路（复用 `fifo_drain` 那套，不另开采样路径）：
+     *    `adc_rd_en_total = adc_rd_en(PS 写 idx38.bit2) | adc_rd_en_bode`
+     *    → 采样器的 `rd_en`（那里仍是 `do_rd = rd_en && cnt != 0`，一行没改）。
+     *    数据就是 `adc_rd_data`（= `mem[rp]` 的组合窥视），与 rv_zip 的 tap 抽头
+     *    同一个口径：**弹出那一拍的队头**。所以 bode_eng 不需要第二个采样口，
+     *    也不需要碰 FIFO 指针/level。
+     *    ★ 互斥（做了，不是留给固件串行化）：bode_eng 的 `ps_pop` 接的就是
+     *      `adc_rd_en`（固件那一路）。busy 期间只要它弹一次，bode_eng 立刻收工并
+     *      置 `pop_err`（ST.bit3）—— 因为被抢走一个样本会让表**静默少样本**。
+     *      反过来"busy 时挡掉 PS 的弹出"会改 idx38 的既有契约（H3 钉过的），
+     *      代价更大。所以是"不挡、一撞就停 + 可见原因"。
+     *
+     * ③ 时序（`docs/决策_100MHz可行性.md` 第一条）：
+     *    全设计 10 条最差 setup 路径**全部**在 u_awg（`ph_reg[0] → code_reg[*]`，
+     *    26.207 ns，WNS 只剩 +0.854 ns）。给 `tuning` 加一级 mux 等于把一条新的
+     *    组合路径塞进 DDS 的输入端，而 `tuning` 在 DDS 内部直接进 `inc`（相位
+     *    加法器 → 查表 → 插值 DSP），所以**必须先把 mux 的输出打进一拍寄存器**：
+     *         awg_tuning_mux = bode_owns ? bode_tuning : dds_tuning
+     *         awg_tuning_q  <= awg_tuning_mux          // ← 这一拍是硬要求
+     *         awg_dds.tuning = awg_tuning_q
+     *    频率字延迟 1 拍**无害**：相位累加器只关心"每个 sample_tick 加多少"，
+     *    晚一拍开始与早一拍开始，在 settle 之后完全等价（采样器周期 312 拍，
+     *    1 拍只是 0.3% 的一个样本间隔）。
+     *    `amp` 一起打拍、一起 mux：它进的是 awg_dds 的 `amp_scale`（一个 18 位
+     *    乘法 + 钳位），同样在"查表前的乘法链"附近，而且 BODE 要求"幅度也由
+     *    BODE_AMP 给"，所以两根本来就得成对切换。
+     *    ★ 打拍之后 `awg_dds.tuning` 前只有 dds_tuning_r（rec_mmio 里的寄存器）
+     *      与 bode_eng 的 tuning（也是寄存器）两级 D 触发器 + 1 个 LUT2 的 mux。
+     *
+     * ★ 谁赢：`bode_owns`（= bode_eng 的 busy）赢。扫频期间 PS 写 idx51/idx22.amp
+     *   不生效（写进去的是影子，mux 不选它）；扫完/中止立刻交还 PS。
+     *   shape/offset/duty/en **不过 mux**：BODE 不动它们，固件要先按 `AWG <hz>`
+     *   那条路径把 idx22 写好（BODE 只接管"频率字 + 幅度"）。
+     *
+     * ★ DDS 拥有 DAC 的判据也要跟着换成**打拍后的值**（`awg_tuning_q`）：
+     *   awg_dds 自己算的是 `run = en | (tuning != 0)`，板级 mux 必须用**它看到的那
+     *   根线**，否则会出现"BODE 已经把 tuning 拉非 0、DAC 却还选着软件通路"的一拍
+     *   错位（BODE 扫频时固件通常没写 awg_en）。
+     * ======================================================================== */
+
+    /* ---- tuning / amp 的 2:1 mux：BODE 优先 ---- */
+    assign awg_tuning_mux = bode_owns ? bode_tuning   : dds_tuning;
+    assign awg_amp_mux    = bode_owns ? bode_tune_amp : awg_amp;
+
+    /* ---- ★ 硬要求：mux 之后**必须先打一拍**再进 awg_dds（理由见上面 ③）---- */
+    always_ff @(posedge fclk) begin
+        if (rst) begin
+            awg_tuning_q <= 32'd0;
+            awg_amp_q    <= 8'd0;
+        end else begin
+            awg_tuning_q <= awg_tuning_mux;
+            awg_amp_q    <= awg_amp_mux;
+        end
+    end
+
+    bode_eng #(
+        .CLK_HZ     (CLK_HZ),               // 与采样器默认值同源（Hz → 相位字）
+        .CYC_PER_US (CLK_HZ / 1_000_000),   // 1 µs = 36 拍 @36.111 MHz
+        .CAP_NS     (1024),                 // 每点 1024 个样本（与一帧同长）
+        .MAX_PTS    (256)                   // 表深 = 点数上限
+    ) u_bode (
+        .clk            (fclk),
+        .rst            (rst),
+
+        /* 描述字（rec_mmio idx72..76 的影子） */
+        .cfg_f0         (bode_f0),
+        .cfg_ratio_q16  (bode_ratio_q16),
+        .cfg_n          (bode_n),
+        .cfg_amp        (bode_amp),
+        .cfg_settle_us  (bode_settle_us),
+        .cfg_arm        (bode_arm),
+        .cfg_abort      (bode_abort),
+        .sample_period  (adc_period),       // idx64：只给采样看门狗定标
+        /* ★ idx48 RATE_DIV 也要给它：抽取比 R 时"进 FIFO 的样本"间隔 = period×R 拍，
+         *   看门狗不乘 R 会在 `RATE 256` 一档误报 stall_err（见 bode_eng 头）。 */
+        .sample_rate_div (adc_rate_div),
+
+        /* FIFO 弹出通路（与 frame_grab 共用，见上面 ②） */
+        .fifo_level     (adc_level),
+        .fifo_data      (adc_rd_data),
+        .fifo_pop       (adc_rd_en_bode),
+        .ps_pop         (adc_rd_en),        // 固件那一路的弹出 = 互斥检测的输入
+
+        /* AWG（经上面的 mux + 打拍） */
+        .tuning         (bode_tuning),
+        .amp            (bode_tune_amp),
+        .owns           (bode_owns),
+
+        /* 结果表分页读口 */
+        .tbl_addr       (bode_tbl_addr),
+        .tbl_wr         (bode_tbl_wr),
+        .tbl_rdata      (bode_vpp),
+
+        /* 状态 → idx77 */
+        .busy           (bode_busy),
+        .done           (bode_done),
+        .cfg_err        (bode_cfg_err),
+        .pop_err        (bode_pop_err),
+        .stall_err      (bode_stall_err),
+        .ndone          (bode_ndone),
+        .cur            (bode_cur)
+    );
+
     /* ================= 3c. v2：DDS → DAC 的实线（RTL-A 的核心） =================
-     * 数据流：
      *   idx34 ─┐
      *          ├─ mux（§3a 的 dac_src_awg）─> dac0832 ─> 13 根引脚 ─> DAC0832 芯片
      *   awg_dds┘                                   └─> dac_d（锁存后的引脚字节）→ idx58
@@ -778,17 +959,19 @@ module board_top_ps_rec #(
         .en     (awg_en),
         .shape  (awg_shape),
         .div    (awg_div),
-        .amp    (awg_amp),
+        .amp    (awg_amp_q),            // ★ J2：经 §3e 的 mux + 打一拍
         .offset (awg_offset),
         .duty   (awg_duty),
-        .tuning (dds_tuning),
+        .tuning (awg_tuning_q),         // ★ J2：同 mux + 打一拍（时序硬要求）
         .phase_off (ets_phase),         // ★ W5A：idx71 ETS_PHASE
         .sample_tick (adc_sample_stb),
         .code   (awg_code),
         .valid  (awg_valid)
     );
 
-    assign dac_src_awg  = awg_en | (dds_tuning != 32'd0);
+    /* ★ J2：判据用**打拍后**的 `awg_tuning_q`（= awg_dds 真正看到的那根线），
+     *   理由见 §3e 末尾。tuning_q 是寄存器输出，这里只是比较，不进 DDS 的乘法链。 */
+    assign dac_src_awg  = awg_en | (awg_tuning_q != 32'd0);
     assign dac_mux_data = dac_src_awg ? awg_code  : dac_sw_data;
     assign dac_mux_wr   = dac_src_awg ? awg_valid : dac_sw_wr;
 

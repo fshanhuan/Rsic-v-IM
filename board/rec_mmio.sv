@@ -67,6 +67,26 @@
  *   ★ 这一号**没有**"只写/只读"的拆分，也没有动作位：写什么读什么，一个纯粹的水平
  *     寄存器。固件侧 `FMT 5` 是另一路的工作，RTL 只负责这个字段。
  *
+ * ★★ J2（2026-12-02）：新增 **idx72..78 `BODE` 扫频器的寄存器面**（PS 专页）。
+ *   本模块只做"存配置 / 出单拍命令 / 收状态"，扫频状态机与 256×16 结果表在
+ *   `board/bode_eng.sv`（它要 FIFO 的 level/rd_data 与 AWG 的 tuning，
+ *   这两样都不在本模块手里）—— 与 idx65..70 对 deep_mem 的分工逐字同型。
+ *     72 BODE_CFG   RW  bit0 arm（单拍）bit1 abort（单拍）[23:8] settle_us
+ *     73 BODE_F0    RW  起始频率 Hz（u32）
+ *     74 BODE_RATIO RW  等比因子 Q16（与固件 bode_freq_list 同口径）
+ *     75 BODE_N     RW  点数 1..256（**不钳位**，越界由 bode_eng 报 cfg_err）
+ *     76 BODE_AMP   RW  AWG 幅度 0..255
+ *     77 BODE_ST    RO  bit0 busy bit1 done bit2 cfg_err bit3 pop_err bit4 stall_err
+ *                       [15:8]=ndone [23:16]=cur
+ *     78 BODE_TBL   RW  写 = 设表地址；读 = 该点 vpp（16 位）
+ *   ★ 为什么是 72 起（核实记录）：本文件到 W5A 为止最大译码号是 71；`board/` 目录
+ *     下的所有 .sv 里 72..79 出现 0 次；`docs/寄存器表_v1.csv` 寄存器行到 71 结束。
+ *     唯一的重叠是 `docs/决策_ETS_TDC方案.md:49` 的一条**文档级计划**
+ *     （TDC 直方图想用 72..75，RTL 一行没有）。BODE 要 7 个号，取舍见下面
+ *     "J2 的偏离"一节。
+ *   ★ 软核到不了这 7 个号（6 位索引 ⇒ 最大 63）⇒ 它们和 64..71 一样是 PS 专页，
+ *     这正是 docs/决策_J2_BODE.md §7.3 的架构判断（CPU 不参与）。
+ *
  * ★ 2026-11-29：idx47..50 从"仅占号"变成**真有 RTL**（v1 采集引擎的寄存器面）：
  *   47/48/49 是纯配置影子（这里存，采样器用）；50 是命令/状态（单拍动作）；
  *   54 是只读状态（帧边界粘滞位 + frame_cnt/frame_pos）。
@@ -230,6 +250,30 @@ module rec_mmio (
      * 所以本寄存器**不改变 AWG 频率**，只平移输出相位（ETS 的时间轴）。
      * 复位 0 ⇒ 上电与"没有这个功能"逐点相同。 */
     output logic [31:0] ets_phase,      // idx71 ETS_PHASE：AWG 输出相位偏置
+
+    /* ---- J2（2026-12-02）：idx72..78 = BODE 扫频器 `board/bode_eng.sv` 的寄存器面 ----
+     * 与 idx65..70 对 deep_mem 的分工**逐字同型**：本模块只"存配置 / 出单拍命令 /
+     * 收状态"，扫频的状态机与 256×16 的结果表都在 bode_eng 里（它要 FIFO 的
+     * level/rd_data 与 AWG 的 tuning，这两样都不在本模块手里）。
+     * ★ 为什么是 72..78（核实记录见文件头 "J2" 那一段）：
+     *   rec_mmio 原来解到 71（W5A ETS_PHASE），72..127 一个号都没译码。 */
+    output logic        bode_arm,        // idx72.bit0：**单拍**（写 1 触发一次）
+    output logic        bode_abort,      // idx72.bit1：**单拍**（写 1 停）
+    output logic [31:0] bode_f0,         // idx73 起始频率 Hz
+    output logic [31:0] bode_ratio_q16,  // idx74 等比因子 Q16
+    output logic [ 8:0] bode_n,          // idx75 点数（1..256，**不钳位**，越界由 bode_eng 报 cfg_err）
+    output logic [ 7:0] bode_amp,        // idx76 AWG 幅度
+    output logic [15:0] bode_settle_us,  // idx72[23:8] settle（µs，0 = 不等）
+    output logic [ 7:0] bode_tbl_addr,   // idx78 表地址（写 = 设地址）
+    output logic        bode_tbl_wr,     // idx78 写选通（单拍，与地址同拍）
+    input  wire  [15:0] bode_vpp,        // idx78 读：该点的 vpp
+    input  wire         bode_busy,       // idx77 状态位段
+    input  wire         bode_done,
+    input  wire         bode_cfg_err,
+    input  wire         bode_pop_err,
+    input  wire         bode_stall_err,
+    input  wire  [ 7:0] bode_ndone,
+    input  wire  [ 7:0] bode_cur,
 
     /* ---- v3.0（2026-11-30）：XADC 序列器运行时重配（DRP 写通道）----
      * 为什么需要：BD 里的 `xadc_wiz:3.3` 的 SEQUENCER_MODE 是禁用参数，永远
@@ -705,6 +749,91 @@ module rec_mmio (
     assign cfg_data = cfg_data_r;
     assign cfg_go   = cfg_go_r;
 
+    /* ---------------- J2（2026-12-02）：idx72..78 BODE 扫频器（bode_eng）----------------
+     * 号的选择（**核实依据，写在这里免得后人再查一遍**）：
+     *   · 本模块的写/读 case 到 W5A 为止最大是 71（`7'd71 ETS_PHASE`），72..127
+     *     一个都没有 ⇒ 72 起是干净的新页；
+     *   · `board/` 目录下所有 .sv 文件里 `7'd72..7'd79` 的出现次数 = **0**（rv_deep 认
+     *     16..20、rv_bridge 认 21/55..63、rv_zip 认 26..33，都不与 72..78 相交）；
+     *   · `docs/寄存器表_v1.csv` 与 `docs/寄存器表_v1.md` 的寄存器行到 71 结束，
+     *     72 以后没有登记项；**唯一的"计划"标注**是
+     *     `docs/决策_ETS_TDC方案.md:49`「给 PS 的窗口：`idx 72..75`
+     *     （ADDR/DATA/CTL/ST）」——那是 TDC 直方图的**文档级计划，RTL 一行没有**。
+     *     本次 BODE 需要 7 个号（6 个配置/状态 + 1 个表口），72..79 里放得下但要
+     *     与那条计划重叠，取舍见 `board/bode_eng.sv` 文件头 §偏离：**先用 72..78，
+     *     把 79 空着**；TDC 落地时那条计划应挪到 80..83（文档任务，不在本次范围）。
+     *   · 软核到不了这里（`soc_bus.sv:107` 的索引 6 位、`board_top.sv:335` 零扩展
+     *     ⇒ CPU 侧 6 位号空间最大 63）⇒ 这一段是**PS 专页**，与 J2 的架构判断一致。
+     *
+     * 位的约定（写 → 影子 → bode_eng）：
+     *   72 bit0=arm bit1=abort（都是**单拍**：写 1 就触发一次，不需要先写 0 ——
+     *      与 idx65 三个动作位同一套理由：电平的话第二次写 1 就没有边沿了）；
+     *      [23:8]=settle_us（µs，复位 1000 = 1 ms）。
+     *   73/74/75/76 纯影子，**不做任何钳位**：越界（N=0/N>256/ratio=0）由 bode_eng
+     *      在 arm 那一拍判 cfg_err，读回仍是固件写进去的原值 —— 固件因此能看出
+     *      "我自己写错了什么"，而不是拿到一个被悄悄改过的值。
+     *   78 写 = 设表地址（bode_eng 里打一拍，**下一拍起**读回有效）。
+     * ------------------------------------------------------------------------- */
+    logic [31:0] bode_cfg_r;        // idx72 影子（整字读回）
+    logic [31:0] bode_f0_r;         // idx73
+    logic [31:0] bode_ratio_r;      // idx74
+    logic [ 8:0] bode_n_r;          // idx75（9 位：装得下 0..511，好让 bode_eng 判 >256）
+    logic [ 7:0] bode_amp_r;        // idx76
+    logic [ 7:0] bode_tbl_addr_r;   // idx78 地址影子
+    logic        bode_arm_r, bode_abort_r;   // 单拍
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            /* 复位值：settle = 1000 µs（1 ms，见 docs/决策_J2_BODE.md §2 的取舍），
+             * 其余全 0 ⇒ "没配置就 arm" 一定被 cfg_err 拒掉（N=0 / ratio=0 / f0=0
+             * 三条都会命中）。这比"复位后默认就扫某个频率"安全得多。 */
+            bode_cfg_r      <= 32'h0003_E800;   // = {8'h00, 16'd1000, 8'h00}
+            bode_f0_r       <= 32'd0;
+            bode_ratio_r    <= 32'd0;
+            bode_n_r        <= 9'd0;
+            bode_amp_r      <= 8'd128;          // 与 awg_dds 的"单位增益"同值
+            bode_tbl_addr_r <= 8'd0;
+            bode_arm_r      <= 1'b0;
+            bode_abort_r    <= 1'b0;
+        end else begin
+            bode_arm_r   <= 1'b0;               // 两个动作位都是单拍，默认清
+            bode_abort_r <= 1'b0;
+            if (we) begin
+                case (idx)
+                    7'd72: begin
+                        bode_cfg_r   <= wdata;
+                        bode_arm_r   <= wdata[0];
+                        bode_abort_r <= wdata[1];
+                    end
+                    7'd73: bode_f0_r       <= wdata;
+                    7'd74: bode_ratio_r    <= wdata;
+                    7'd75: bode_n_r        <= wdata[8:0];
+                    7'd76: bode_amp_r      <= wdata[7:0];
+                    7'd78: bode_tbl_addr_r <= wdata[7:0];
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    assign bode_arm       = bode_arm_r;
+    assign bode_abort     = bode_abort_r;
+    assign bode_f0        = bode_f0_r;
+    assign bode_ratio_q16 = bode_ratio_r;
+    assign bode_n         = bode_n_r;
+    assign bode_amp       = bode_amp_r;
+    assign bode_settle_us = bode_cfg_r[23:8];
+    /* 表地址口：**写的那一拍用 wdata 本身**，其余时间用影子 —— 与 idx68
+     * `deep_rd_addr = deep_rd_en ? wdata[16:0] : deep_addr_r` 同一写法。
+     * 为什么必须同拍：bode_eng 的读口是"寄存器读"，它在写选通那一拍就用这个
+     * 地址去读表；若这里只给影子（下一拍才更新），读出来的是**上一个地址**
+     * 的点（差一格）。 */
+    assign bode_tbl_addr  = bode_tbl_wr ? wdata[7:0] : bode_tbl_addr_r;
+    /* 表地址的"写选通"必须与**写数据**同拍（不是影子），与 idx68 的
+     * `deep_rd_en = we && (idx == 7'd68)` 同一写法：固件写 TBL 的那一拍就把
+     * 地址锁进 bode_eng 的读寄存器，下一拍起读回生效。 */
+    assign bode_tbl_wr    = we && (idx == 7'd78);
+
     /* ---------------------- idx42 PL_CYCCNT（2026-11-29 新增）----------------------
      * 一句话：**fclk 的绝对频率只能靠它量**。
      * 为什么需要：固件里的 SCOPE_FCLK_HZ 一直是常量 36,111,110（来自丢失项目的
@@ -846,6 +975,21 @@ module rec_mmio (
             /* ★ W5A（2026-12-01）idx71 ETS_PHASE：读回 = 当前影子值（写什么读什么，
              * 全 32 位；`0xFFFF_FFFF` 也原样读回，不做任何符号/钳位加工）。 */
             7'd71: rd_adc = ets_phase_r;
+            /* ★ J2（2026-12-02）idx72..78 BODE 扫频器。
+             *   72 读回 = **整个配置字**（写什么读什么，含 settle 字段）；
+             *   73/74/75/76 读回 = 原样影子（不钳位，见写口的说明）；
+             *   77 ST：bit0 busy / bit1 done / bit2 cfg_err / bit3 pop_err /
+             *      bit4 stall_err / [15:8] ndone / [23:16] cur（位序见 bode_eng 头）；
+             *   78 读 = 表里当前地址那个点的 vpp（16 位，高 16 位 0）。 */
+            7'd72: rd_adc = bode_cfg_r;
+            7'd73: rd_adc = bode_f0_r;
+            7'd74: rd_adc = bode_ratio_r;
+            7'd75: rd_adc = {23'b0, bode_n_r};
+            7'd76: rd_adc = {24'b0, bode_amp_r};
+            7'd77: rd_adc = {8'b0, bode_cur, bode_ndone, 3'b0,
+                             bode_stall_err, bode_pop_err, bode_cfg_err,
+                             bode_done, bode_busy};
+            7'd78: rd_adc = {16'b0, bode_vpp};
             /* idx54 FRAME_ST（v1 新增只读状态，占"留号未用"的 54）：
              *   [31:16] frame_cnt   已完成帧数
              *   [15]    frame_lat   帧边界粘滞位（GCTL.RESET 清）

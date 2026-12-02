@@ -126,6 +126,35 @@
  *     的（那一格本来就不连续，插值至少让它连续，别为它单独加分支）。
  *
  * ★ 复位：相位/输出码全 0（`code=0`），`en` 由寄存器决定（复位 = 0 ⇒ 上电不抢 DAC）。
+ *
+ * ★★ R5-lite（2026-12-02）：`ph → 查表/插值 → amp 标定 → code` 改成**三级流水**
+ * -----------------------------------------------------------------------------
+ * 为什么必须动它（证据不是"觉得快一点"）：
+ *   `core_v12`（含 bode_eng）post-route 的 **WNS = 0.237 ns**，三条最差 setup 路径
+ *   全是同一条链 `u_awg/ph_reg[1] → u_awg/code_reg[2]`，Data Path Delay **26.405 ns**、
+ *   34 级逻辑（CARRY4=17 DSP48E1=1 LUT6=7 …），route 占 50%。`core_v11` 里这条
+ *   不是瓶颈（WNS 0.631），退化 0.394 ns 来自 bode_eng 挤进来的布线压力。
+ *   门禁要 WNS ≥ 0.30 ⇒ 必须把这条链**本身**砍短（降门限/换 route directive 不做）。
+ *
+ * 怎么砍（两级寄存器把 34 级切成三段，每段一个"乘法级"）：
+ *     段 1  s1_p / s1_frac  ← ph_out = ph + phase_off          （32 位加法器）
+ *     段 2  s2_raw          ← shape_raw(...) = 查表 + 插值      （表 LUT + 1 个 DSP + 40 位加法）
+ *     段 3  code            ← amp_scale(...)                    （9×8 乘法 + 偏置 + 钳位）
+ *   `ph` 的累加（`ph <= ph + inc`）留在段 1 的同一个 always_ff 里 —— 它是独立的
+ *   reg→reg 32 位加法，从来不是瓶颈，**不要**再给它加拍（那会把 inc 的 mux 也拽进来）。
+ *
+ * ★★ 时序副作用（写清楚，别当 bug 查）：`code` / `valid` 相对 `sample_tick`
+ *    **从 1 拍变成 3 拍**（+2 拍 = 55 ns @36.36 MHz）。为什么无所谓：
+ *      · DAC 每 `sample_tick` 才更新一次，tick 间隔 = 312 拍（8.6 µs @115.7 kSa/s）
+ *        ⇒ 55 ns 是更新周期的 0.6%；
+ *      · `valid`（= DAC 的 wr）与 `code` **仍然同拍**，所以"码值 + 写脉冲"的关系
+ *        一点没变，dac0832 的锁存语义不变；
+ *      · 相位累加器仍然每 tick 只加一次 `inc`，**频率与相位连续性逐位不变**；
+ *      · 运行中改 `phase_off` / `amp` / `offset` / `shape`：新值在下一拍就进段 1，
+ *        输出晚 2 拍体现（ETS 的"改偏置 = 平移时间轴"完全不受影响）。
+ *   受影响的**只有**"tick 之后第几拍能看到这个码"的测试台时序，
+ *   已同步更新：`sim/tb_ets_phase.sv`（`PIPE_LAT`）、`sim/tb_awg.sv`（按 `valid` 抓码，
+ *   本身与延迟无关，仅 T5 的 dac_d 对齐注释同步）。
  * ============================================================================= */
 module awg_dds (
     input  wire         clk,
@@ -305,38 +334,54 @@ module awg_dds (
     endfunction
 
     /* -------------------------------------------------------------------------
-     * 5) 相位累加 + 输出寄存器
-     *    ★ code 与 valid 同拍更新：valid=1 的那一拍，code 就是"本拍相位"对应的码值
-     *      （相位在拍的**末尾**才前进），所以第一个 valid 的码值 = f(相位 0) =
-     *      波形的起点，而不是 f(inc)。这样仿真里抓到序列就是标准的
-     *      f(0), f(inc), f(2·inc)… 便于逐值比对。
+     * 5) 相位累加 + **三级流水**输出寄存器（R5-lite，见文件头同名段）
+     *    ★ 为什么 `code` 与 `valid` 一起出现在第 3 段：DAC（dac0832）靠这个写脉冲
+     *      锁存，两者**必须同拍**；外面用 `dac_mux_wr = awg_valid` 直接当 wr。
      *
-     *    ★ W5A：查表相位 = `ph + phase_off`（32 位自然回绕）。
-     *      `ph` 本身**只在下面那一个 always_ff 里**加 `inc` —— 偏置不参与累加，
-     *      所以频率/相位连续性与本端口存不存在**完全无关**。
-     *      `phase_off = 0` ⇒ `ph_out == ph` 逐位相等 ⇒ 输出与改前逐点相同。
-     *      取 `ph_out[31:24]`（整格）与 `ph_out[23:0]`（亚格 frac）是安全的全定义位选：
-     *      任何 32 位和（含 -1 借位回绕）都落在这 32 位里，不存在越界/亚稳态/未定义输出。
+     *    ★ 相位累加仍在这一段里、每个 `(run && sample_tick)` 只加一次 `inc`
+     *      ⇒ 频率与相位连续性和加流水之前**逐位相同**。
+     *    ★ `ph_out = ph + phase_off` 仍是唯一偏置落点，只是它的结果现在**先打进
+     *      `s1_p/s1_frac`**（段 1），查表在段 2 才做。
      * ---------------------------------------------------------------------- */
     logic [31:0] ph;
     logic [31:0] ph_out;
-    logic [ 7:0] raw;
 
     assign ph_out = ph + phase_off;                  // ← 唯一的偏置落点
-    assign raw    = shape_raw(shape, ph_out[31:24], ph_out[23:0], duty);
+
+    /* 流水线中间寄存器（3 段） */
+    logic [ 7:0] s1_p;         // 段 1：查表整格相位 p
+    logic [23:0] s1_frac;      // 段 1：亚格相位 frac（插值用）
+    logic        s1_vld;
+    logic [ 7:0] s2_raw;       // 段 2：波形单点值（未做幅度/偏置标定）
+    logic        s2_vld;
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            ph    <= 32'd0;
-            code  <= 8'd0;
-            valid <= 1'b0;
+            ph      <= 32'd0;
+            s1_p    <= 8'd0;
+            s1_frac <= 24'd0;
+            s1_vld  <= 1'b0;
+            s2_raw  <= 8'd0;
+            s2_vld  <= 1'b0;
+            code    <= 8'd0;
+            valid   <= 1'b0;
         end else begin
-            valid <= 1'b0;
+            /* ---- 段 1：相位加法器 + 整格/亚格切分 ---- */
+            s1_vld <= 1'b0;
             if (run && sample_tick) begin
-                code  <= amp_scale(raw, amp, offset);
-                ph    <= ph + inc;
-                valid <= 1'b1;
+                s1_p    <= ph_out[31:24];       // 取整格
+                s1_frac <= ph_out[23:0];        // 取亚格
+                ph      <= ph + inc;
+                s1_vld  <= 1'b1;
             end
+
+            /* ---- 段 2：查表 + 线性插值（表 LUT + DSP + 40 位加法）---- */
+            s2_vld <= s1_vld;
+            if (s1_vld) s2_raw <= shape_raw(shape, s1_p, s1_frac, duty);
+
+            /* ---- 段 3：幅度/偏置标定 → DAC 码（9×8 乘法 + 钳位）---- */
+            valid <= s2_vld;
+            if (s2_vld) code <= amp_scale(s2_raw, amp, offset);
         end
     end
 

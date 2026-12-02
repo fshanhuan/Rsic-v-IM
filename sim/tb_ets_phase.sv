@@ -43,6 +43,12 @@
  * 观察方式：`dut.ph` 用**层次引用**直接看（这是 tb，不是 RTL）；`code`/`valid`
  * 一律走端口，在 negedge 采样（RTL 在 posedge 之后更新，code 与 valid 同拍）。
  *
+ * ★★ R5-lite（2026-12-02）：`awg_dds` 的输出改成**三级流水**（WNS 门禁逼的，
+ *    见 board/awg_dds.sv 文件头）。所以"一个 tick 之后第几拍能看到这个样本"
+ *    从 **1 拍变成 3 拍** —— 本台的 `tick_get()` 用 `PIPE_LAT` 跟着改，
+ *    **所有期望值一个字节都没动**（相位 → 码值的映射逐位不变，只是晚 2 拍出）。
+ *    判据还是 BASE[]/ref_interp()，只是"读的时刻"按流水深度对齐。
+ *
  * 编译/运行（仓库根目录）：
  *   iverilog -g2012 -o %TEMP%\w5a\tb.vvp -s tb_ets_phase sim\tb_ets_phase.sv board\awg_dds.sv
  *   vvp %TEMP%\w5a\tb.vvp
@@ -59,6 +65,11 @@ module tb_ets_phase;
     localparam logic [31:0] OFF_Q   = 32'h4000_0000;   // 2^32/4   = 90°
     localparam logic [31:0] OFF_M1  = 32'hFFFF_FFFF;   // -1 LSB 相位（≈ -1/2^32 周期）
     localparam logic [31:0] TUN_ODD = 32'h1234_5678;   // 步长不是 1/256 的整数倍
+
+    /* ★ awg_dds 的输出流水深度（R5-lite）：`sample_tick` 被采到之后**第几拍**
+     *   在端口上看到这个样本。1 = 加流水之前；3 = 现在（段1 相位 / 段2 查表+插值 /
+     *   段3 amp 标定）。改 board/awg_dds.sv 的段数时**必须**同步改这里。 */
+    localparam int          PIPE_LAT = 3;
 
     /* ------------------------------ 时钟 / 复位 ------------------------------ */
     logic clk = 1'b0;
@@ -228,12 +239,15 @@ module tb_ets_phase;
         end
     endtask
 
-    /* 一个采样节拍：negedge 拉高 → posedge 被 DUT 采到 → negedge 拉低并取走当拍结果。
-     * `code`/`valid` 在 posedge 更新，所以在第二个 negedge 读到的就是这一拍的样本。 */
+    /* 一个采样节拍：negedge 拉高 → posedge 被 DUT 采到 → negedge 拉低 →
+     * **再等 PIPE_LAT-1 拍**，到那时 `code`/`valid` 才是这一拍的样本（R5-lite 三级流水）。
+     * 记法：tick 在周期 C 拉高，DUT 在 C 末尾的 posedge 采到，样本在周期 C+PIPE_LAT
+     * 的 negedge 可读 ⇒ 拉低后还要再数 PIPE_LAT-1 个 negedge。旧值 PIPE_LAT=1 ⇒ 不等待。 */
     task automatic tick_get(output logic [7:0] c_o, output logic v_o);
         begin
             @(negedge clk); sample_tick = 1'b1;
             @(negedge clk); sample_tick = 1'b0;
+            repeat (PIPE_LAT - 1) @(negedge clk);
             c_o = code; v_o = valid;
         end
     endtask

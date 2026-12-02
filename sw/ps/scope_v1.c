@@ -282,8 +282,9 @@ static u16 g_ets_bin[SCOPE_ETS_BINS];                      /* 2,048 B ETS 视图
  *   写寄存器是"尽力而为"：PL 没实现就只是被忽略，状态照样自洽。 */
 static u32 g_rate;      /* 4 B  采样率分频 1..256（默认 1 → fs=fclk/312） */
 static u32 g_period;    /* 4 B  采样节拍（idx64）：312=三通道 / 104=单通道 3× */
-static u32 g_pre;       /* 4 B  最近一次 `PRE n` 的 n（1..8）：FMT 4 深存储的
-                         *      预触发点数 = 1024×g_pre（一帧 = 1024 点） */
+static u32 g_pre;       /* 4 B  最近一次 `PRE n` 的 n（0..127，v1.3.0 起上界 127）：
+                         *      FMT 4 深存储的预触发点数 = 1024×g_pre（一帧 = 1024 点）；
+                         *      n=127 ⇒ pre=130048，+ post 1024 = 131072 = 整环 */
 static u32 g_ns;        /* 4 B  每帧点数 16..1024（默认 1024） */
 static u32 g_ch;        /* 4 B  通道 0..2（默认 0） */
 static u32 g_lvl;       /* 4 B  触发电平 0..4095（默认 2048 = 半量程） */
@@ -1032,8 +1033,12 @@ static u32 g_host_refill = 0U;
  *   那一块，是测试近似，故意不跟 run 闸门走（见那个开关自己的注释）。 */
 static u32 g_host_run = 1U;
 static char g_out[24576];         /* 24 KB 自测输出捕获（只在 host 里用）：
-                                   * ★ v3.4（W4）：FMT 4 一条 CAP 最多发 9 帧 × 2061 B
-                                   * （PRE 8 ⇒ 9216 点）≈ 18.5 KB + 收尾行，4 KB 装不下。 */
+                                   * ★ v3.4（W4）：FMT 4 一条 CAP 会发 k 帧 × 2061 B，
+                                   * host 里最大的一档是 PRE 2 ⇒ 3 帧 ≈ 6.2 KB。
+                                   * ★ v1.3.0（P2-5）：PRE 127 的整环档是 128 帧
+                                   * ≈ 263 KB —— **故意不塞进这个缓冲**：假 FIFO 也
+                                   * 只回放得到 2048 个样本，那条判据只验"描述字
+                                   * （idx65/66 与写给软核的 n/G）"，不发那 128 帧。 */
 static u32 g_out_len;             /*   4 B */
 static u32 g_tx_bytes;            /*   4 B */
 /* 假 FIFO 本体：wp/rp 是**累计**计数，level = wp - rp（等价 RTL 的 cnt） */
@@ -1059,6 +1064,11 @@ static u32 g_host_arm;
 static u32 g_host_replay_pos;
 static u32 g_host_lvl_stuck;
 static u32 g_host_pops;
+/* ★ v1.3.1（P0-2）：host 上"喂狗"的**次数**。真板 wdt_feed() 写 A9 私有看门狗的
+ * LOAD 寄存器；host 上没有那只狗，就把每次喂狗记下来 —— 判据靠它证明
+ * "2.7 s 的等待期间一直在喂"，而不是只在注释里承诺（次数 ≥ 等待毫秒数
+ * 就等于"最坏喂狗间隔 1 ms" ≪ 2 s 的看门狗周期）。 */
+static u32 g_host_wdt_feeds;
 /* 开机顺序断言用：记录"第一次 MMIO 访问"发生的那一刻已经打印了什么。 */
 static u32 g_mmio_ops;                  /*   4 B 假 MMIO 访问次数 */
 static u32 g_out_len_at_first_mmio;     /*   4 B 第一次 MMIO 时的 g_out_len */
@@ -1219,6 +1229,11 @@ static u32 g_host_zip_badcmp;
 static u32 g_host_zip_badlen;   /* 非 0 = 发布这个字数（>1024 ⇒ badlen 边界） */
 static u32 g_host_zip_len0;     /* 1 = 发布 len=0（另一条 badlen 边界） */
 static u32 g_host_zip_ops;      /* 固件**读** idx26..33 的次数（"一次也不多读"判据） */
+/* ★ v1.3.0（P0-1）：PS 写 idx32（= 武装 tap）的**次数**。
+ * 为什么加一个计数而不复用 g_host_tap_arm：那个是"正在录"的电平位，录满就被清，
+ * 判据问的是"这一条命令总共武装过几次" —— 只有累加计数能回答"0 次"。
+ * P0-1 的判据就是它：镜像不在位时一次都不许涨（涨一次 = 222 ms 白等）。 */
+static u32 g_host_tap_arms;
 
 /* --- v3.4（W4）：假 deep_mem（idx65..70）-----------------------------------
  * 只建模**寄存器可见的效果**（与真 RTL 的"可见效果"逐条对齐，见 docs §12.2）：
@@ -1239,6 +1254,15 @@ static u32 g_host_deep_done;
 static u32 g_host_deep_cfg_err;
 static u32 g_host_deep_depth;
 static u32 g_host_deep_trig;
+/* ★ v1.3.1（P0-2）：两个**夹具**（缺省 0 ⇒ 与以前逐位相同）。
+ *   g_host_deep_done_after_ms 非 0 = force 之后"过这么多 ms"才置 done —— 真 RTL 就是
+ *     这样（记录区收满 post 个样本才 done）；写死"force 就 done"的话，固件把超时
+ *     写成 500 ms 还是 5 s 都测不出来。
+ *   g_host_src_budget 非 0 = 回放源按预算**循环**供样本：PRE 127 要排 130048 个点，
+ *     而回放源只有 HOST_SRC_MAX(2048) 个，不循环就走不到"等 done"那一步。 */
+static u32 g_host_deep_done_after_ms;
+static u32 g_host_deep_force_ms;
+static u32 g_host_src_budget;
 /* 1 = 位流有 W4 寄存器面（缺省）；0 = 模拟老位流（idx65..70 写丢弃、读回 0），
  * 固件必须据此回 501 not_impl，而不是拿 0 当数据发。 */
 static u32 g_host_deep_present = 1U;
@@ -1431,6 +1455,18 @@ static void host_src_replay_chunk(void)
     u32 room = HOST_FIFO_DEPTH - host_level();
 
     g_host_src_quiet = 1U;
+    /* ★ v1.3.1：按**预算循环**供样本（只给"超长 pre"的测试用；budget=0 时完全不
+     * 走这条分支，老测试逐位不变）。见 g_host_src_budget 的声明注释。 */
+    if ((g_host_src_budget != 0U) && (g_host_src_n != 0U)) {
+        for (i = 0U; (i < room) && (g_host_src_budget != 0U); i++) {
+            host_fifo_push(g_host_src[g_host_replay_pos % g_host_src_n]);
+            g_host_replay_pos++;
+            g_host_src_budget--;
+        }
+        g_host_src_quiet = quiet;
+        if (g_host_src_budget == 0U) { g_host_arm = 0U; }
+        return;
+    }
     for (i = 0U; (i < room) && (g_host_replay_pos < g_host_src_n); i++) {
         host_fifo_push(g_host_src[g_host_replay_pos++]);
     }
@@ -1620,9 +1656,170 @@ static void host_ets_frame(void)
 static void host_ets_begin(void) { g_host_ets_run = 1U; }
 static void host_ets_end(void)   { g_host_ets_run = 0U; }
 
+/* --- J2-B：假 `bode_eng`（PS 专页 idx72..78）-------------------------------
+ * 语义逐条照 `board/bode_eng.sv` 的文件头（RTL 是契约，本段只是"能端到端跑"的模型）：
+ *   · 72 整字读回；写 bit0 = arm（单拍）、bit1 = abort（单拍）、[23:8] = settle。
+ *     **abort 赢 arm**（同一次写里两位都置时停优先），与 RTL 的优先级一致。
+ *   · arm 时判 4 条配置合法性（N=0 / N>256 / ratio=0 / f0=0）⇒ cfg_err、busy=0、done=0；
+ *     合法 ⇒ 清三个错误位、busy=1、ndone=0、表填满（模型一次性算完，进度靠显式推进）。
+ *     忙时再 arm 被忽略（done 仍清 0，与 RTL 同）。
+ *   · abort：busy=0、done=0；**错误位与表不动**（RTL 原文："错误位与表不动"）。
+ *   · 读 idx77 = 状态字（位序见 header）；读 idx78 = 表[addr]（写地址那一拍即生效，
+ *     比 RTL 少一拍，host 上无总线延迟，判据不受影响）。
+ *   · 表值 = `host_bode_vpp_of(k)` 的确定性公式：测试拿同一条公式逐点比，**不去
+ *     反解固件格式化出来的数字**（那样"两边一起错"也会绿）。
+ *   · 进度由测试**显式推进**（`host_bode_advance`），不做"读一次 ST 就往前走一格"
+ *     这种带副作用的假硬件 —— 否则 STAT 每读一次都会改变 ndone，判据无法确定性复现。
+ *   · 三种错误都能造：`host_bode_fault` = 1(pop) / 2(stall) 在推进时触发；
+ *     cfg_err 用"直接写非法寄存器再 arm"这条路造（固件自己的 arm 会先校验 N）。
+ *   · `g_host_bode_present = 0` 模拟老位流：72..78 未译码，读全 0、写丢弃 ⇒
+ *     固件的回读自证必须报 501。 */
+static u32  g_host_bode_present = 1U;
+static u32  g_host_bode_cfg;            /* idx72 影子（整字） */
+static u32  g_host_bode_f0;             /* idx73 */
+static u32  g_host_bode_ratio;          /* idx74 */
+static u32  g_host_bode_n;              /* idx75（9 位） */
+static u32  g_host_bode_amp = 128U;     /* idx76 */
+static u32  g_host_bode_addr;           /* idx78 地址影子 */
+static u16  g_host_bode_tbl[256];       /* 256×16 表 */
+/* 扫频状态（名字直接对应 RTL 的 busy_r/done_r/...） */
+static u32  g_host_bode_busy;
+static u32  g_host_bode_done;
+static u32  g_host_bode_cfg_err;
+static u32  g_host_bode_pop_err;
+static u32  g_host_bode_stall_err;
+static u32  g_host_bode_ndone;
+static u32  g_host_bode_cur;
+/* 本次 arm 锁存的配置（RTL 在 arm 那一拍锁存 cfg_n/ratio/settle/f0） */
+static u32  g_host_bode_lat_n;
+static u32  g_host_bode_arms;           /* arm 写次数（判据：只 arm 一次） */
+static u32  g_host_bode_fault;          /* 0 无 / 1 pop_err / 2 stall_err（推进时触发） */
+
+/* 假表的值：k = 0..255 ⇒ 100 + 7k（100..1885，落在 12 位码值域内）。
+ * 公式只在这里写一次，测试也调它 —— 判"逐点相等"时两边不会各算一套。 */
+static u16 host_bode_vpp_of(u32 k)
+{
+    return (u16)(100U + (7U * (k & 0xFFU)));
+}
+
+static void host_bode_fill_table(void)
+{
+    u32 k;
+
+    for (k = 0U; k < 256U; k++) { g_host_bode_tbl[k] = host_bode_vpp_of(k); }
+}
+
+/* 推进扫频 k 个点（测试显式调用；RTL 里是 settle + CAP + STORE 循环）。
+ * 故障注入优先：一旦置了 fault，就在下一点收工并留下原因（已完成点保留、done=0）。 */
+static void host_bode_advance(u32 k)
+{
+    if (g_host_bode_present == 0U) { return; }
+    while ((k != 0U) && (g_host_bode_busy != 0U)) {
+        if (g_host_bode_fault == 1U) {
+            g_host_bode_pop_err = 1U;
+            g_host_bode_busy    = 0U;
+            g_host_bode_done    = 0U;
+            return;
+        }
+        if (g_host_bode_fault == 2U) {
+            g_host_bode_stall_err = 1U;
+            g_host_bode_busy      = 0U;
+            g_host_bode_done      = 0U;
+            return;
+        }
+        g_host_bode_ndone++;
+        g_host_bode_cur = (g_host_bode_ndone < g_host_bode_lat_n)
+                          ? g_host_bode_ndone : (g_host_bode_lat_n - 1U);
+        if (g_host_bode_ndone >= g_host_bode_lat_n) {
+            g_host_bode_ndone = g_host_bode_lat_n;   /* 内部记满；ST 的 8 位段饱和到 255 */
+            g_host_bode_busy  = 0U;
+            g_host_bode_done  = 1U;
+        }
+        k--;
+    }
+}
+
+/* BODE_ST[15:8] = ndone：**8 位、n=256 时饱和到 255**（2026-12-02 RTL 定为不回绕）。
+ * 所以 done 之后可能是 255/256 而不是 256/256 —— 判"跑完"只看 done(bit1)+BODE_N，
+ * 不拿 ndone 当完成条件。 */
+static u32 host_bode_ndone8(void)
+{
+    return (g_host_bode_ndone > 255U) ? 255U : g_host_bode_ndone;
+}
+
+static u32 host_bode_status(void)
+{
+    if (g_host_bode_present == 0U) { return 0U; }
+    return ((g_host_bode_stall_err ? BODE_ST_STALL_ERR : 0U)
+          | (g_host_bode_pop_err    ? BODE_ST_POP_ERR    : 0U)
+          | (g_host_bode_cfg_err    ? BODE_ST_CFG_ERR    : 0U)
+          | (g_host_bode_done       ? BODE_ST_DONE       : 0U)
+          | (g_host_bode_busy       ? BODE_ST_BUSY       : 0U)
+          | (host_bode_ndone8() << 8)
+          | ((g_host_bode_cur   & 0xFFU) << 16));
+}
+
+static u32 host_bode_rd(u32 idx)
+{
+    if (g_host_bode_present == 0U) { return 0U; }
+    switch (idx) {
+    case IDX_BODE_CFG:   return g_host_bode_cfg;
+    case IDX_BODE_F0:    return g_host_bode_f0;
+    case IDX_BODE_RATIO: return g_host_bode_ratio;
+    case IDX_BODE_N:     return g_host_bode_n & 0x1FFU;
+    case IDX_BODE_AMP:   return g_host_bode_amp;
+    case IDX_BODE_ST:    return host_bode_status();
+    case IDX_BODE_TBL:   return (u32)g_host_bode_tbl[g_host_bode_addr & 0xFFU];
+    default:             return 0U;
+    }
+}
+
+static void host_bode_wr(u32 idx, u32 v)
+{
+    if (g_host_bode_present == 0U) { return; }   /* 老位流：写被丢弃 */
+    switch (idx) {
+    case IDX_BODE_CFG:
+        g_host_bode_cfg = v;
+        /* RTL 优先级：abort 赢 arm（同一次写两位都置 ⇒ 停）。 */
+        if ((v & BODE_CFG_ABORT) != 0U) {
+            g_host_bode_busy = 0U;
+            g_host_bode_done = 0U;
+            return;
+        }
+        if ((v & BODE_CFG_ARM) != 0U) {
+            g_host_bode_arms++;
+            g_host_bode_done = 0U;               /* 忙时被拒的 arm 也清 done（RTL 同） */
+            if (g_host_bode_busy != 0U) { return; }
+            if ((g_host_bode_n == 0U) || (g_host_bode_n > 256U)
+                || (g_host_bode_ratio == 0U) || (g_host_bode_f0 == 0U)) {
+                g_host_bode_cfg_err = 1U;
+                g_host_bode_busy    = 0U;
+                return;
+            }
+            g_host_bode_cfg_err   = 0U;
+            g_host_bode_pop_err   = 0U;
+            g_host_bode_stall_err = 0U;
+            g_host_bode_busy      = 1U;
+            g_host_bode_ndone     = 0U;
+            g_host_bode_cur       = 0U;
+            g_host_bode_lat_n     = g_host_bode_n;
+            host_bode_fill_table();
+        }
+        return;
+    case IDX_BODE_F0:    g_host_bode_f0    = v; return;
+    case IDX_BODE_RATIO: g_host_bode_ratio = v; return;
+    case IDX_BODE_N:     g_host_bode_n     = v & 0x1FFU; return;   /* 9 位、不钳位 */
+    case IDX_BODE_AMP:   g_host_bode_amp   = v & 0xFFU; return;
+    case IDX_BODE_TBL:   g_host_bode_addr  = v & 0xFFU; return;
+    default:             return;
+    }
+}
+
 static inline u32 mmio_rd(u32 idx)
 {
     host_note_mmio();
+    /* ★ J2-B：PS 专页 idx72..78 = 假 bode_eng（见上面 §3a 的那一段）。 */
+    if ((idx >= IDX_BODE_CFG) && (idx <= IDX_BODE_TBL)) { return host_bode_rd(idx); }
     /* v2.3：软核桥的 IROM 窗口。读 idx60 = IROM[addr] 的回读，只有 CPU 停机
      * （HOLD=1）时有效；与 board/rv_bridge.sv 的"运行时读 0"一致。 */
     if (idx == IDX_IROM_W0) {
@@ -1734,6 +1931,12 @@ static inline u32 mmio_rd(u32 idx)
         return 0U;                     /* 老位流：未译码的 idx 读回 0 */
     }
     if (idx == IDX_DEEP_CTL) {
+        /* ★ v1.3.1：模拟"记录区收满才 done" —— force 之后过了 done_after_ms，
+         * 这一次读就该看到 done 了（与真 RTL 的时序差一个读周期，判据不看那么细）。 */
+        if ((g_host_deep_done_after_ms != 0U) && (g_host_deep_done == 0U)
+            && (elapsed_ms(g_host_deep_force_ms) >= g_host_deep_done_after_ms)) {
+            g_host_deep_done = 1U;
+        }
         return (g_host_deep_done    ? DEEP_RD_DONE   : 0U)
              | (g_host_deep_armed   ? DEEP_RD_ARMED  : 0U)
              | (g_host_deep_cfg_err ? DEEP_RD_CFGERR : 0U);
@@ -1748,6 +1951,8 @@ static inline u32 mmio_rd(u32 idx)
 static inline void mmio_wr(u32 idx, u32 v)
 {
     host_note_mmio();
+    /* ★ J2-B：PS 专页 idx72..78 = 假 bode_eng（见上面 §3a 的那一段）。 */
+    if ((idx >= IDX_BODE_CFG) && (idx <= IDX_BODE_TBL)) { host_bode_wr(idx, v); return; }
     /* ★ A1 判据：g_host_no_w3=1 模拟"老位流没有 idx64 的译码" —— 写被丢弃、
      * 读回保持 0。RATE 必须据此回 501（而不是回 OK）。 */
     if ((g_host_no_w3 != 0U) && (idx == IDX_SAMPLE_PERIOD)) { return; }
@@ -1853,6 +2058,7 @@ static inline void mmio_wr(u32 idx, u32 v)
              * 软核只读 idx32 轮询，不写；所以这里不必区分主设备。 */
             g_host_tap_arm = 1U;
             g_host_tap_n   = 0U;
+            g_host_tap_arms++;             /* v1.3.0：P0-1 判据的观测口（累加） */
         }
         /* idx27（只读）/ idx33（只读）：写忽略 */
         return;
@@ -1870,9 +2076,12 @@ static inline void mmio_wr(u32 idx, u32 v)
                 g_host_deep_trig    = g_mm[IDX_ADC_CNT] & 0xFFFFU;
             }
             if ((v & DEEP_CTL_FORCE) != 0U) {
-                g_host_deep_trig  = g_mm[IDX_ADC_CNT] & 0xFFFFU;
-                g_host_deep_armed = 0U;
-                g_host_deep_done  = 1U;
+                g_host_deep_trig     = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+                g_host_deep_armed    = 0U;
+                g_host_deep_force_ms = g_ms;
+                /* ★ v1.3.1：done 何时来由夹具决定（0 = 立刻置，与以前一致）；
+                 * 读数时按 elapsed_ms(force_ms) 到点再置（见 IDX_DEEP_CTL 读口）。 */
+                g_host_deep_done = (g_host_deep_done_after_ms == 0U) ? 1U : 0U;
             }
             if ((v & DEEP_CTL_ABORT) != 0U) {
                 g_host_deep_done    = 0U;
@@ -2151,6 +2360,23 @@ static void host_early_init(void)
     g_host_cfg[0x01]   = XADC_CFG41_SEQ3;
     g_host_cfg[0x09]   = 0x0000U;
     g_host_ch0         = 0x1BU;
+    /* J2-B：假 bode_eng 的上电状态 = RTL 复位值（CFG=0x0003E800、AMP=128、其余 0）。 */
+    g_host_bode_cfg     = BODE_CFG_DEFAULT;
+    g_host_bode_f0      = 0U;
+    g_host_bode_ratio   = 0U;
+    g_host_bode_n       = 0U;
+    g_host_bode_amp     = 128U;
+    g_host_bode_addr    = 0U;
+    g_host_bode_busy    = 0U;
+    g_host_bode_done    = 0U;
+    g_host_bode_cfg_err = 0U;
+    g_host_bode_pop_err = 0U;
+    g_host_bode_stall_err = 0U;
+    g_host_bode_ndone   = 0U;
+    g_host_bode_cur     = 0U;
+    g_host_bode_lat_n   = 0U;
+    g_host_bode_arms    = 0U;
+    g_host_bode_fault   = 0U;
     host_fifo_fill(1024U);
 }
 #else
@@ -3048,6 +3274,9 @@ static void wdt_feed(void)
 #ifndef SCOPE_HOST_TEST
     /* 写 LOAD 寄存器 = 重新装载并重启倒计数（这就是"喂狗"） */
     PS_WR(A9_WDT_BASE + A9_WDT_LOAD_OFST, SCOPE_WDT_LOAD);
+#else
+    /* ★ v1.3.1：host 上把"喂狗"变成可观测计数（判据见 J1 段的 ⑨ ③） */
+    g_host_wdt_feeds++;
 #endif
 }
 
@@ -3637,22 +3866,50 @@ static u32 g_rvz_drc;                       /* 4 B  解压失败负码（诊断�
 static u32 g_rvz_st;                        /* 4 B  最后一次读到的 idx32（诊断：drop/err/pub_cnt/tap_seq） */
 static u32 g_rvz_words[RV_ZIP_MAX_WORDS];   /* 4,096 B 结果区快照（1024 x 32） */
 static u16 g_rvz_samp[RV_ZIP_NS_REQUIRED];  /* 2,048 B 解压出来的 1024 个样本 */
-static u8  g_rvz_feat = 0xFFU;              /* 1 B  0xFF=没读过 / 0=老位流 / 1=有 W7 */
+/* ★★ v1.3.0（P0-1）：判据是三态，不是二态 ★★
+ *   位流有 W7 窗口（idx33 == MAGIC）只说明**硬件有能力**收一帧；能不能真的拿到
+ *   压缩流，还取决于 IROM 里**现在跑的是哪一份程序**：
+ *     固化镜像 0x46540000 / FEATX 0x46540001 / 深包络 0x46540002 —— 除了载入的
+ *     zip 镜像，谁都不写 idx30/31（发布通道），tap 录满也永远不会 res_done。
+ *   所以"要不要 arm tap"必须**同时**要求 idx55 FEATVER == RV_FEATVER_LOADED。
+ *   三态而不是二态的理由：`none`（这颗位流根本没 W7）与 `skip`（位流有、镜像不在）
+ *   在现场是两件完全不同的事，STAT 必须能分开说；判据也按这两种语义各钉一条。 */
+enum {
+    RVZ_FEAT_UNKNOWN = 0xFF,   /* 缓存值：还没读过 */
+    RVZ_FEAT_NONE    = 0,      /* idx33 != MAGIC：这颗位流没有 W7 窗口 */
+    RVZ_FEAT_NOIMG   = 1,      /* 有 W7 窗口，但 idx55 != 0x46540001：zip 镜像不在 */
+    RVZ_FEAT_READY   = 2       /* 窗口 + 镜像都在：可以 arm tap、可以等发布 */
+};
 
-/* idx33 只读一次：0 / 非 MAGIC ⇒ 老位流 ⇒ W7 整段跳过（一个字节都不多读）。
- * 缓存是契约的一部分：真板每次 MMIO 读都有代价，而且"跳不跳"不该逐帧抖动。 */
+static u8  g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;   /* 1 B  上 enum 的三态 + UNKNOWN */
+
+/* 判"这一帧能不能走 W7"。读一次 idx33（+ 必要时一次 idx55），结果缓存。
+ * 缓存是契约的一部分：真板每次 MMIO 读都有代价，而且"跳不跳"不该逐帧抖动。
+ * ★★ 教训（2026-12-02 真板，v1.2.0 只给 BODE 打了补丁，根因没修）★★
+ *   位流有 W7 窗口、软核却在跑 deep 镜像时，CAP/MEAS/FFT/ETS 每一条 1024 点取帧
+ *   都会 arm tap → 等满 RVZ_SPIN = 200000 次 AXI 读 ≈ **222 ms/帧** 才判 skip。
+ *   **"位流有能力" ≠ "镜像在"** —— 这句话就是这条判据的全部理由。 */
 static int rvz_feature(void)
 {
-    if (g_rvz_feat == 0xFFU) {
-        g_rvz_feat = (mmio_rd(IDX_RV_ZIP_VER) == RV_ZIP_VER_MAGIC) ? 1U : 0U;
+    if (g_rvz_feat == (u8)RVZ_FEAT_UNKNOWN) {
+        if (mmio_rd(IDX_RV_ZIP_VER) != RV_ZIP_VER_MAGIC) {
+            g_rvz_feat = (u8)RVZ_FEAT_NONE;      /* 老位流：连 idx55 都不碰 */
+        } else if (mmio_rd(IDX_FEATVER) == RV_FEATVER_LOADED) {
+            g_rvz_feat = (u8)RVZ_FEAT_READY;
+        } else {
+            g_rvz_feat = (u8)RVZ_FEAT_NOIMG;     /* 有窗口、没 zip 镜像 */
+        }
     }
-    return (g_rvz_feat != 0U) ? 1 : 0;
+    return (int)g_rvz_feat;
 }
 
-#ifdef SCOPE_HOST_TEST
-/* 测试用：把"有没有 W7"的缓存清回未知（模拟换了一颗位流/重新上电）。 */
-static void host_rvz_forget(void) { g_rvz_feat = 0xFFU; }
-#endif
+/* 让判定失效（下一次取帧重读 idx33/idx55）。
+ * ★ 唯一的调用者语义是"IROM 里的程序被换掉了"：`RVLOAD` 的四个词源（builtin/hex/
+ *   zip/deep）都会改 idx55 发布的值，所以**只要 IROM 被重写就必须清缓存**，否则
+ *   "先 RVLOAD deep、再 RVLOAD zip"会一直拿着旧结论：前者白白慢 222 ms/帧，后者
+ *   则永远 arm 不上 tap（rvz 永远是 skip）—— 两种都是"缓存没失效"的病。
+ * ★ 不是 HOST_TEST 专用：host 自测与真固件走同一条路径，测试才有意义。 */
+static void rvz_feat_forget(void) { g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN; }
 
 /* 应答上一帧 + 解锁 tap：写 idx30 = 0（规格 §3.2 的第一步）。
  * ★ 必须在**取帧之前**：不 ack 则 res_done 还挂着 ⇒ 采样器按 §2.1 只置 tap_drop，
@@ -3669,8 +3926,10 @@ static void rvz_ack(void)
  *     ARM 读到的第 a 个样本（与 2026-12-01 真板 rvz=badcmp 同一个病，只是换了个来源）；
  *   · 晚了（drain 之后）：整帧已经弹完，tap 一个点也没录到 ⇒ 永远不冻结，软核只能压
  *     到下一窗数据（= 旧版"抓写入 + 等 full"的死法）。
- * ★ 条件与 rvz_try 完全一致：只有"这颗位流有 W7（idx33 == MAGIC）"且"这一帧正好
- *   RV_ZIP_NS_REQUIRED=1024 点"才写这一笔；老位流 / NS != 1024 时连写都不发生。 */
+ * ★ 条件与 rvz_try 完全一致：只有"这颗位流有 W7（idx33 == MAGIC）**且** zip 镜像
+ *   已经载入（idx55 == 0x46540001，见 rvz_feature 的三态）"且"这一帧正好
+ *   RV_ZIP_NS_REQUIRED=1024 点"才写这一笔；老位流 / 镜像不在 / NS != 1024 时连写
+ *   都不发生 —— 镜像不在时写这一笔的唯一后果，是白等 200000 次 AXI 读（222 ms）。 */
 static void rvz_arm(void)
 {
     mmio_wr(IDX_RV_RES_ST, 1U);          /* 值任意：RTL 只看"PS 写了这个 idx" */
@@ -3697,7 +3956,8 @@ static int rvz_fetch(u32 *st_out)
     g_rvz_st = st;
     if (st_out != NULL) { *st_out = st; }
     if ((st & RV_RES_ST_RES_DONE) == 0U) {
-        g_rvz_state = (u8)RVZ_ST_SKIP;      /* 软核没发布（没载入 zip 镜像 / 还没跑） */
+        g_rvz_state = (u8)RVZ_ST_SKIP;      /* 软核没发布（判据已排除"没载 zip 镜像"，
+                                             * 这里只剩"镜像在跑但还没跑完/没认这一帧"） */
         return -1;
     }
 
@@ -3789,8 +4049,19 @@ static u32 frame_grab(u32 want)
 #if SCOPE_RVZIP_EN
     /* ★ W7（规格 §3.2）：**取帧之前**先应答上一帧 + 解锁 tap —— 不 ack 则
      * res_done 还挂着，采样器按 §2.1 只置 tap_drop，新帧永远冻不住。
-     * 老位流（idx33 读 0）连这一步都不做：rvz_feature() 缓存住判定，之后一个
-     * 字节都不多读；状态被压回 none（= STAT 的 rvz=none，判据 ⑤ 要读的就是它）。
+     * 状态由 rvz_feature() 的三态决定（缓存住判定，老位流之后一个字节都不多读）：
+     *   RVZ_FEAT_READY（idx33 == MAGIC 且 idx55 == 0x46540001）：
+     *       ack + 按点数/扫描状态决定要不要真 arm；
+     *   RVZ_FEAT_NOIMG（有 W7 窗口，但 IROM 里跑的不是 zip 镜像）：
+     *       ack（清掉上一份镜像可能留下的握手）**绝不 arm**，状态记 skip ——
+     *       诚实说法是"这一帧没有压缩流（镜像不在）"，不假装 rvz=ok；
+     *   RVZ_FEAT_NONE（老位流，压根没有 W7 窗口）：
+     *       一个字节都不写，尾字段压回 none/0/0/0（判据 ⑤ 读的就是它）。
+     * ★★ 为什么 NOIMG 一定不能 arm（2026-12-02 真板，222 ms/帧的教训）★★
+     *   位流有 W7、软核却在跑 deep 镜像时，arm 之后**没人会发布** ⇒ rvz_fetch 白等
+     *   满 RVZ_SPIN = 200000 次 AXI 读 ≈ 222 ms，**每一条 1024 点取帧命令**都中
+     *   （CAP/MEAS/FFT/ETS 全在一帧上）。v1.2.0 只给 BODE 加了 g_bode_busy 绕开，
+     *   根因就是这里：**"位流有能力" ≠ "镜像在"**。
      * 点数不是 1024 时 tap 根本不会冻结（规格 §3.2 的前提）⇒ 只留 skip。
      * ★ v3.5（W5A）：ETS 相位扫描期间（g_ets_busy）**也不武装** —— 扫描要的是
      *   "同一位置重复采 256 帧然后交错"，压缩流对这一帧没有任何用处，而每帧的
@@ -3798,20 +4069,30 @@ static u32 frame_grab(u32 want)
      *   0.4 s。所以这一条与"want != 1024"合并成同一个 else：只在扫描外才 rvz_try。
      *   扫描期间状态记 skip（诚实：这一帧确实没有压缩流），不假装 rvz=ok。
      * ★ 2026-12-02 上板（BODE 卡死）：BODE 扫频期间（g_bode_busy）**同样不武装**。
-     *   板上位流有 W7 但没载 zip 软核时，rvz_fetch 每帧白等满 RVZ_SPIN ≈223 ms；
-     *   BODE 每点 2 帧 ⇒ 128 点 57 s、256 点 114 s。见 g_bode_busy 的声明注释。 */
-    if (rvz_feature() != 0) {
-        rvz_ack();
-        if ((want == RV_ZIP_NS_REQUIRED) && (g_ets_busy == 0U)
-            && (g_bode_busy == 0U)) { rvz_try = 1U; }
-        else { g_rvz_state = (u8)RVZ_ST_SKIP; }
-    } else if (g_rvz_state != (u8)RVZ_ST_NONE) {
-        /* 这颗位流没有 W7（含"位流被换掉"这种 host 才有的情形）：
-         * 尾字段必须回到 none/0/0/0，不能留着上一次的 skip/ok。 */
-        g_rvz_state    = (u8)RVZ_ST_NONE;
-        g_rvz_words_n  = 0U;
-        g_rvz_crc      = 0U;
-        g_rvz_frac1000 = 0U;
+     *   见 g_bode_busy 的声明注释（那条补丁保留：它是"别在扫频里做无用帧处理"的
+     *   策略，与上面那条"镜像不在就别 arm"的正确性判据互不替代）。 */
+    {
+        int feat = rvz_feature();
+
+        if (feat == (int)RVZ_FEAT_READY) {
+            rvz_ack();
+            if ((want == RV_ZIP_NS_REQUIRED) && (g_ets_busy == 0U)
+                && (g_bode_busy == 0U)) { rvz_try = 1U; }
+            else { g_rvz_state = (u8)RVZ_ST_SKIP; }
+        } else if (feat == (int)RVZ_FEAT_NOIMG) {
+            rvz_ack();                       /* 只清握手；idx32 一笔都不写 */
+            g_rvz_state    = (u8)RVZ_ST_SKIP;
+            g_rvz_words_n  = 0U;
+            g_rvz_crc      = 0U;
+            g_rvz_frac1000 = 0U;
+        } else if (g_rvz_state != (u8)RVZ_ST_NONE) {
+            /* 这颗位流没有 W7（含"位流被换掉"这种 host 才有的情形）：
+             * 尾字段必须回到 none/0/0/0，不能留着上一次的 skip/ok。 */
+            g_rvz_state    = (u8)RVZ_ST_NONE;
+            g_rvz_words_n  = 0U;
+            g_rvz_crc      = 0U;
+            g_rvz_frac1000 = 0U;
+        }
     }
 #endif
     mmio_wr(IDX_GCTL, GCTL_RUN);
@@ -3844,8 +4125,9 @@ static u32 frame_grab(u32 want)
      *     个病，真板上正是这样：FIFO 满时排空正好弹 1024 个）；
      *   · 晚了（放在 fifo_drain() 之后）：这一帧已经从 FIFO 弹完，tap 一个点都没录到，
      *     永远等不到冻结 ⇒ 软核去压下一窗数据（第一版 RTL/假模型的 old bug）。
-     * 条件与 rvz_try 逐位相同：只有"这颗位流有 W7"且"want == 1024"才写这一笔；
-     * 老位流 / NS != 1024 时连武装都不做（判据 ⑤：一个字节都不多碰）。 */
+     * 条件与 rvz_try 逐位相同：只有"这颗位流有 W7 **且** zip 镜像已载入（idx55）"
+     * 且"want == 1024"才写这一笔；老位流 / 镜像不在 / NS != 1024 时连武装都不做
+     * （判据 ⑤：一个字节都不多碰；镜像不在时那一笔只会换来 222 ms 白等）。 */
     if (rvz_try != 0U) { rvz_arm(); }
 #endif
 #ifdef SCOPE_HOST_TEST
@@ -4786,11 +5068,11 @@ static const struct cmd CMDS[] = {
     { "CAP",   0, "capture one frame (current mode)",         fn_cap  },
     { "MEAS",  0, "measure min/max/vpp/mean of one frame",    fn_meas },
     { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
-    { "PRE",   1, "<0..8> frames; 0 = wait trigger, one frame", fn_pre  },
+    { "PRE",   1, "<0..127> frames; 0 = wait trigger, one frame", fn_pre  },
     { "PROD", -1, "<0|1|2> frames; 2 = trig + block gating",  fn_prod },
     { "DAC",   1, "<0..255> software DAC (clears REC_DDS+en)", fn_dac  },
     { "AWG",  -1, "<hz> [amp] [off] [0-3|sin|tri|sq|saw]",    fn_awg  },
-    { "BODE", -1, "[4..256] sweep AWG->FFT, 12 points default", fn_bode },
+    { "BODE", -1, "[4..256] ARM sweep, 12 default OR <n> auto + auto (PL)", fn_bode },
     { "RVLOAD", -1, "[hex...] load IROM + start the RV soft core", fn_rvload },
     { "FEATX",  0, "compare 10 softcore features with ARM (mismatch)", fn_featx },
 };
@@ -4922,8 +5204,10 @@ static int fn_stat(int argc, char **argv)
      * ★ W7：再加 4 个尾字段（rvz=/rvzn=/rvzc=/rvzf=，最坏
      *   " rvz=badcrc rvzn=1024 rvzc=ffffffff rvzf=16383" ≈ 51 B）⇒ 320 → 384。
      * ★ v3.11（J1）：末尾再加 ` denv=<none|img>/<buckets>`（最坏 " denv=none/1024"
-     *   = 15 B）⇒ 384 → 400（留够）。 */
-    char tail[400];
+     *   = 15 B）⇒ 384 → 400（留够）。
+     * ★ J2-B（2026-12-02）：末尾再加 ` bauto=<st>/<ndone>/<n>`（最坏
+     *   " bauto=31/255/256" = 17 B）⇒ 400 → 448。 */
+    char tail[448];
     char *p = tail;
 
     (void)argc;
@@ -5089,6 +5373,25 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, (mmio_rd(IDX_FEATVER) == RV_DEEP_FEATVER) ? "img" : "none");
     p = fmt_str(p, "/");
     p = fmt_num(p, g_denv_buckets);
+    /* ★ J2-B 尾字段（**整行最后**，前面 30 来个字段的名字/顺序一个都不动）：
+     *   bauto=<st>/<ndone>/<n>
+     *   st    = IDX_BODE_ST 的低 8 位（bit0 busy / bit1 done / bit2 cfg_err /
+     *           bit3 pop_err / bit4 stall_err），十进制 —— 与 `BODE auto` 的错误
+     *           分类同一份来源，STAT 里看到 8/16 就知道上次为什么没跑完；
+     *   ndone = 已完成点数；n = 本次（或上次）arm 的点数（IDX_BODE_N）。
+     * 老位流没有 idx72..78 ⇒ 读回全 0 ⇒ `bauto=0/0/0`，固定形状、PC 侧不必判"缺字段"。
+     * ★ 为什么放最后：STAT 的"最后一个字段 = denv=" 只从 v3.11 起成立；这里**再往后**
+     *   追加一个，前面所有字段（含 denv=）的相对顺序逐字未动。 */
+    {
+        u32 bst = mmio_rd(IDX_BODE_ST);
+
+        p = fmt_str(p, " bauto=");
+        p = fmt_num(p, bst & 0xFFU);
+        p = fmt_str(p, "/");
+        p = fmt_num(p, BODE_ST_NDONE(bst));
+        p = fmt_str(p, "/");
+        p = fmt_num(p, mmio_rd(IDX_BODE_N) & 0x1FFU);
+    }
     *p = '\0';
     uart_puts(tail);
     uart_nl();
@@ -5677,19 +5980,73 @@ static int fn_trg(int argc, char **argv)
 
 /* -------------------------------- 11.7 CAP / PRE / PROD ----------------- */
 /* =============================================================================
+ * 11.7a2 ★ v1.3.1（P0-2）：深存储"等 done"的上限 —— **随 n 缩放**，不再写死 500 ms
+ * -----------------------------------------------------------------------------
+ * 现场（2026-12-02 上板，core_v12 + v1.3.0 固件，cap_20261202_183230）：
+ *   `PRE 127` → `FMT 4` → `CAP` 立刻回 `503 deep_timeout (no done in 500 ms)`；
+ *   而 `STAT` 的 `pst=127` 说明 127 帧**确实在往里录** —— 固件只是等不及。
+ *   整环 pre=130048 + post=1024 = 131072 点 @116,432 Sa/s = **1.126 s**，深存储的
+ *   done 又只在"记录区收满"之后才置 1 ⇒ 500 ms 必然不够（差 2.25 倍）。
+ *
+ * 算式（这是契约，不是实现细节）：
+ *     timeout_ms = 500 + 2 × (n × 1000 / fs)
+ *   · `n × 1000 / fs` = **录满这条记录本身需要的时间**（fs 取实测 `g_fshw_meas`；
+ *     还没测到就用 STAT 同一套理论值 fclk/(period×rate)，再不行才退常量）；
+ *   · **×2** 是给"首帧相位/触发"留的余量：force 落在两次转换之间、trig_ptr 与 FIFO
+ *     相位不对齐时，第一个点最坏要等将近两个采样周期才开始被算进记录；
+ *   · 再加常数 `SCOPE_DEEP_TIMEOUT_MS`(500) 兜住命令本身的固定开销
+ *     （排空 pre 个点、arm/force 的 AXI 往返、done 比最后一个样本晚一两拍）。
+ * 数值（板上 fs≈116,432 Sa/s）：n=131072 ⇒ ≈2.75 s（旧值 500 ms 的 5.5 倍）；
+ *   n=3072 ⇒ ≈553 ms（与旧行为同级）。host 假模型的 fshw 只有 18,432 Sa/s，
+ *   所以同一算式在自测里算出 ≈14.7 s —— 算式一样，只是 fs 不同（判据只看
+ *   "600 ms 的 done 不算超时"和"上限仍然有限"，不钉具体毫秒数）。
+ *
+ * ★ 三条纪律：
+ *   ① **有限**：再大的 n 也有确定上限 ⇒ 卡死时一定退出并回 503，不搞"无限等"；
+ *   ② **可诊断**：文案带实测等待毫秒数与 n
+ *      （`deep_timeout (no done in 2772 ms, n=131072)`），现场一眼分清
+ *      "等不够"和"根本没录"；
+ *   ③ **等待期间必须持续喂狗**：2.75 s > ARM 私有看门狗的 2 s，循环体里的
+ *      `wdt_feed()` + `tick_poll()` 是硬要求（host 判据 ⑨③ 用计数盯着它）。
+ * ★ 慢档的代价说清楚（不掩盖）：`RATE 256` 时 fs≈452 Sa/s，整环要录 290 s，上限
+ *   就跟着变成 ≈580 s —— 这是物理事实，不是 bug；但那种档位别用 `PRE 127`。
+ * ========================================================================== */
+static u32 deep_timeout_ms(u32 n)
+{
+    u32 fclk   = (g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ;
+    u32 period = (g_period != 0U) ? g_period : (u32)SCOPE_PERIOD_DEF;
+    u32 rate   = (g_rate != 0U) ? g_rate : 1U;
+    u32 fs     = g_fshw_meas;
+    u32 rec_ms;
+
+    if (fs == 0U) { fs = fclk / (period * rate); }
+    if (fs == 0U) { fs = (u32)SCOPE_FS_HW; }     /* 最后兜底：理论 fclk/312 */
+    rec_ms = (u32)(((u64)n * 1000ULL) / (u64)fs);
+    return SCOPE_DEEP_TIMEOUT_MS + (2U * rec_ms);
+}
+
+/* =============================================================================
  * 11.7b ★ v3.4（W4）：`FMT 4` + `CAP` = 深存储记录（idx65..70）
  * -----------------------------------------------------------------------------
  * RTL 已在位流里（board/deep_mem.sv，离线自检 54 pass），但到这里之前固件
  * **一个字节都碰不到**它。这一段的用法面最小但完整：
- *   语法   FMT 4 → PRE <1..8> → CAP
+ *   语法   FMT 4 → PRE <0..127> → CAP
  *   成功   先发 k = (pre+post)/1024 个 **FMT 1 二进制帧**（seq 递增），
  *          最后一行 `# DEEP n=<samples> frames=<k>`
  *   失败   # ERR 501 not_impl (DEEP_PRE/POST not decoded)   ← 老位流
  *          # ERR 500 hw_fail (adc regs unreadable / deep cfg_err / depth mismatch)
- *          # ERR 503 deep_timeout (done 500 ms 没来)
+ *          # ERR 503 deep_timeout (no done in <ms> ms, n=<n>)   ← 上限随 n 缩放
  *
- * 参数：pre = 1024×PRE_n（PRE 1..8 ⇒ 1024..8192），post = 1024（老的一帧），
- *       记录长度 n = pre+post（≤ 9216 « 131072，所以**不可能**触发钳位/cfg_err）。
+ * 参数：pre = 1024×PRE_n（**PRE 0..127** ⇒ pre = 1024..130048；`PRE 0` 在这里
+ *       兜底成 1 帧历史），post = 1024（老的一帧），记录长度 n = pre+post。
+ * ★ v1.3.0（P2-5）：n 的上界 = **131072（PRE 127）= 正好一圈整环**，不再是 9216。
+ *   两个参数都是 17 位（board/rec_mmio.sv:477），PRE 127 写下去就是 pre=130048、
+ *   post=1024 ⇒ 131072 刚好装得下；**再大**（PRE ≥ 128）会被 deep_mem 钳 post 并置
+ *   cfg_err（board/deep_mem.sv:39-43），所以命令层直接 400 挡住，别让用户拿到一份
+ *   被悄悄截短的记录。
+ * ★ 时间账跟着变了：PRE 127 ⇒ 128 帧 × 2061 B ≈ **23 s** @115200（回读 131072 点
+ *   还要 ~0.5 s）⇒ 这不是"慢一点"，是"喝杯咖啡"。逐帧 wdt_feed() 是硬要求
+ *   （2 s 看门狗；一帧 ≈180 ms 发送），别把它当成可省的优化。
  *
  * ★★ 三条上板语义，写在这里免得下次重新踩（docs/寄存器表_v1.md §12.4）★★
  *   ① 深存储的写使能接的是采样器的 `fifo_wr`（含 `!full` 闸门）⇒ **FIFO 满的时候
@@ -5711,7 +6068,7 @@ static int fn_trg(int argc, char **argv)
  * ========================================================================== */
 static int deep_capture(void)
 {
-    u32 pre, post, n, frames, f, j, k, w, depth, t0, st;
+    u32 pre, post, n, frames, f, j, k, w, depth, t0, st, to_ms;
 
     if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
         || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
@@ -5720,10 +6077,13 @@ static int deep_capture(void)
     }
     blk_off();                       /* 一次性记录：退出块模式 */
 
-    pre    = SCOPE_NS_MAX * ((g_pre != 0U) ? g_pre : 1U);   /* 1024..8192 */
+    pre    = SCOPE_NS_MAX * ((g_pre != 0U) ? g_pre : 1U);   /* 1024..130048 */
     post   = SCOPE_NS_MAX;                                  /* 1024 */
     n      = pre + post;
     frames = n / SCOPE_NS_MAX;
+    /* ★ v1.3.1（P0-2）：等 done 的上限**随 n 缩放**（算式与理由见 §11.7a2）。
+     * 写死 500 ms 的后果就是 2026-12-02 上板那条 `PRE 127` 的 503。 */
+    to_ms  = deep_timeout_ms(n);
 
     /* ---- 1. 探"这颗位流有没有 W4 寄存器面"：写进去再读回来 ----
      * 老位流上 idx65..70 没译码 ⇒ 读回 0 ⇒ 501（不是 500：命令本身没错，硬件没有）。
@@ -5787,10 +6147,16 @@ static int deep_capture(void)
     mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM);
     mmio_wr(IDX_DEEP_CTL, DEEP_CTL_FORCE);
 
-    /* ---- 5. 等 done：期间必须持续排空 FIFO（否则 !full 把深存储也挡死）---- */
+    /* ---- 5. 等 done：期间必须持续排空 FIFO（否则 !full 把深存储也挡死）----
+     * ★ v1.3.1（P0-2）：上限 = to_ms（随 n 缩放，见 §11.7a2），**仍然有限**。
+     * ★ 这个循环跑得越久，`wdt_feed()` + `tick_poll()` 越不能省：整环要等 ≈2.75 s，
+     *   而 ARM 私有看门狗是 **2 s** —— 不喂狗就是"命令没做完板子先复位"，
+     *   现象是串口断在一半、STAT 的 cnt 归零，比 503 难查得多。
+     *   （host 判据 ⑨③ 用 g_host_wdt_feeds 钉这条：喂狗次数必须 ≥ 等待毫秒数。） */
     t0 = g_ms;
     for (;;) {
-        u32 guard = 0U;
+        u32 guard  = 0U;
+        u32 waited;
 
         st = mmio_rd(IDX_DEEP_CTL);
         if ((st & DEEP_RD_DONE) != 0U) { break; }
@@ -5799,9 +6165,20 @@ static int deep_capture(void)
             mmio_wr(IDX_ADC_CTL, adc_ctl_word(ADC_CTL_POP));
             guard++;
         }
-        if (elapsed_ms(t0) > SCOPE_DEEP_TIMEOUT_MS) {
+        waited = elapsed_ms(t0);
+        if (waited > to_ms) {
+            char mbuf[96];
+            char *mp = mbuf;
+
             mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
-            err_reply(ERR_TIMEOUT, "deep_timeout (no done in 500 ms)");
+            /* 文案带上**实测**等了多久与 n：现场能直接分辨"等不够"和"一开始就没录"
+             * （后者 pre 排水阶段就会 503 deep_short，根本到不了这里）。 */
+            mp = fmt_str(mp, "deep_timeout (no done in ");
+            mp = fmt_num(mp, waited);
+            mp = fmt_str(mp, " ms, n=");
+            mp = fmt_num(mp, n);
+            *mp = '\0';
+            err_reply(ERR_TIMEOUT, mbuf);
             return ERR_TIMEOUT;
         }
         wdt_feed();
@@ -5812,7 +6189,8 @@ static int deep_capture(void)
         err_reply(ERR_HW, "hw_fail (deep cfg_err: pre+post > 131072)");
         return ERR_HW;
     }
-    /* depth 是 17 位字段；本命令 n ≤ 9216，低 16 位就该等于 n（满环 131072 才回绕成 0）。
+    /* depth 是 17 位字段；本命令 n ≤ 131072（PRE 127 = 整环），低 16 位就该等于 n
+     * 的低 16 位 —— 整环 131072 那一档正好回绕成 0，所以这个比较对满环也成立。
      * 不一致说明 pre/post 没按预期锁存或记录区坏了 ⇒ 不拿它当数据发。 */
     depth = mmio_rd(IDX_DEEP_ST) & 0xFFFFU;
     if (depth != (n & 0xFFFFU)) {
@@ -6392,13 +6770,17 @@ static int fn_pre(int argc, char **argv)
     /* ★ F3（v1.0.0）：域从 1..8 放开到 **0..8**。`PRE 0` 的语义照
      * docs/协议_v1.md §2.5-11 = "等一次触发再取一帧"（不是 CAP：CAP 不等触发）
      * ⇒ 走 frame_send(trig_only=1) 一次；没触发就**什么也不发**（不假装有帧），
-     * 与 PROD 2 的"只发触发帧"同一条路径。 */
+     * 与 PROD 2 的"只发触发帧"同一条路径。
+     * ★ v1.3.0（P2-5）：上界 8 → **127**（SCOPE_PRE_MAX）。127 是"整环"那个数：
+     *   pre = 127×1024 = 130048，加上 post 一帧 1024 = **131072 = 2^17**，正好填满
+     *   深存储的 17 位记录区（board/rec_mmio.sv:477）。`PRE 0` 的语义**一个字没变**：
+     *   这里只是把 n 的上界抬到 127，n == 0 的分支与从前逐字节相同。 */
     if ((argc < 2) || (parse_u32(argv[1], &n) != 0) || (n > SCOPE_PRE_MAX)) {
-        err_reply(ERR_BAD_ARG, "bad_arg (PRE 0..8)");
+        err_reply(ERR_BAD_ARG, "bad_arg (PRE 0..127)");
         return ERR_BAD_ARG;
     }
     /* ★ v3.4（W4）：记住 n —— `FMT 4` + `CAP` 的深存储预触发点数 = 1024×n
-     * （一帧 = 1024 点，所以 n=1 ⇒ pre=1024、n=8 ⇒ pre=8192）。
+     * （一帧 = 1024 点，所以 n=1 ⇒ pre=1024、n=8 ⇒ pre=8192、n=127 ⇒ pre=130048）。
      * ★ F3：n=0 也存下来；deep_capture() 里按 `(g_pre ? g_pre : 1)` 兜底成
      * 1 帧（"PRE 0"对深存储没有"0 个历史"的意义，最小历史仍是一帧）。 */
     g_pre = n;
@@ -7658,6 +8040,256 @@ static int bode_pt_overtime(u32 t0, u32 limit)
     return (elapsed_ms(t0) > limit) ? 1 : 0;
 }
 
+/* =============================================================================
+ * 11.13b BODE auto —— PL 扫频器 `board/bode_eng.sv` 的固件入口（J2-B）
+ * -----------------------------------------------------------------------------
+ * 两条命令，分工**刻意不对称**（契约见 `board/bode_eng.sv` 文件头 + 协议 §19）：
+ *   `BODE <n> auto`  写描述字 + arm，**立刻返回**（不扫、不取表、不等待）；
+ *   `BODE auto`      读一次状态：忙 ⇒ 报进度；错 ⇒ 报原因；done ⇒ 读 256 点表出三行。
+ *
+ * ★★ 为什么必须"立刻返回"（这条是整个 J2 的动因）★★
+ *   ARM 自己扫 256 点要 ≈9.4 s（docs/决策_J2_BODE.md §7.1 实测 36.8 ms/点），
+ *   远超 A9 私有看门狗的 2 s；而 PL 扫频是在后台跑，ARM 只写 5 个寄存器就完事。
+ *   所以 `BODE <n> auto` 的回包里**没有 f=/a= 的任何数字**，只有描述字回显 ——
+ *   这不是"少打了一行"，是"命令已经返回、扫频还在 PL 里跑"的证据。
+ *
+ * ★ 复用，不重写：
+ *   · f0/ratio 从**现成**的 `bode_freq_list()`/Q16 档位表取（口径与 ARM 路径同源）；
+ *   · 回表的 `f=` 用**同一条递推** `f←(f·ratio+32768)>>16` 现算 —— 报的必须是
+ *     PL 实际扫的那些频点，**不能**直接抄 `bode_freq_list()`（它会把末点钉到
+ *     19953，而 PL 不钉；n=256 时两者差 2%，抄错了 a= 就配错了频率）；
+ *   · 三行还是"`# BODE ` + 逗号分隔 + 无空格"的现成格式（见 fn_bode 的尾部）；
+ *   · 只有 256 点的"幅值一列"来自 PL 的 `BODE_TBL`，**相位/re/im 没有**
+ *     （PL 只算 vpp = max−min，见 bode_eng 头的"分工写清楚"）。
+ *   · `BODE_TBL` 读回是 **12 位 ADC 码值的 vpp（0..4095）**，与 `MEAS vpp`/`a=` 同量纲：
+ *     RTL 已在 12 位码上取 min/max（bode_eng §vpp 量纲），固件**直接透传，不右移 4**。
+ *
+ * ★★ 2026-12-02 上板补：**idx22 必须在 arm 前按 BODE 口径写一次** ★★
+ *   PL 的 2:1 mux 只接管 `tuning`（idx51）与 `amp`（idx76）→ awg_dds；
+ *   **shape / offset / en 不过 mux**。arm 前不写 idx22 的话，扫的就是"上一条 `AWG`
+ *   命令留下的波形"（上板那次是 `AWG 29107 200 128 tri` ⇒ 量到的是三角波 + 偏置 128），
+ *   与 ARM 路径 `BODE <n>` 的 `a=` 不可比。所以 arm 前复用 `awg_program()` 写一次：
+ *   正弦 / `SCOPE_BODE_AMP` / `SCOPE_BODE_OFF` / en=1，`div`/idx51 走它的**非粗调
+ *   （tuning）分支** —— 与 ARM 路径每个频点开头那次调用同一条式子，不在这里手搓。
+ *
+ * ★★ n=12 的 ratio 怎么给（**与 ARM 路径唯一的已知差异，必须写在这里**）★★
+ *   `BODE 12`（ARM 路径）逐字抄档案表：100 162 262 424 686 1110 1797 2908
+ *   4707 7618 12328 19953，因为那张表**不是**严格等比（它是 round(100·10^(2.3i/11))，
+ *   逐点舍入），定点递推会把 1797 变成 1796、12328 变成 12324、末点变成 19945。
+ *   PL 只有"f0 + 一个 Q16 ratio"两个描述字，**装不下 12 个逐点值**，所以 `BODE 12 auto`
+ *   只能给 `ratio = BODE_RATIO_Q16[12−4] = 106065`（与 bode_freq_list 同一个档位表），
+ *   PL 递推出来是 100 162 262 424 686 1110 1796 2907 4705 7615 12324 19945 ——
+ *   首点相同，中段差 ≤ 4 Hz，末点差 8 Hz（0.04%）。这个差是"Q16 递推 vs 档案表"
+ *   的口径差，**不是 bug**；要严格 19953 就继续用 ARM 路径 `BODE 12`（它把末点钉死）。
+ *   其它 n（≠12）两条路径本来就走同一张 Q16 档位表，逐点相同，**只有末点**：
+ *   ARM 版把末点钉到 19953，PL 版是纯递推（bode_eng §偏离第 7 条明确"硬件不钉末点"）。
+ *
+ * ★ settle：**固定用默认 1 ms，不按频率算**。
+ *   理由（bode_eng 文件头 + docs/决策_J2_BODE.md §7.3）：DDS 是相位累加器，改频不重置
+ *   相位、也没有模拟瞬态；"等"只是在等 FIFO 里改频之前的旧样本被排掉，而 bode_eng 的
+ *   FLUSH 状态会**确定性**地把它们弹空（比固定等待更严格）。所以 1 ms 是"够 DDS 稳定
+ *   进下一拍"的下限，不是"等模拟建立"的经验值 —— 不要照 ARM 路径的 10 ms 改它。
+ *
+ * ★★ 写 72 号的那个坑（与任务书字面不同的地方，已写进 header 的同名片）★★
+ *   72 号是**整字覆盖 + 整字读回**，settle 就在 [23:8]。只写 `0x1` 会把 settle 清成 0
+ *   （= 不等，直接 FLUSH）。所以 arm 写的是 `BODE_CFG_DEFAULT | BODE_CFG_ARM`
+ *   = 0x0003_E801（默认 1 ms + arm），abort 写 `0x0003_E802`。RTL 只看 bit0/bit1，
+ *   效果与"写 bit0 / bit1"等价，但影子里的 settle 不会被清掉。
+ * ========================================================================== */
+
+/* 两条 auto 命令共用：频点表 + 表值缓冲（都用 .bss，栈上放不下 256 个 u16 也别赌）。
+ * ★ 频点用 u32：PL 的 f 是 24 位（钳 [1,0xFFFFFF]），u16 只是"现在的表刚好 < 20 kHz"，
+ *   不拿这个巧合当契约。
+ * ★ `bode_freq_list()` 的形参是 `u16 *`（ARM 路径的既有签名），所以 arm 那一侧只借它
+ *   算 f0，用下面这个 u16 临时表；**回表的 f= 不用它**（PL 的实际递推见 fetch）。 */
+static u32 g_bode_auto_f[SCOPE_BODE_PTS_MAX];
+static u16 g_bode_auto_f16[SCOPE_BODE_PTS_MAX];
+static u16 g_bode_auto_vpp[SCOPE_BODE_PTS_MAX];
+
+/* `BODE <n> auto`：写 73/74/75/76 → 写 72（默认 settle + arm）→ 立刻回包。
+ * 返回 0 / 400（n 越界）/ 409（PL 正在扫，**一个配置字都不写**）/ 501（老位流）。 */
+static int bode_auto_arm(u32 npts)
+{
+    u32 f0, ratio, st;
+
+    /* ① 忙时**绝不覆盖**正在跑的配置（契约硬要求）：先读状态再动任何寄存器。 */
+    st = mmio_rd(IDX_BODE_ST);
+    if ((st & BODE_ST_BUSY) != 0U) {
+        err_reply(ERR_STATE, "busy (BODE auto already running)");
+        return ERR_STATE;
+    }
+
+    /* ② 频点表与 ratio 都从**现成**的 bode_freq_list()/档位表取，口径与 ARM 路径同源。
+     *    f0 取 f[0]（所有 n 都是 SCOPE_BODE_F_LO=100）而不是写死 100 —— 以后若改频段，
+     *    这里跟着表走。 */
+    bode_freq_list(npts, g_bode_auto_f16);
+    f0    = (u32)g_bode_auto_f16[0];
+    ratio = BODE_RATIO_Q16[npts - SCOPE_BODE_PTS_MIN];
+
+    /* ③ **先按 BODE 口径写 idx22**（2026-12-02 上板补，见文件头同名段）。
+     *    为什么不能用上一次 AWG 的残留：PL 只 mux `tuning`/`amp`，**shape/offset/en
+     *    不过 mux** ⇒ 上一条 `AWG ... tri` 的三角波会原样进这次的扫频，`a=` 与
+     *    `BODE <n>` 不可比。这里直接复用 ARM 路径的 `awg_program()`：它写的 idx22 是
+     *      shape=正弦 / amp=SCOPE_BODE_AMP / off=SCOPE_BODE_OFF / en=1 / duty=50%，
+     *      div 走 `awg_div_for(f0, fs)`、idx51 走 `awg_inc_fine(f0, fs)`（非粗调分支）；
+     *    PL busy 后板级 mux 会盖掉 idx51（由 bode_eng 按点推 tuning），扫完交还。
+     *    ★ 顺序：必须在写 73..76/72 **之前**；且必须在 busy 检查**之后**（不打扰在跑的扫频）。 */
+    awg_program(f0, SCOPE_BODE_AMP, SCOPE_BODE_OFF, AWG_SHAPE_SINE,
+                NULL, NULL, NULL, NULL);
+
+    mmio_wr(IDX_BODE_F0, f0);
+    mmio_wr(IDX_BODE_RATIO, ratio);
+    mmio_wr(IDX_BODE_N, npts);
+    mmio_wr(IDX_BODE_AMP, SCOPE_BODE_AMP);
+
+    /* ④ 回读自证：73/74/75 是 RW 影子，写进去必须读得回来。老位流（没译码 72..78）
+     *    会读到 0 ⇒ 501 not_impl，**绝不假装 armed**（与 BODE 的 AWG 探测同一套纪律）。
+     *    ★ 这一步必须在写 arm **之前**：arm 一写 PL 就开始扫，再验证就晚了。 */
+    if ((mmio_rd(IDX_BODE_F0) != f0)
+        || (mmio_rd(IDX_BODE_RATIO) != ratio)
+        || (mmio_rd(IDX_BODE_N) != npts)) {
+        err_reply(ERR_NOT_IMPL,
+                  "not_impl (BODE_CFG idx72..75 not decoded: readback mismatch)");
+        return ERR_NOT_IMPL;
+    }
+
+    /* ⑤ arm：**整字**写（默认 1 ms settle + bit0），理由见上面 §写 72 号的那个坑。 */
+    mmio_wr(IDX_BODE_CFG, BODE_CFG_DEFAULT | BODE_CFG_ARM);
+
+    /* ⑥ 立刻回包：字段固定为 n/f0/ratio_q16/armed，顺序不再变（PC 侧按名字取）。
+     *    ratio_q16 用 8 位小写十六进制（uart_put_hex 自带 0x），与 STAT/FEATX 同风格。 */
+    ok_begin();
+    uart_puts("BODE auto n=");
+    uart_put_u32(npts);
+    uart_puts(" f0=");
+    uart_put_u32(f0);
+    uart_puts(" ratio_q16=");
+    uart_put_hex(ratio);
+    uart_puts(" armed=1");
+    uart_nl();
+    return 0;
+}
+
+/* `BODE auto`：读状态 → 错误分类 → done 时逐点读 78 号组表 → 三行 → abort 应答。
+ * 全程**不等待**（没有 while/自旋；最多 256 次 AXI 读 ≈ 几十 µs）。 */
+static int bode_auto_fetch(void)
+{
+    u32 st, n, ndone, i, k, f0, ratio;
+    u64 prod;
+    static char b[SCOPE_BODE_AUTO_LINE_MAX];
+    char msg[64];
+    char *p;
+
+    st     = mmio_rd(IDX_BODE_ST);
+    n      = mmio_rd(IDX_BODE_N) & 0x1FFU;
+    ndone  = BODE_ST_NDONE(st);
+
+    /* ① 忙：**不等待**，把进度打回去让上位机自己决定隔多久再问（这条必须 <5 ms）。 */
+    if ((st & BODE_ST_BUSY) != 0U) {
+        p = msg;
+        p = fmt_str(p, "busy (auto sweep ");
+        p = fmt_num(p, ndone);
+        *p++ = '/';
+        p = fmt_num(p, n);
+        *p++ = ')';
+        *p = '\0';
+        err_reply(ERR_STATE, msg);
+        return ERR_STATE;
+    }
+    /* ② 三个错误位的优先级：cfg_err > pop_err > stall_err（文案必须能一眼区分）。
+     *    cfg_err = arm 时配置就不合法（N=0/N>256/ratio=0/f0=0），一个点都没扫；
+     *    pop_err = 扫频期间有别人弹了 FIFO（典型：并发发了 CAP/MEAS），已完成点保留；
+     *    stall_err = 采样看门狗超时（采样停了）。前一个是 500，后两个是 503。 */
+    if ((st & BODE_ST_CFG_ERR) != 0U) {
+        err_reply(ERR_HW, "hw_fail (BODE auto cfg_err: bad N/F0/ratio at arm)");
+        return ERR_HW;
+    }
+    if ((st & BODE_ST_POP_ERR) != 0U) {
+        err_reply(ERR_TIMEOUT,
+                  "fifo_conflict (BODE auto pop_err: FIFO popped by another command)");
+        return ERR_TIMEOUT;
+    }
+    if ((st & BODE_ST_STALL_ERR) != 0U) {
+        err_reply(ERR_TIMEOUT,
+                  "sample_stall (BODE auto stall_err: sampler watchdog expired)");
+        return ERR_TIMEOUT;
+    }
+    /* ③ 空闲：既没在扫、也没有一次完整的结果。 */
+    if ((st & BODE_ST_DONE) == 0U) {
+        err_reply(ERR_STATE, "idle (no completed auto sweep)");
+        return ERR_STATE;
+    }
+    /* done=1 时 n 一定是 4..256（固件自己 arm 的）；这里再兜一次，防止有人直接写寄存器
+     * 造出 done=1 + n<4，让下面 bode_freq_list() 的档位索引越界。 */
+    if ((n < SCOPE_BODE_PTS_MIN) || (n > SCOPE_BODE_PTS_MAX)) {
+        err_reply(ERR_HW, "hw_fail (BODE auto n out of range at done)");
+        return ERR_HW;
+    }
+
+    /* ④ 逐点读表：先写 78 = 地址（同一拍把该点锁进读寄存器），再读 78 = vpp。
+     *    256 点 = 512 次 AXI 访问，≈几十 µs；表值只有幅值一列（没有相位）。
+     *    同一趟把 f= 用**与 bode_eng 逐位同口径**的递推重算：
+     *        f(0)=BODE_F0；f(k+1)=(f(k)·RATIO_Q16+32768)>>16，每步钳 [1,0x00FFFFFF]
+     *    （bode_eng 文件头 §定点递推）。**不能**用 bode_freq_list() 的返回值当 f=：
+     *    ARM 版会把末点钉到 19953，而 PL 不钉 —— 例如 n=256 时 PL 的末点是 19541
+     *    （Q16 递推累计截断 ≈2%）。a= 与 f= 必须是**同一次** PL 扫描的同一列。 */
+    f0    = mmio_rd(IDX_BODE_F0);
+    ratio = mmio_rd(IDX_BODE_RATIO);
+    if ((f0 == 0U) || (ratio == 0U)) {
+        err_reply(ERR_HW, "hw_fail (BODE auto F0/ratio lost after done)");
+        return ERR_HW;
+    }
+    if (f0 > 0x00FFFFFFUL) { f0 = 0x00FFFFFFUL; }
+    g_bode_auto_f[0] = f0;
+    for (i = 1U; i < n; i++) {
+        prod = ((u64)g_bode_auto_f[i - 1U] * (u64)ratio) + 32768ULL;
+        g_bode_auto_f[i] = (u32)(prod >> 16);
+        if (g_bode_auto_f[i] < 1U)        { g_bode_auto_f[i] = 1U; }
+        if (g_bode_auto_f[i] > 0x00FFFFFFUL) { g_bode_auto_f[i] = 0x00FFFFFFUL; }
+    }
+    for (k = 0U; k < n; k++) {
+        mmio_wr(IDX_BODE_TBL, k);
+        g_bode_auto_vpp[k] = (u16)(mmio_rd(IDX_BODE_TBL) & 0xFFFFU);
+    }
+
+    /* ⑤ 三行，每行一次 uart_puts（PC 侧按 "# BODE " 整行解析）。
+     *    ★ 与 ARM 版的三行**故意不同**：这里第 1 行只有 n=/f=，第 2 行只有 a=，
+     *    **没有 re=/im=** —— PL 扫频器只算 vpp，相位仍走 `BODE <n>` 的 ARM 路径。 */
+    p = b;
+    p = fmt_str(p, "# BODE n=");
+    p = fmt_num(p, n);
+    p = fmt_str(p, " f=");
+    for (i = 0U; i < n; i++) {
+        if (i != 0U) { *p++ = ','; }
+        p = fmt_num(p, (u32)g_bode_auto_f[i]);
+    }
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    p = b;
+    p = fmt_str(p, "# BODE a=");
+    for (i = 0U; i < n; i++) {
+        if (i != 0U) { *p++ = ','; }
+        p = fmt_num(p, (u32)g_bode_auto_vpp[i]);
+    }
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    p = b;
+    p = fmt_str(p, "# BODE done=1");
+    *p = '\0';
+    uart_puts(b);
+    uart_nl();
+
+    /* ⑥ ack：写 72 = bit1（abort）。RTL 的 T10 用例钉住"空闲 abort 只清 done"，
+     *    表与错误位都不动 —— 下一次 `BODE <n> auto` 才能重新 armed。
+     *    带默认 settle 字段（理由同 arm：72 是整字覆盖）。 */
+    mmio_wr(IDX_BODE_CFG, BODE_CFG_DEFAULT | BODE_CFG_ABORT);
+    return 0;
+}
+
 static int fn_bode(int argc, char **argv)
 {
     /* ★ J2 第三阶段（256 点）：四个**逐点表** + **单行回包缓冲**全部从栈上挪到
@@ -7683,6 +8315,25 @@ static int fn_bode(int argc, char **argv)
     static u16 f[SCOPE_BODE_PTS_MAX];
     static char b[SCOPE_BODE_LINE_MAX];  /* 单行缓冲（不是帧！）—— 见 scope_v1.h 的算式 */
     char *p;
+
+    /* ★★ J2-B：两个 `auto` 子模式（见 §11.13b）。**必须排在原参数校验之前**，
+     * 否则 `BODE 4 auto` 会被下面那条 argc>2 判成 400。
+     * 原有的三条路径 —— `BODE`（12 点）、`BODE 4..256`、`BODE <非法值>` → 400 ——
+     * 一个字都没动：`argc>2` 与 `argc>=2` 两个分支原样保留在下面。
+     * `auto` 用 str_eq_ci：仓库里 AWG 的 sin/tri/... 也是这么收的，大小写不影响词义。 */
+    if ((argc == 3) && (str_eq_ci(argv[2], "auto"))) {
+        u32 na = 0U;
+
+        if ((parse_u32(argv[1], &na) != 0)
+            || (na < SCOPE_BODE_PTS_MIN) || (na > SCOPE_BODE_PTS_MAX)) {
+            err_reply(ERR_BAD_ARG, "bad_arg (BODE points=4..256)");
+            return ERR_BAD_ARG;
+        }
+        return bode_auto_arm(na);
+    }
+    if ((argc == 2) && (str_eq_ci(argv[1], "auto"))) {
+        return bode_auto_fetch();
+    }
 
     if (argc > 2) {
         err_reply(ERR_BAD_ARG, "bad_arg (BODE [points])");
@@ -7910,6 +8561,21 @@ static void rv_hold_exit(void)
     mmio_wr(IDX_IROM_W2, 0U);
 }
 
+/* ★ v1.3.0（P0-1）：放行软核 **+ 让 W7 的"镜像在不在"判定失效**。
+ * 为什么必须在放行这一拍清：IROM 已经被重写完了，从复位向量跑起来的是**新程序**
+ *   ⇒ 上一次读到的 idx55 featver 说的已经不是现在这件事。不清的话，两种方向都错：
+ *   · 先 RVLOAD zip、再 RVLOAD deep：缓存还是 READY ⇒ 每帧白 arm、白等 222 ms；
+ *   · 先 RVLOAD deep、再 RVLOAD zip：缓存还是 NOIMG ⇒ **永远不 arm**，rvz 一直 skip。
+ * 为什么连失败路径（写不 done / 回读不符）也要清：那时 IROM 里**同样**已经换成了
+ *   半新半旧的程序，旧结论一律不可信。宁可多读两次 MMIO，不许拿着过期结论跑。 */
+static void rv_release_forget(void)
+{
+    rv_hold_exit();
+#if SCOPE_RVZIP_EN
+    rvz_feat_forget();
+#endif
+}
+
 static int fn_rvload(int argc, char **argv)
 {
     u32 n, i, v, first, last, hdr, st, cnt = 0U, featver = 0U, magic = 0U;
@@ -8022,7 +8688,7 @@ static int fn_rvload(int argc, char **argv)
     /* 4) done / err（这就是 SPEC_v2 说的"idx63 不 done ⇒ 500 hw_fail"） */
     st = mmio_rd(IDX_IROM_W3);
     if (((st & IROM_ST_DONE) == 0U) || ((st & IROM_ST_ERR) != 0U)) {
-        rv_hold_exit();
+        rv_release_forget();             /* IROM 已被改 ⇒ W7 判定作废 */
         err_reply(ERR_HW, "hw_fail (IROM write not done)");
         return ERR_HW;
     }
@@ -8031,21 +8697,21 @@ static int fn_rvload(int argc, char **argv)
     mmio_wr(IDX_IROM_W1, 0U);
     v = mmio_rd(IDX_IROM_W0);
     if (v != first) {
-        rv_hold_exit();
+        rv_release_forget();
         err_reply(ERR_HW, "hw_fail (IROM readback word0)");
         return ERR_HW;
     }
     mmio_wr(IDX_IROM_W1, n - 1U);
     v = mmio_rd(IDX_IROM_W0);
     if (v != last) {
-        rv_hold_exit();
+        rv_release_forget();
         err_reply(ERR_HW, "hw_fail (IROM readback last word)");
         return ERR_HW;
     }
     mmio_wr(IDX_IROM_W1, RV_HDR_WORD);
     hdr = mmio_rd(IDX_IROM_W0);
     if (hdr != ((0xA55AU << 16) | (n & 0xFFFFU))) {
-        rv_hold_exit();
+        rv_release_forget();
         err_reply(ERR_HW, "hw_fail (IROM readback header)");
         return ERR_HW;
     }
@@ -8056,7 +8722,10 @@ static int fn_rvload(int argc, char **argv)
      * 程序自己写，host 上没有 CPU，只能由唯一知道身份的 RVLOAD 告诉模型。 */
     g_host_rv_img = (deep != 0U) ? 2U : 0U;
 #endif
-    rv_hold_exit();
+    /* ★ v1.3.0（P0-1）：放行 + **清掉"能不能走 W7"的缓存**。
+     * 这一步就是"先 RVLOAD deep、再 RVLOAD zip"能走对分支的原因：不清缓存的话
+     * 判定永远是上一次那一个，arm/不 arm 就跟着错到底（见 rv_release_forget）。 */
+    rv_release_forget();
 
     /* 7) 等它把身份发布出来（featver 是**新程序**写的，这就是 #22 的因果链）
      * ★ v3.11（J1）：期望值跟着词源走（deep ⇒ 0x46540002），不再是写死的
@@ -9107,8 +9776,11 @@ int main(void)
     host_fifo_fill(1024U);
     hsend("PRE 3");
     bad += hcheck("PRE 3 ok", g_last_rc == 0U);
-    hsend("PRE 9");
-    bad += hcheck("PRE range err", g_last_rc == (u32)ERR_BAD_ARG);
+    /* ★ v1.3.0（P2-5）：PRE 的上界从 8 抬到 127（127×1024 + 1024 = 131072 = 整环），
+     * 所以这条边界判据的数字跟着走 —— 9 现在是合法值，128 才是域外。 */
+    hsend("PRE 128");
+    bad += hcheck("PRE range err (128 is outside 0..127)",
+                  g_last_rc == (u32)ERR_BAD_ARG);
 
     /* ★ F3（v1.0.0）：`PRE 0` = "等一次触发再取一帧"（docs/协议_v1.md §2.5-11），
      * 不是 CAP（CAP 不等触发）。两条判据各钉一半：
@@ -10673,6 +11345,186 @@ int main(void)
                 g_ms = tt;
             }
 
+            /* ============ ⑧ J2-B：`BODE <n> auto` / `BODE auto`（PL 扫频器）======
+             * 契约：arm 立刻返回（host 只判"没有阻塞等待"：回包无表、ST.busy=1、
+             * ndone 还是 0）；`BODE auto` 忙 ⇒ 409 带进度、错 ⇒ 500/503、
+             * done ⇒ 逐点读 78 号出三行（只有 a=，**没有** re=/im=）。
+             * 假模型见 §3a 的 host_bode_*：进度由 host_bode_advance() 显式推进，
+             * 不做"读一次 ST 就往前走一格"的副作用，判据才能确定性复现。 */
+            {
+                u32 k2, arms0 = g_host_bode_arms;
+                const char *pa;
+                int same = 1;
+
+                g_host_bode_present = 1U;
+                g_host_bode_fault   = 0U;
+                mmio_wr(IDX_BODE_CFG, BODE_CFG_DEFAULT | BODE_CFG_ABORT);
+
+                /* ① arm：一行回包、字段固定、立刻返回 */
+                hsend("BODE 4 auto");
+                bad += hcheck("BODE 4 auto -> OK with fixed descriptor line",
+                              (g_last_rc == 0U)
+                              && (strstr(g_out, "# OK BODE auto n=4 f0=100 "
+                                               "ratio_q16=0x0005d7ea armed=1") != NULL));
+                bad += hcheck("BODE 4 auto returns immediately (no table, PL busy, ndone=0)",
+                              (strstr(g_out, "# BODE n=") == NULL)
+                              && (strstr(g_out, "# BODE a=") == NULL)
+                              && ((mmio_rd(IDX_BODE_ST) & BODE_ST_BUSY) != 0U)
+                              && ((mmio_rd(IDX_BODE_ST) & BODE_ST_DONE) == 0U)
+                              && (BODE_ST_NDONE(mmio_rd(IDX_BODE_ST)) == 0U)
+                              && (g_host_bode_ndone == 0U)
+                              && (g_host_bode_arms == arms0 + 1U));
+
+                /* ② ★ 2026-12-02 上板补：PL 只 mux tuning/amp，shape/offset/en 不过 mux
+                 *   ⇒ arm 必须把 idx22 按 BODE 口径写一次（正弦/off=128/en=1/amp=128），
+                 *   且走 awg_program 的非粗调分支（idx51 置成 f0 的细调增量）。 */
+                {
+                    u32 cfg22 = mmio_rd(IDX_AWG_CFG);
+
+                    bad += hcheck("BODE 4 auto writes idx22 to the BODE shape (sine/off/en/amp)",
+                                  ((cfg22 & 0x3U) == AWG_SHAPE_SINE)
+                                  && ((cfg22 & AWG_CFG_EN) != 0U)
+                                  && (((cfg22 >> 16) & 0xFFU) == SCOPE_BODE_OFF)
+                                  && (((cfg22 >> 8) & 0xFFU) == SCOPE_BODE_AMP)
+                                  && (mmio_rd(IDX_REC_DDS) != 0U));  /* 非粗调 ⇒ tuning 路径 */
+                }
+
+                /* STAT 末尾的 bauto=：busy=1 / ndone=0 / n=4；且仍排在 denv= 之后 */
+                hsend("STAT");
+                {
+                    const char *pd = strstr(g_out, " denv=");
+                    const char *pb = strstr(g_out, " bauto=");
+
+                    bad += hcheck("STAT appends bauto=<st>/<ndone>/<n> at the very end",
+                                  (pd != NULL) && (pb != NULL) && (pd < pb)
+                                  && (strstr(pb, " bauto=1/0/4") != NULL));
+                }
+
+                /* ② 重复 arm：409，而且正在跑的配置一个字都不许被覆盖 */
+                hsend("BODE 8 auto");
+                bad += hcheck("BODE 8 auto while busy -> 409, running config untouched",
+                              (g_last_rc == (u32)ERR_STATE)
+                              && (strstr(g_out, "# ERR 409 busy (BODE auto already running)") != NULL)
+                              && (mmio_rd(IDX_BODE_N) == 4U)
+                              && (mmio_rd(IDX_BODE_F0) == 100U)
+                              && (g_host_bode_arms == arms0 + 1U));
+
+                /* ③ 忙时取表：409 + 进度 <ndone>/<n>，不等待 */
+                host_bode_advance(2U);
+                hsend("BODE auto");
+                bad += hcheck("BODE auto while busy -> 409 busy (auto sweep 2/4)",
+                              (g_last_rc == (u32)ERR_STATE)
+                              && (strstr(g_out, "# ERR 409 busy (auto sweep 2/4)") != NULL));
+
+                /* ④ 跑完：三行；第 1 行 n=/f=，第 2 行只有 a=，第 3 行 done=1 */
+                host_bode_advance(2U);
+                hsend("BODE auto");
+                pa = strstr(g_out, "# BODE a=");
+                if (pa == NULL) {
+                    same = 0;
+                } else {
+                    pa += 9;   /* strlen("# BODE a=") */
+                    for (k2 = 0U; k2 < 4U; k2++) {
+                        u32 got = 0U;
+
+                        if (*pa == ',') { pa++; }
+                        while ((*pa >= '0') && (*pa <= '9')) {
+                            got = (got * 10U) + (u32)(*pa - '0');
+                            pa++;
+                        }
+                        if (got != (u32)host_bode_vpp_of(k2)) { same = 0; }
+                    }
+                }
+                bad += hcheck("BODE auto done: n=4, f list (PL recurrence, not pinned), a= per point",
+                              (g_last_rc == 0U)
+                              && (strstr(g_out, "# BODE n=4 f=100,584,3413,19944\r\n") != NULL)
+                              && (strstr(g_out, "# BODE a=") != NULL)
+                              && (strstr(g_out, "# BODE done=1") != NULL)
+                              && (same != 0));
+                bad += hcheck("BODE auto line 2 has a= only (no re=/im=: PL computes vpp only)",
+                              (strstr(g_out, "re=") == NULL)
+                              && (strstr(g_out, "im=") == NULL));
+                bad += hcheck("BODE auto acks with abort (done cleared, idle again)",
+                              ((mmio_rd(IDX_BODE_ST) & (BODE_ST_DONE | BODE_ST_BUSY)) == 0U)
+                              && ((g_host_bode_cfg & BODE_CFG_ABORT) != 0U));
+
+                /* ⑤ ★ n=256：BODE_ST[15:8] 的 ndone **饱和到 255**（不回绕）。
+                 *   固件判完成只看 done，不看 ndone —— 这条钉住"255/256 也必须照发三行"。 */
+                hsend("BODE 256 auto");
+                bad += hcheck("BODE 256 auto -> OK (arm)", g_last_rc == 0U);
+                host_bode_advance(256U);
+                {
+                    u32 st256 = mmio_rd(IDX_BODE_ST);
+
+                    bad += hcheck("BODE_ST ndone saturates at 255 for n=256 (not wrap)",
+                                  ((st256 & BODE_ST_DONE) != 0U)
+                                  && ((st256 & BODE_ST_BUSY) == 0U)
+                                  && (BODE_ST_NDONE(st256) == 255U)
+                                  && (BODE_ST_CUR(st256) == 255U));
+                }
+                hsend("STAT");
+                bad += hcheck("STAT bauto=2/255/256 after n=256 done",
+                              strstr(g_out, " bauto=2/255/256") != NULL);
+                hsend("BODE auto");
+                bad += hcheck("BODE auto still emits three lines when ndone=255 (n=256)",
+                              (g_last_rc == 0U)
+                              && (strstr(g_out, "# BODE n=256 f=100,102,104,") != NULL)
+                              && (strstr(g_out, ",19541\r\n") != NULL)   /* f 末点 = PL 递推 */
+                              && (strstr(g_out, "# BODE a=") != NULL)
+                              && (strstr(g_out, "# BODE done=1") != NULL)
+                              && ((mmio_rd(IDX_BODE_ST) & (BODE_ST_DONE | BODE_ST_BUSY)) == 0U));
+
+                /* ⑥ cfg_err → 500（直接写非法 N 再 arm，绕开固件自己的 4..256 校验） */
+                mmio_wr(IDX_BODE_N, 300U);
+                mmio_wr(IDX_BODE_CFG, BODE_CFG_DEFAULT | BODE_CFG_ARM);
+                hsend("BODE auto");
+                bad += hcheck("BODE auto cfg_err -> 500 hw_fail (distinct text)",
+                              (g_last_rc == (u32)ERR_HW)
+                              && (strstr(g_out, "# ERR 500 hw_fail (BODE auto cfg_err") != NULL));
+
+                /* ⑦ pop_err → 503（扫频期间被别的命令弹了 FIFO） */
+                g_host_bode_fault = 1U;
+                hsend("BODE 4 auto");
+                host_bode_advance(1U);
+                hsend("BODE auto");
+                bad += hcheck("BODE auto pop_err -> 503 fifo_conflict (distinct text)",
+                              (g_last_rc == (u32)ERR_TIMEOUT)
+                              && (strstr(g_out, "# ERR 503 fifo_conflict (BODE auto pop_err") != NULL)
+                              && (strstr(g_out, "stall_err") == NULL));
+                g_host_bode_fault = 0U;
+
+                /* ⑧ stall_err → 503（采样看门狗超时） */
+                g_host_bode_fault = 2U;
+                hsend("BODE 4 auto");
+                host_bode_advance(1U);
+                hsend("BODE auto");
+                bad += hcheck("BODE auto stall_err -> 503 sample_stall (distinct text)",
+                              (g_last_rc == (u32)ERR_TIMEOUT)
+                              && (strstr(g_out, "# ERR 503 sample_stall (BODE auto stall_err") != NULL)
+                              && (strstr(g_out, "pop_err") == NULL));
+                g_host_bode_fault = 0U;
+
+                /* ⑨ idle：重新成功 arm 一次（清掉上面三个粘连错误位）后立刻 abort */
+                hsend("BODE 4 auto");
+                mmio_wr(IDX_BODE_CFG, BODE_CFG_DEFAULT | BODE_CFG_ABORT);
+                hsend("BODE auto");
+                bad += hcheck("BODE auto idle -> 409 idle",
+                              (g_last_rc == (u32)ERR_STATE)
+                              && (strstr(g_out, "# ERR 409 idle (no completed auto sweep)") != NULL));
+
+                /* ⑩ 老位流：72..78 未译码 ⇒ 501，不许假装 armed */
+                g_host_bode_present = 0U;
+                hsend("BODE 4 auto");
+                bad += hcheck("BODE 4 auto -> 501 when idx72..78 are not decoded",
+                              (g_last_rc == (u32)ERR_NOT_IMPL)
+                              && (strstr(g_out, "# ERR 501 not_impl") != NULL));
+                g_host_bode_present = 1U;
+
+                /* ⑪ 参数错：`<n> auto` 的 n 也必须是 4..256 */
+                hsend("BODE 3 auto");
+                bad += hcheck("BODE 3 auto -> 400", g_last_rc == (u32)ERR_BAD_ARG);
+            }
+
             hsend("NS 1024");            /* 还原默认帧长 */
         }
 
@@ -10985,7 +11837,7 @@ int main(void)
         g_host_zip_badcrc = 0U;
         g_host_zip_badcmp = 0U;
         g_host_zip_badlen = 0U;
-        host_rvz_forget();               /* 模拟"新位流上电后第一次读 idx33" */
+        rvz_feat_forget();               /* 模拟"新位流上电后第一次读 idx33/idx55" */
         hsend("NS 1024");
         hsend("ENV 0");
         hsend("FMT 0");
@@ -11313,7 +12165,7 @@ int main(void)
 
         /* ---- (6) 老位流：idx33 读 0 ⇒ rvz=none，且**只有那一次探针读** ---- */
         g_host_zip_ver = 0U;
-        host_rvz_forget();
+        rvz_feat_forget();
         ops0 = g_host_zip_ops;
         host_fifo_fill(1024U);
         hsend("CAP");
@@ -11346,7 +12198,7 @@ int main(void)
         }
         hsend("FMT 0");
         g_host_zip_ver = RV_ZIP_VER_MAGIC;
-        host_rvz_forget();
+        rvz_feat_forget();
 
         /* ---- (7) RVLOAD 的词源标签 img=<builtin|hex|zip>（只追加字段）---- */
         hsend("RVLOAD");
@@ -11367,6 +12219,58 @@ int main(void)
                           && (strstr(g_out, zneedle) != NULL));
         }
         hsend("RVLOAD");                 /* 还原内置载入镜像（留给 housekeeping） */
+
+        /* ---- (8) ★ v1.3.0（P0-1）：**"位流有能力" ≠ "镜像在"** ------------------
+         * 2026-12-02 真板：位流有 W7 窗口、软核却在跑 `RVLOAD deep` 的深包络镜像
+         * ⇒ 每一条 1024 点取帧命令都 arm tap、然后白等满 RVZ_SPIN ≈222 ms 才判 skip。
+         * 这一节把两件事各钉一条，用量都是假模型自己的计数（不看字符串猜）：
+         *   ① deep 镜像在跑 ⇒ CAP 之后 rvz=skip，且 **tap 武装次数 = 0**、
+         *      idx26..33 的**读**一次都不多（与"老位流一个字节都不碰"同一把尺子）；
+         *   ② 再 `RVLOAD zip` ⇒ 同一条 CAP 立刻回到 rvz=ok ⇒ 缓存失效真的生效
+         *      （不清缓存的话这里会永远停在 skip —— 正是 P0-1 要防的第二种回归）。 */
+        {
+            u32 arms0, arms1, ops1, w2 = 0U;
+
+            hsend("RVLOAD deep");        /* featver 变成 0x46540002 = 深包络镜像 */
+            bad += hcheck("P0-1 RVLOAD deep publishes featver=0x46540002",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, "featver=0x46540002") != NULL));
+            arms0 = g_host_tap_arms;
+            host_fifo_fill(1024U);
+            hsend("CAP");                /* 第一次：缓存刚被 RVLOAD 清空 ⇒ 会探一次 idx33 */
+            hsend("STAT");
+            bad += hcheck("P0-1 W7 bitstream + deep image: CAP reports rvz=skip",
+                          strstr(g_out, " rvz=skip") != NULL);
+            bad += hcheck("P0-1 deep image: the RVZ tap is NEVER armed (0 arms)",
+                          g_host_tap_arms == arms0);
+            bad += hcheck("P0-1 deep image: rvzn/rvzc/rvzf stay 0 (no fake numbers)",
+                          (hfield(" rvzn=", &w2) == 0) && (w2 == 0U)
+                          && (hfield(" rvzf=", &w2) == 0) && (w2 == 0U)
+                          && (strstr(g_out, " rvzc=00000000") != NULL));
+            /* 探针只许发生一次：判定缓存住之后，后面的帧一个 W7 寄存器都不读 */
+            ops1 = g_host_zip_ops;
+            host_fifo_fill(1024U);
+            hsend("CAP");
+            hsend("STAT");
+            bad += hcheck("P0-1 deep image: still rvz=skip on the 2nd frame",
+                          strstr(g_out, " rvz=skip") != NULL);
+            bad += hcheck("P0-1 deep image: after the probe idx26..33 is not touched again",
+                          g_host_zip_ops == ops1);
+
+            hsend("RVLOAD zip");         /* 换镜像 ⇒ 旧判定必须失效 */
+            bad += hcheck("P0-1 RVLOAD zip publishes featver=0x46540001 (img=zip)",
+                          (g_last_rc == 0U) && (strstr(g_out, " img=zip") != NULL));
+            arms1 = g_host_tap_arms;
+            host_fifo_fill(1024U);
+            hsend("CAP");
+            hsend("STAT");
+            bad += hcheck("P0-1 RVLOAD zip: same CAP is back to rvz=ok (cache invalidated)",
+                          strstr(g_out, " rvz=ok") != NULL);
+            bad += hcheck("P0-1 RVLOAD zip: the tap is armed exactly once again",
+                          g_host_tap_arms == (arms1 + 1U));
+
+            hsend("RVLOAD");             /* 还原内置载入镜像（featver 0x46540001） */
+        }
     }
 #endif /* SCOPE_RVZIP_EN */
 
@@ -11640,6 +12544,121 @@ int main(void)
             }
             bad += hcheck("J1 full ring: bucket min <= record point <= bucket max",
                           ok6 != 0U);
+        }
+
+        /* ---- ⑧ ★ v1.3.0（P2-5）：`PRE 127` = 整环（131072 点）------------------
+         * 硬件侧 deep_pre/deep_post 都是 **17 位**（board/rec_mmio.sv:477，上限
+         * 131072），卡人的一直是固件：SCOPE_PRE_MAX 原来 = 8 ⇒ pre ≤ 8192、
+         * n ≤ 9216，命令层根本造不出满环。这一节钉四件事：
+         *   ① `PRE 128` 回 400（再大就要被 deep_mem 钳 post 并置 cfg_err，不能悄悄截短）；
+         *   ② `PRE 127` 过域检查（g_pre == 127）—— 参数没被拒，后面的 503 是数据不够；
+         *   ③ `FMT 4` + `CAP` 真的把 pre=130048 / post=1024 写进 idx65/66（17 位装得下，
+         *      和 = 131072 正好一圈）；host 假 FIFO 只喂得出 2048 个样本，所以它在
+         *      排水阶段诚实报 503 deep_short，文案里的 `want=130048` 就是证据；
+         *   ④ 满环记录的 `FMT 6`：收尾行 n=131072 / groups=128，且 ARM 写给软核的
+         *      描述字里 n 就是 131072、桶数 = 1024（"描述字与期望一致"这条口径）。
+         * ★ **不**在这里把 128 帧 × 2061 B ≈ 263 KB 真发出来：g_out 只有 24 KB，
+         *   而且那 263 KB 验的是链路吞吐，与"PRE 能填满整环"是两件事。
+         * ★ ③ 之后那份满环记录在真板上是真实录出来的（depth 的 17 位回绕成 0）；
+         *   host 上只能像 ⑦ 那样把假模型摆成"满环已冻结"（喂不到 130048 个样本），
+         *   判的仍然是**固件**的 n 换算与描述字 —— 不是假模型的除算法。 */
+        {
+            u32 nn = 0U, gg = 0U;
+
+            hsend("PRE 128");
+            bad += hcheck("P2-5 PRE 128 -> 400 bad_arg (deep_mem would clamp post)",
+                          (g_last_rc == (u32)ERR_BAD_ARG)
+                          && (strstr(g_out, "# ERR 400") != NULL)
+                          && (g_pre != 128U));      /* 被拒的那次不许改深度 */
+
+            /* 假 FIFO 灌空：让 PRE 的第一帧就短，免得它真去发 128 帧 */
+            host_fifo_fill(0U);
+            hsend("PRE 127");
+            bad += hcheck("P2-5 PRE 127 is inside the domain (g_pre=127, not 400)",
+                          (g_last_rc != (u32)ERR_BAD_ARG) && (g_pre == 127U));
+            bad += hcheck("P2-5 PRE 127 then fails on data, not on the parameter (503)",
+                          g_last_rc == (u32)ERR_TIMEOUT);
+
+            /* ③ 17 位映射：pre = 127×1024 = 130048、post = 1024 */
+            hsend("FMT 4");
+            host_fifo_fill(1024U);
+            hsend("CAP");
+            bad += hcheck("P2-5 PRE 127 + FMT4 writes pre=130048 post=1024 (17-bit fits)",
+                          (g_host_deep_pre == 130048U) && (g_host_deep_post == 1024U)
+                          && ((g_host_deep_pre + g_host_deep_post) == 131072U));
+            bad += hcheck("P2-5 the host fake runs dry -> 503 deep_short wants 130048",
+                          (g_last_rc == (u32)ERR_TIMEOUT)
+                          && (hout_has("want=130048") != 0));
+
+            /* ④ 满环记录 ⇒ FMT 6 的 n / G 与描述字 */
+            hsend("FMT 6");                 /* 前置：深包络镜像还在（featver 0x46540002） */
+            g_host_deep_done  = 1U;
+            g_host_deep_depth = 0U;         /* 17 位回绕 ⇒ 满环 131072 */
+            hsend("CAP");
+            line[0] = '\0';
+            bad += hcheck("P2-5 full ring: FMT6 trailer n=131072 groups=128",
+                          (hline_after("# DEEP_ENV ", line, (u32)sizeof line) != 0)
+                          && (hfield_in(line, " n=", &nn) == 0) && (nn == 131072U)
+                          && (hfield_in(line, " groups=", &gg) == 0) && (gg == 128U));
+            bad += hcheck("P2-5 the descriptor handed to the softcore carries n=131072",
+                          (g_host_irom[RV_DP_N_WORD & 0x3FFFU] == 131072U)
+                          && ((g_host_irom[RV_DP_REQ_WORD & 0x3FFFU] & 0xFFFFU)
+                              == SCOPE_DENV_BUCKETS));
+        }
+
+        /* ---- ⑨ ★ v1.3.1（P0-2）：`PRE 127` 等 done 的上限必须随 n 缩放 ---------
+         * 上板 cap_20261202_183230：`PRE 127` + `FMT 4` + `CAP` 在 **500 ms** 就回
+         * `503 deep_timeout`（`STAT pst=127` 证明 127 帧真的在录）。整环 131072 点
+         * @116,432 Sa/s = **1.126 s** ⇒ 500 ms 必然不够；上限改成
+         *     500 + 2 × (n × 1000 / fs)   （板上 fs≈116,432 ⇒ n=131072 约 2.8 s；
+         *      host 假模型 fshw=18,432 ⇒ 同一算式约 14.7 s —— 算式一样，只差 fs）
+         * 这一节钉三件事（假模型的"done 何时来"由夹具控制，缺省仍是立刻）：
+         *   ① 记录在 **600 ms** 才 done ⇒ 必须**不**报 503（旧代码 500 ms 就放弃，
+         *      600 正好落在"旧上限之外、新上限之内"这条缝里）；
+         *   ② 永远不 done ⇒ 到点仍自己退出、回 503，文案带**实测毫秒数**与 n
+         *      （有限等待 + 可诊断，不许变成"无限等"）；
+         *   ③ 整个等待期间**一直在喂狗**：host 上 wdt_feed() 只记次数，次数必须
+         *      ≥ 等待毫秒数（= 最坏喂狗间隔 1 ms ≪ ARM 私有看门狗的 2 s）。
+         * ★ 假 FIFO 靠 g_host_src_budget 循环供样本，才走得到 130048 点的排水；
+         *   记录点数仍由固件自己算（127×1024+1024），这里不替它算。 */
+        {
+            u32 feeds0, feeds1, wms = 0U, wn = 0U;
+            const u32 dsz = SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U);   /* 2061 */
+
+            /* ① done 在 600 ms 才来 ⇒ 不许 503 */
+            host_fifo_fill(0U);
+            hsend("PRE 127");            /* 参数检查过了就行（第一帧无数据 ⇒ 503） */
+            hsend("FMT 4");
+            host_fifo_fill(1024U);
+            g_host_src_budget         = 130048U + 8U;
+            g_host_deep_done_after_ms = 600U;
+            feeds0 = g_host_wdt_feeds;
+            hsend("CAP");
+            bad += hcheck("P0-2 PRE 127: done at 600 ms is NOT a 503 (the 500 ms cap is gone)",
+                          g_last_rc == 0U);
+            bad += hcheck("P0-2 PRE 127: the whole ring is read back (128 x 2061 B frames)",
+                          g_tx_bytes >= (128U * dsz));
+            bad += hcheck("P0-2 the 600 ms wait was watchdog-fed (>= 1 feed/ms)",
+                          (g_host_wdt_feeds - feeds0) >= 600U);
+
+            /* ② 永远不 done ⇒ 到点仍回 503，文案带 ms 与 n */
+            host_fifo_fill(1024U);
+            g_host_src_budget         = 130048U + 8U;
+            g_host_deep_done_after_ms = 0x7FFFFFFFU;   /* 实际上永不到 */
+            feeds0 = g_host_wdt_feeds;
+            hsend("CAP");
+            line[0] = '\0';
+            bad += hcheck("P0-2 never-done still exits with 503 (bounded wait, not infinite)",
+                          g_last_rc == (u32)ERR_TIMEOUT);
+            bad += hcheck("P0-2 the 503 names the real wait and n (no done in <ms> ms, n=131072)",
+                          (hline_after("# ERR 503", line, (u32)sizeof line) != 0)
+                          && (hfield_in(line, " in ", &wms) == 0) && (wms > 500U)
+                          && (hfield_in(line, " n=", &wn) == 0) && (wn == 131072U));
+            feeds1 = g_host_wdt_feeds;
+            bad += hcheck("P0-2 the whole wait was watchdog-fed (feeds >= waited ms, gap << 2 s)",
+                          ((feeds1 - feeds0) >= wms) && (wms > 2000U));
+            g_host_deep_done_after_ms = 0U;
+            g_host_src_budget         = 0U;
         }
         mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);      /* 收尾：不留一份假冻结记录 */
         hsend("FMT 1");                             /* 还原，后面 ETS 段假设 FMT 1 */

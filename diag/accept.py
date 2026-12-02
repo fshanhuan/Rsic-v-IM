@@ -1344,7 +1344,7 @@ def _kv_brief(kv):
 
 WAVE_VPP_MIN = 200        # 帧峰峰 < 200 码 = 帧里没有波形（只有噪声/温度），波形类判据 SKIP
 PERIOD_TOL = 1            # 档案 periods=256 的边界容差：abs(p-256) <= 1
-BODE_MIN_PTS = 8          # #14 的档案档位是 8 点（固件 BODE 4..16，默认 12）
+BODE_MIN_PTS = 8          # #14 的档案档位是 8 点（固件 BODE 4..256，默认 12）
 BODE_ROLLOFF_MIN = 1.5    # 首/末 >= 1.5 才算真的在滚降（档案 14 倍）
 BODE_RISE_MAX = 1.1       # 后半段允许的抖动：a[i+1] <= a[i] * 1.1
 

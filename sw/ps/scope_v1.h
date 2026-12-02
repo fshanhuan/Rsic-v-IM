@@ -258,6 +258,70 @@ typedef signed long long   s64;
  *   对不上就回 501，**不假装**做过（与 FMT 4 的 DEEP_PRE/POST 探针同一套纪律）。 */
 #define IDX_ETS_PHASE     71
 
+/* ---- J2-B（2026-12-02）：PL 扫频器 `board/bode_eng.sv` 的 PS 专页 idx72..78 ------
+ * 契约 = `board/bode_eng.sv` 文件头（RTL 是唯一来源；本段只是固件侧的镜像）。
+ *   72 BODE_CFG    RW  bit0 arm（**单拍**：写 1 触发一次）bit1 abort（单拍：写 1 停）
+ *                      [23:8] settle_us；[7:2]/[31:24] 保留。**整字读回**
+ *                      复位 0x0003_E800（settle = 1000 µs = 1 ms）
+ *   73 BODE_F0     RW  起始频率 Hz（> 0x00FF_FFFF 由 RTL 钳位）
+ *   74 BODE_RATIO  RW  等比因子 Q16。与固件 `bode_freq_list()` **逐位同口径**：
+ *                      f <- (f·ratio + 32768) >> 16
+ *   75 BODE_N      RW  点数 1..256。**不钳位**（9 位影子），越界由 bode_eng 在 arm 时
+ *                      置 cfg_err
+ *   76 BODE_AMP    RW  AWG 幅度 0..255（复位 128 = 单位增益）
+ *   77 BODE_ST     RO  bit0 busy / bit1 done / bit2 cfg_err / bit3 pop_err /
+ *                      bit4 stall_err / [15:8] ndone / [23:16] cur
+ *                      ★ ndone 是 **8 位、n=256 时饱和到 255**（不回绕）⇒ done 后可能是
+ *                      255/256；判完成只看 done(bit1)+BODE_N，**不要用 ndone 判完**。
+ *   78 BODE_TBL    RW  **写 = 设表地址（0..255）；读 = 该点 vpp**。
+ *                      ★ vpp 是 **12 位 ADC 码值（0..4095）**，与 `MEAS vpp`/`a=` 同量纲
+ *                      （RTL 已在 12 位码上取 min/max，见 bode_eng 文件头 §vpp 量纲）；
+ *                      固件**直接透传，不要再右移 4**（右移会把 vpp 缩小 16 倍）。
+ *                      地址写在**同一拍**把该点锁进 bode_eng 的读寄存器（下一拍起
+ *                      读回有效）；扫频进行中读表是旧值，正常用法是 done=1 后逐点读。
+ * ★ 这是 **PS 专页**：软核的 MMIO 索引只有 6 位（board/soc_bus.sv:107），
+ *   物理上到不了 72..78 —— 所以"系统自主扫频"里的"自主"在 PL，不在软核
+ *   （docs/决策_J2_BODE.md §7.2/§7.3）。固件只用 PS 通道访问这 7 个号。
+ * ★ 为什么是 7 个号：CFG/F0/RATIO/N/AMP/ST/TBL，一个都不能少；72..79 里 79 留空，
+ *   号段取舍的核实记录在 `board/rec_mmio.sv` 文件头 J2 段与 `board/bode_eng.sv`
+ *   §偏离第 1 条。 */
+#define IDX_BODE_CFG      72
+#define IDX_BODE_F0       73
+#define IDX_BODE_RATIO    74
+#define IDX_BODE_N        75
+#define IDX_BODE_AMP      76
+#define IDX_BODE_ST       77
+#define IDX_BODE_TBL      78
+
+/* BODE_CFG 的位/复位值（与 board/rec_mmio.sv 的 32'h0003_E800 同源）。
+ * ★★ 为什么固件**不能**只写 `BODE_CFG_ARM`：72 号是"整字读回 + 整字覆盖"的影子，
+ *   而 settle 就在同一个字的 [23:8]。只写 bit0 会把 settle 清成 0（= 不等，
+ *   bode_eng 直接进 FLUSH），所以"arm 且 settle 保持默认 1 ms"必须写成
+ *   `BODE_CFG_DEFAULT | BODE_CFG_ARM` = 0x0003_E801。这是本固件对任务书
+ *   "再写 72 = bit0（settle 用默认 1 ms，不要改）"的字面解释（见 fn_bode 的
+ *   bode_auto_arm 注释）。abort 同理带默认 settle 字段，免得影子漂成 0。 */
+#define BODE_CFG_ARM         0x00000001UL
+#define BODE_CFG_ABORT       0x00000002UL
+#define BODE_CFG_SETTLE_SHIFT 8U
+#define BODE_CFG_SETTLE_US   1000U
+#define BODE_CFG_DEFAULT     (BODE_CFG_SETTLE_US << BODE_CFG_SETTLE_SHIFT)
+
+/* BODE_ST 的位段（读 idx77）。 */
+#define BODE_ST_BUSY      0x01U
+#define BODE_ST_DONE      0x02U
+#define BODE_ST_CFG_ERR   0x04U
+#define BODE_ST_POP_ERR   0x08U
+#define BODE_ST_STALL_ERR 0x10U
+#define BODE_ST_NDONE(st) (((st) >> 8) & 0xFFU)   /* 8 位；n=256 时饱和 255，不用于判完成 */
+#define BODE_ST_CUR(st)   (((st) >> 16) & 0xFFU)
+
+/* `BODE <n> auto` / `BODE auto` 的单行缓冲（**不是** fn_bode 的 6176 B 缓冲）。
+ * 按**格式化最坏值**算（f 是 24 位、可能被钳到 0xFFFFFF ⇒ 每数最多 8 位）：
+ *   第 1 行 "# BODE n="(10)+n(≤3)+" f="(3)+256×(8 位+',')=2304 ⇒ **2320 B**（含 NUL）；
+ *   第 2 行 "# BODE a="(10)+256×(4 位+',')=1280                   ⇒ **1290 B**（含 NUL）。
+ * 取 2560（向上取到 32 的倍数），只有 2.5 KB .bss；fn_bode 的 6176 B 缓冲不动、不共享。 */
+#define SCOPE_BODE_AUTO_LINE_MAX 2560U
+
 /* v3.4（W3）：SAMPLE_PERIOD 的两个已标定取值（docs §11.2）。
  *   312 = 4(DCLK→ADCCLK) × 3(序列通道) × 26(ADCCLK/conv) ⇒ fs = fclk/312
  *   104 = 4 × 1 × 26                                  ⇒ fs = fclk/104（3×）
@@ -324,7 +388,15 @@ typedef signed long long   s64;
  *   33   RV_ZIP_VER    R    0x525A0001；**老位流读到 0 ⇒ 固件整段跳过，一个字节都不多读**
  *
  * ★ 老位流（rec_mmio 没译码 26..33）对未实现 idx 返回 0 ⇒ 固件只在 idx33 == MAGIC
- *   时走 W7；判定结果缓存在 `g_rvz_feat` 里，全生命周期只读一次 idx33。
+ *   时才**可能**走 W7（还要 idx55 的"镜像在"证书，见下）；判定结果缓存在
+ *   `g_rvz_feat` 里（三态，最多读一次 idx33 + 一次 idx55）。
+ * ★★ v1.3.0（P0-1）：**"位流有能力" ≠ "软核镜像在"** ★★
+ *   只判 idx33 是不够的：`RVLOAD deep` / `RVLOAD`（FEATX）/ 固化镜像都会把 IROM 里
+ *   的程序换掉，而这几份程序都**不发布压缩流**（idx30/31 永远不会被写）⇒ 每一条
+ *   1024 点取帧命令都会白等满 RVZ_SPIN（≈222 ms/帧，2026-12-02 真板实测）。
+ *   所以"要不要 arm RVZ tap"必须**同时**要求 idx55 FEATVER == 0x46540001（载入的
+ *   zip 镜像自己发布的值）；判定结果缓存在 `g_rvz_feat` 里，**换镜像（RVLOAD）后
+ *   必须失效**（`rvz_feat_forget()`，见 scope_v1.c 的 rvz_feature 段）。
  * ★ idx32/33 在 v2.0 曾是 ALM_ST / PST_CNT 的"固件影子"（RTL 从未译码）。W7 位流上
  *   idx33 是只读状态、**idx32 的写 = 武装 tap** ⇒ 那两笔影子写已在 2026-12-01 删除：
  *   否则每次 STAT 都替固件武装 tap，下一次 frame_grab 的 fifo_flush_stale() 会把
@@ -411,7 +483,12 @@ typedef signed long long   s64;
 #define DEEP_RD_CFGERR    0x1U
 #define DEEP_RD_ARMED     0x2U
 #define DEEP_RD_DONE      0x4U
-#define SCOPE_DEEP_TIMEOUT_MS 500U   /* 等 done 的上限（任务书 W4） */
+/* ★ v1.3.1（P0-2）：这个 500 只是**底座**，不是等 done 的全部上限。
+ *   真正用的上限 = deep_timeout_ms(n) = SCOPE_DEEP_TIMEOUT_MS + 2×(n×1000/fs)
+ *   （算式与理由见 scope_v1.c §11.7a2）。为什么必须随 n 缩放：深存储的 done
+ *   只在"记录区收满"之后才来，录满整环 131072 点 @116,432 Sa/s 本身就要 1.126 s
+ *   ⇒ 写死 500 ms 会让 `PRE 127` 永远 503（2026-12-02 上板 cap_20261202_183230）。 */
+#define SCOPE_DEEP_TIMEOUT_MS 500U   /* 等 done 的固定底座（W4 的老常量） */
 #define SCOPE_DEEP_DEPTH  131072U    /* 记录区深度 2^17（满环时 idx70.depth 回绕成 0） */
 #define SCOPE_DEEP_FRAME  SCOPE_NS_MAX  /* 一帧 1024 点（沿用 FMT 1 帧型） */
 
@@ -727,7 +804,15 @@ typedef signed long long   s64;
 #define SCOPE_RATE_MAX    256U
 #define SCOPE_LVL_MAX     4095U
 #define SCOPE_CH_MAX      2U
-#define SCOPE_PRE_MAX     8U
+/* ★ v1.3.0（P2-5）：`PRE n` 的上界 8 → **127**。
+ * 为什么是 127：深存储的 pre/post 都是 **17 位**（board/rec_mmio.sv:477，上限
+ *   131072），而固件里 pre = 1024×n、post = 1024（一帧）⇒ n = 127 时
+ *   pre = 127×1024 = 130048，n_total = 130048 + 1024 = **131072 = 正好一圈整环**
+ *   （idx70.depth 的 17 位字段回绕成 0 = 满环，见 deep_env_capture 的 n 反推）。
+ *   再大（PRE 128 ⇒ 132096）就会被 RTL 钳 post 并置 cfg_err（board/deep_mem.sv:39-43），
+ *   所以命令层直接把它挡在 400，别让用户拿到一份"被悄悄截短"的记录。
+ * ★ `PRE 0` 的语义一个字没变：0 = 等一次触发再取一帧（不是 CAP）。 */
+#define SCOPE_PRE_MAX     127U
 #define SCOPE_LINE_MAX    64U       /* 一条命令 ≤64 字节，含 '\n'（SPEC §3） */
 #define SCOPE_ARG_MAX     6         /* 一条命令最多几个参数 */
 #define SCOPE_FIFO_GUARD  200000UL  /* 等"FIFO 有数据"的上限，超时=取完了 */
