@@ -1064,7 +1064,7 @@ static u32 g_host_arm;
 static u32 g_host_replay_pos;
 static u32 g_host_lvl_stuck;
 static u32 g_host_pops;
-/* ★ v1.3.1（P0-2）：host 上"喂狗"的**次数**。真板 wdt_feed() 写 A9 私有看门狗的
+/* ★ v1.3.1（P2-5）：host 上"喂狗"的**次数**。真板 wdt_feed() 写 A9 私有看门狗的
  * LOAD 寄存器；host 上没有那只狗，就把每次喂狗记下来 —— 判据靠它证明
  * "2.7 s 的等待期间一直在喂"，而不是只在注释里承诺（次数 ≥ 等待毫秒数
  * 就等于"最坏喂狗间隔 1 ms" ≪ 2 s 的看门狗周期）。 */
@@ -1254,7 +1254,7 @@ static u32 g_host_deep_done;
 static u32 g_host_deep_cfg_err;
 static u32 g_host_deep_depth;
 static u32 g_host_deep_trig;
-/* ★ v1.3.1（P0-2）：两个**夹具**（缺省 0 ⇒ 与以前逐位相同）。
+/* ★ v1.3.1（P2-5）：两个**夹具**（缺省 0 ⇒ 与以前逐位相同）。
  *   g_host_deep_done_after_ms 非 0 = force 之后"过这么多 ms"才置 done —— 真 RTL 就是
  *     这样（记录区收满 post 个样本才 done）；写死"force 就 done"的话，固件把超时
  *     写成 500 ms 还是 5 s 都测不出来。
@@ -5980,7 +5980,7 @@ static int fn_trg(int argc, char **argv)
 
 /* -------------------------------- 11.7 CAP / PRE / PROD ----------------- */
 /* =============================================================================
- * 11.7a2 ★ v1.3.1（P0-2）：深存储"等 done"的上限 —— **随 n 缩放**，不再写死 500 ms
+ * 11.7a2 ★ v1.3.1（P2-5）：深存储"等 done"的上限 —— **随 n 缩放**，不再写死 500 ms
  * -----------------------------------------------------------------------------
  * 现场（2026-12-02 上板，core_v12 + v1.3.0 固件，cap_20261202_183230）：
  *   `PRE 127` → `FMT 4` → `CAP` 立刻回 `503 deep_timeout (no done in 500 ms)`；
@@ -6081,7 +6081,7 @@ static int deep_capture(void)
     post   = SCOPE_NS_MAX;                                  /* 1024 */
     n      = pre + post;
     frames = n / SCOPE_NS_MAX;
-    /* ★ v1.3.1（P0-2）：等 done 的上限**随 n 缩放**（算式与理由见 §11.7a2）。
+    /* ★ v1.3.1（P2-5）：等 done 的上限**随 n 缩放**（算式与理由见 §11.7a2）。
      * 写死 500 ms 的后果就是 2026-12-02 上板那条 `PRE 127` 的 503。 */
     to_ms  = deep_timeout_ms(n);
 
@@ -6148,7 +6148,7 @@ static int deep_capture(void)
     mmio_wr(IDX_DEEP_CTL, DEEP_CTL_FORCE);
 
     /* ---- 5. 等 done：期间必须持续排空 FIFO（否则 !full 把深存储也挡死）----
-     * ★ v1.3.1（P0-2）：上限 = to_ms（随 n 缩放，见 §11.7a2），**仍然有限**。
+     * ★ v1.3.1（P2-5）：上限 = to_ms（随 n 缩放，见 §11.7a2），**仍然有限**。
      * ★ 这个循环跑得越久，`wdt_feed()` + `tick_poll()` 越不能省：整环要等 ≈2.75 s，
      *   而 ARM 私有看门狗是 **2 s** —— 不喂狗就是"命令没做完板子先复位"，
      *   现象是串口断在一半、STAT 的 cnt 归零，比 503 难查得多。
@@ -8287,6 +8287,13 @@ static int bode_auto_fetch(void)
      *    表与错误位都不动 —— 下一次 `BODE <n> auto` 才能重新 armed。
      *    带默认 settle 字段（理由同 arm：72 是整字覆盖）。 */
     mmio_wr(IDX_BODE_CFG, BODE_CFG_DEFAULT | BODE_CFG_ABORT);
+
+    /* ⑦ v1.3.1：把 DAC 交还软件 —— 与 ARM 路径的 `BODE <n>` 收尾一致（那边也
+     *    awg_off()）。不加这一行的话，扫完 DDS 仍以 arm 时写下的 sine 100 Hz
+     *    驱动 DAC（en=1、idx51=100 Hz 细调），板上会"扫完还有波形"，容易被误
+     *    当成上次 `AWG` 没关。`awg_off()` = idx22.en=0 + idx51=0，只摘 DDS，
+     *    不重装 dac_d（保留最后一次码值）。 */
+    awg_off();
     return 0;
 }
 
@@ -12606,7 +12613,7 @@ int main(void)
                               == SCOPE_DENV_BUCKETS));
         }
 
-        /* ---- ⑨ ★ v1.3.1（P0-2）：`PRE 127` 等 done 的上限必须随 n 缩放 ---------
+        /* ---- ⑨ ★ v1.3.1（P2-5）：`PRE 127` 等 done 的上限必须随 n 缩放 ---------
          * 上板 cap_20261202_183230：`PRE 127` + `FMT 4` + `CAP` 在 **500 ms** 就回
          * `503 deep_timeout`（`STAT pst=127` 证明 127 帧真的在录）。整环 131072 点
          * @116,432 Sa/s = **1.126 s** ⇒ 500 ms 必然不够；上限改成

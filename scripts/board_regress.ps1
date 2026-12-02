@@ -1,0 +1,255 @@
+﻿<#
+.SYNOPSIS
+    board_regress.ps1 —— 一条命令刷板 + 跑固定判据，给"这颗位流/这份固件到底行不行"一份可复核的结论。
+
+.DESCRIPTION
+    为什么需要它（2026-12-02 的教训）：这一天在真板上抓到的四个 bug，**帧长/CRC/回包格式全都正常，
+    只有数值是错的** ——
+      · rv_zip 的 tap_busy 门控：软核算完了，帧一个没有（回 503）
+      · 位流有 W7 但 zip 镜像没载：每帧白等 222 ms（128 点 = 57 s，"看着像死机"）
+      · PL 扫频器的 vpp 用 16 位左对齐字相减：a= 27578 而不是 ~1720（量纲差 16 倍）
+      · PS 抢读：每桶差一个点，而长度/CRC 自洽
+    这四类都不会让"回包对不上"这种低级断言变红，只能靠**逐桶相等**、**量纲落在 12 位码值域**、
+    **rvz=skip 且 res_done=0** 这类判据。这个脚本就是把它们固化成每次发版都跑一遍的东西。
+
+    它做三件事（每件都是"刷一次板 + 固定命令 + 断言"，任一 FAIL 记一次失败，最后统一汇总）：
+      A. 整环包络：PRE 127 -> FMT 4（128 帧）-> FMT 6 -> 用 tools/verify_deep_env.py 逐桶比对
+      B. PL 自主扫频：BODE 256 auto -> 轮询 -> 取表 -> 用 tools/verify_bode.py 校验形状/量纲/范围
+      C. ETS 回归：AWG 29107 + FMT 5 -> 必须 p=4 / period_bins=1024（AWG 流水线的守护判据）
+
+.PARAMETER Bit / Elf / Ps7
+    位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
+
+.PARAMETER Only
+    A / B / C 里只跑一个（调试时用）。
+
+.PARAMETER KeepGoing
+    某一步失败后继续跑后面的（默认失败即停）。
+
+.EXAMPLE
+    powershell -NoProfile -File scripts\board_regress.ps1
+    powershell -NoProfile -File scripts\board_regress.ps1 -Only C
+#>
+[CmdletBinding()]
+param(
+    [string] $Bit = 'artifacts\core_v12\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
+    [string] $Elf = 'sw\build\v1\scope_v1.elf',
+    [string] $Ps7 = 'artifacts\core_v12\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
+    [ValidateSet('', 'A', 'B', 'C')][string] $Only = '',
+    [switch] $KeepGoing
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+Set-Location $root
+
+$py = $env:DSH_PYTHON
+if (-not $py -or -not (Test-Path $py)) {
+    $py = 'C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+}
+if (-not (Test-Path $py)) {
+    Write-Host "board_regress: ERROR 找不到 python（设 `$env:DSH_PYTHON，或检查 $py）" -ForegroundColor Red
+    exit 2
+}
+
+$script:fails = New-Object System.Collections.ArrayList
+$script:pass = 0
+
+function Say  { param([string]$Text, [string]$Color = 'Gray') Write-Host $Text -ForegroundColor $Color }
+function Pass { param([string]$Name, [string]$Note = '')
+    $script:pass++
+    Say ("  [PASS] {0}{1}" -f $Name, $(if ($Note) { "  ($Note)" } else { '' })) 'Green'
+}
+function Fail { param([string]$Name, [string]$Why)
+    [void]$script:fails.Add(("{0}: {1}" -f $Name, $Why))
+    Say ("  [FAIL] {0}  -- {1}" -f $Name, $Why) 'Red'
+}
+function Need-File { param([string]$Path, [string]$Label)
+    if (-not (Test-Path $Path)) {
+        Say ("board_regress: ERROR 缺 {0}: {1}" -f $Label, $Path) 'Red'
+        Say "  三件套（--bit/--elf/--ps7）必须同源，缺一个就是烧错东西。" 'Yellow'
+        exit 2
+    }
+}
+
+Need-File $Bit '位流'; Need-File $Elf 'ELF'; Need-File $Ps7 'ps7_init.tcl'
+
+# ---- 刷板 + 抓包 ------------------------------------------------------------------
+# capture.py 每次都会重新烧板；它把文本与原始字节都写进 artifacts/logs/cap_<stamp>.{txt,bin}。
+# 我们按"运行前后 mtime 变化"取这一次的产物，绝不去猜文件名。
+function Invoke-Capture {
+    param([string]$Tag, [int]$CapSec, [string]$Cmds)
+    $before = @{}
+    Get-ChildItem 'artifacts\logs\cap_*.txt' -ErrorAction SilentlyContinue | ForEach-Object { $before[$_.Name] = $true }
+    Say ("  [capture] {0}  (cap={1}s)" -f $Tag, $CapSec) 'DarkGray'
+    & $py 'tools\capture.py' --bit $Bit --elf $Elf --ps7 $Ps7 --cap $CapSec --cmds $Cmds 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw ("capture.py 退出码 {0}" -f $LASTEXITCODE) }
+    $new = Get-ChildItem 'artifacts\logs\cap_*.txt' | Where-Object { -not $before.ContainsKey($_.Name) } |
+           Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $new) { throw 'capture.py 跑完但没产出新的 cap_*.txt' }
+    $bin = [System.IO.Path]::ChangeExtension($new.FullName, '.bin')
+    return [pscustomobject]@{ Txt = $new.FullName; Bin = $bin; Stamp = $new.BaseName }
+}
+
+# 抓包里既文本又二进制：按 latin-1 读整份，再用正则捞 `# ...` 行。
+# ★ 不能用 `(?m)^#`：`# DEEP` / `# DEEP_ENV` / `# ETS` 这些收尾行是**紧贴二进制帧尾**的
+#   （payload 最后一个字节不是换行），所以它们不在行首。改成任意位置的 `#` 标记。
+# （不能用 Get-Content：二进制帧里没有换行，会把一整段粘成一行。）
+function Get-CapText { param([string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)   # 28591 = latin-1
+}
+function Get-ReplyLine { param([string]$Text, [string]$Pattern)
+    $m = [regex]::Matches($Text, '#' + '\s?' + $Pattern + '[^\r\n]*')
+    if ($m.Count -eq 0) { return $null }
+    return $m[$m.Count - 1].Value
+}
+
+Say ''
+$stop = $false
+Say '== board_regress: 刷板 + 固定判据 ==' 'Cyan'
+Say ("   bit = {0}" -f $Bit)
+Say ("   elf = {0}" -f $Elf)
+Say ("   ps7 = {0}" -f $Ps7)
+Say ''
+
+# ==================================================================================
+# A. 整环包络：PRE 127 -> FMT 4 -> FMT 6 -> 逐桶比对
+# ==================================================================================
+if (($Only -eq '' -or $Only -eq 'A') -and -not $stop) {
+    Say '[A] 整环 min/max 包络（PRE 127 => n=131072, G=128）' 'Cyan'
+    try {
+        $c = Invoke-Capture -Tag 'deep-full-ring' -CapSec 170 `
+            -Cmds 'VER,RVLOAD deep,AWG 29107 200 128 tri,PRE 127,FMT 4,CAP,FMT 6,CAP'
+        $text = Get-CapText $c.Txt
+
+        $ver = Get-ReplyLine $text 'VER\s'
+        if ($ver -and $ver -match 'bit=core_v12') { Pass 'A.1 VER 位流标签 = core_v12' } else { Fail 'A.1 VER 位流标签' ("实际: " + $ver) }
+
+        $rvl = Get-ReplyLine $text 'RVLOAD\s'
+        if ($rvl -and $rvl -match 'featver=0x46540002' -and $rvl -match 'img=deep') {
+            Pass 'A.2 RVLOAD deep 装载（featver=0x46540002）'
+        } else { Fail 'A.2 RVLOAD deep' ("实际: " + $rvl) }
+
+        $deep = Get-ReplyLine $text 'DEEP n='
+        if ($deep -and $deep -match 'n=131072' -and $deep -match 'frames=128') {
+            Pass 'A.3 记录区 = 131072 点 / 128 帧'
+        } else { Fail 'A.3 DEEP 收尾行' ("实际: " + $deep) }
+
+        $envl = Get-ReplyLine $text 'DEEP_ENV\s'
+        if ($envl -and $envl -match 'buckets=1024' -and $envl -match 'n=131072' -and $envl -match 'groups=128') {
+            Pass 'A.4 DEEP_ENV 桶数/分组正确'
+        } else { Fail 'A.4 DEEP_ENV 收尾行' ("实际: " + $envl) }
+
+        # ★ 最关键的一条：软核扫出来的 1024 个桶，必须与 FMT 4 吐出的 131072 点重算结果逐桶相等。
+        $vio = & $py 'tools\verify_deep_env.py' $c.Bin --expect-n 131072 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($vio -join "`n") -match '1024/1024') {
+            Pass 'A.5 逐桶比对 1024/1024' 'verify_deep_env'
+        } else {
+            Fail 'A.5 逐桶比对' (($vio | Select-Object -Last 3) -join ' | ')
+        }
+    } catch {
+        Fail 'A 整环包络' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
+    }
+}
+
+# ==================================================================================
+# B. PL 自主扫频：BODE 256 auto -> 轮询 -> 取表 -> 校验
+# ==================================================================================
+if (($Only -eq '' -or $Only -eq 'B') -and -not $stop) {
+    Say ''
+    Say '[B] PL 自主扫频（BODE 256 auto，arm 立即返回 => done => 取表）' 'Cyan'
+    try {
+        $c = Invoke-Capture -Tag 'bode-auto-arm' -CapSec 10 `
+            -Cmds 'VER,AWG 29107 200 128 tri,BODE 256 auto,STAT'
+        $text = Get-CapText $c.Txt
+
+        $arm = Get-ReplyLine $text 'OK BODE auto'
+        if ($arm -and $arm -match 'n=256' -and $arm -match 'armed=1') {
+            Pass 'B.1 arm 立即返回（armed=1）'
+        } else { Fail 'B.1 BODE auto arm' ("实际: " + $arm) }
+
+        $mb = Get-ReplyLine $text 'MB line='
+        if (-not $mb) { throw '抓包里没有 `# MB line=...`，无法用 JTAG 邮箱轮询' }
+        if ($mb -notmatch 'line=(0x[0-9a-fA-F]+)\s+len=(0x[0-9a-fA-F]+)\s+req=(0x[0-9a-fA-F]+)') {
+            throw ("MB 行格式不认识: " + $mb)
+        }
+        $mbLine = $Matches[1]; $mbLen = $Matches[2]; $mbReq = $Matches[3]
+
+        # 扫频 256 点 ≈ 2.6 s（settle 1 ms + 1024 点 ≈ 8.8 ms）；给 6 s 再问。
+        Start-Sleep -Seconds 6
+        $st = & $py 'tools\jtag_shell.py' --cmd 'STAT' --mb-line $mbLine --mb-len $mbLen --mb-req $mbReq 2>&1
+        $stLine = ($st | Where-Object { $_ -match '# STAT ' } | Select-Object -Last 1)
+        if ($stLine -and $stLine -match 'bauto=(\d+)/(\d+)/(\d+)') {
+            $stBits = [int]$Matches[1]; $ndone = [int]$Matches[2]; $nb = [int]$Matches[3]
+            if (($stBits -band 1) -eq 0 -and ($stBits -band 2) -ne 0 -and $nb -eq 256) {
+                Pass 'B.2 扫频完成（done 置位，busy 清零）' ("bauto=$stBits/$ndone/$nb")
+            } else {
+                Fail 'B.2 扫频完成' ("bauto=$stBits/$ndone/$nb（期望 bit1 置、bit0 清、n=256）")
+            }
+            if ($ndone -eq 255) { Pass 'B.3 ndone 8 位饱和到 255（n=256 不回绕）' }
+            elseif ($ndone -le 255) { Fail 'B.3 ndone 饱和' ("ndone=$ndone（n=256 时应为 255）") }
+        } else {
+            Fail 'B.2 STAT bauto 字段' ("实际: " + $stLine)
+        }
+
+        $tbl = & $py 'tools\jtag_shell.py' --cmd 'BODE auto' --mb-line $mbLine --mb-len $mbLen --mb-req $mbReq 2>&1
+        $tblPath = Join-Path $env:TEMP ('board_regress_bode_' + $c.Stamp + '.txt')
+        ($tbl | Out-File -FilePath $tblPath -Encoding utf8)
+        $vtxt = & $py 'tools\verify_bode.py' $tblPath --verbose 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Pass 'B.4 取表三行自洽（点数/单调/量纲/12 位域）' 'verify_bode'
+        } else {
+            Fail 'B.4 取表校验' (($vtxt | Select-Object -Last 4) -join ' | ')
+        }
+        Say ("  [info] 表原文: {0}" -f $tblPath) 'DarkGray'
+    } catch {
+        Fail 'B PL 自主扫频' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
+    }
+}
+
+# ==================================================================================
+# C. ETS 回归（AWG 两级流水的守护判据）
+# ==================================================================================
+if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
+    Say ''
+    Say '[C] ETS 回归（AWG 29107 粗调档 => p=4 / period_bins=1024）' 'Cyan'
+    try {
+        $c = Invoke-Capture -Tag 'ets-regress' -CapSec 45 `
+            -Cmds 'AWG 29107 200 128 tri,FMT 5,CAP,MEAS'
+        $text = Get-CapText $c.Txt
+
+        $ets = Get-ReplyLine $text 'ETS\s'
+        if ($ets -and $ets -match 'p=4' -and $ets -match 'period_bins=1024') {
+            Pass 'C.1 ETS 一屏正好一个周期（p=4 / period_bins=1024）'
+        } else { Fail 'C.1 ETS 形状' ("实际: " + $ets) }
+
+        if ($ets -and $ets -match 'awg=1') { Pass 'C.2 ETS 用的是 AWG 自产信号（awg=1）' }
+        else { Fail 'C.2 ETS awg 标志' ("实际: " + $ets) }
+
+        $meas = Get-ReplyLine $text 'MEAS\s'
+        if ($meas -and $meas -match 'vpp=(\d+)') {
+            $vpp = [int]$Matches[1]
+            if ($vpp -gt 500 -and $vpp -lt 4096) {
+                Pass 'C.3 MEAS vpp 落在 12 位码值域' ("vpp=$vpp")
+            } else {
+                Fail 'C.3 MEAS vpp 量纲' ("vpp=$vpp（期望 500..4095）")
+            }
+        } else { Fail 'C.3 MEAS 回包' ("实际: " + $meas) }
+    } catch {
+        Fail 'C ETS 回归' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
+    }
+}
+
+Say ''
+Say '================================================================' 'Cyan'
+if ($script:fails.Count -eq 0) {
+    Say ("== board_regress: PASS ({0} checks) ==" -f $script:pass) 'Green'
+    exit 0
+}
+Say ("== board_regress: FAIL ({0} pass / {1} fail) ==" -f $script:pass, $script:fails.Count) 'Red'
+foreach ($f in $script:fails) { Say ("   * {0}" -f $f) 'Red' }
+exit 1

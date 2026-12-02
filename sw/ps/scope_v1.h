@@ -483,7 +483,7 @@ typedef signed long long   s64;
 #define DEEP_RD_CFGERR    0x1U
 #define DEEP_RD_ARMED     0x2U
 #define DEEP_RD_DONE      0x4U
-/* ★ v1.3.1（P0-2）：这个 500 只是**底座**，不是等 done 的全部上限。
+/* ★ v1.3.1（P2-5）：这个 500 只是**底座**，不是等 done 的全部上限。
  *   真正用的上限 = deep_timeout_ms(n) = SCOPE_DEEP_TIMEOUT_MS + 2×(n×1000/fs)
  *   （算式与理由见 scope_v1.c §11.7a2）。为什么必须随 n 缩放：深存储的 done
  *   只在"记录区收满"之后才来，录满整环 131072 点 @116,432 Sa/s 本身就要 1.126 s

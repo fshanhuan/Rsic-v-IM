@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v1.3.0）
+# EES331 示波器 / 记录仪（v1.3.1）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -33,11 +33,13 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态（v1.3.0）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
+**当前诚实状态（v1.3.1）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
 AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，v1.1.0 叠加
 **J1 全深度 min/max 包络**（`FMT 6`，软核读口），v1.2.0 把 **`BODE` 点数上限做到 256**
 （纯固件），v1.3.0 换新位流 **`core_v12`**：**P0-1 判据修正**（`rvz` 三态）、
 **P2-5 整环 `PRE 127`（131072 点）**、**J2 阶段 B 的 PL 扫频器**（`BODE <n> auto`）。
+v1.3.1 是**纯固件补丁**（位流 `core_v12` 一个字节没变）：`BODE auto` 取表后 `awg_off()`
+交还软件 DAC，另加一条命令的上板回归 `scripts\board_regress.ps1`（12 条判据）。
 档案 22 项判据 **19/22 已真板 PASS**；#4/#6 是契约黑名单，#15 在本硬件上物理不成立（环路上没有模拟低通）。
 七份真板夹具重放全部 0 FAIL。**"已验证 / 未达标 / 未做"三张清单在文末「当前状态」**，
 不把 SKIP 当成 PASS。
@@ -75,6 +77,11 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 # 5. 全套离线回归（不需要板子；缺工具的行标 SKIP，SKIP 不算 PASS）
 powershell -NoProfile -File scripts\offline_gate.ps1
 ```
+
+> 上板回归一条命令：`powershell -NoProfile -File scripts\board_regress.ps1` —— 刷板 +
+> **A 整环包络 / B PL 自主扫频 / C ETS 回归**共 **12 条判据**（`PASS (12 checks)`）。
+> 需要板子与串口，位流/ELF 由脚本自己烧；**不进离线门禁**，理由见
+> [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §22.6。
 
 证据与细节：[`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)（交付结论）、
 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §7（逐项实测数字、P1/P2 记录）、
@@ -118,7 +125,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `sim/` `msim/` `wave/` | testbench、ModelSim 运行目录、黄金波形 | Apache-2.0 |
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
-| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份） | MIT |
+| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + 12 条判据）、`offline_gate.ps1`（离线门禁 37 项） | MIT |
 | `docs/` | 寄存器表、协议、决策记录；**先看 [`docs/README.md`](docs/README.md)（文档索引）与 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)（三条命令）**；`docs/_legacy_11-22/` 是上一版文档（**只读**）。提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
@@ -180,7 +187,7 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 | 16 | `PROD <0\|1\|2>` | 连续出帧；`2` = 触发 + 块门控 |
 | 17 | `DAC <0..255>` | 软件 DAC（清 `REC_DDS` 与使能） |
 | 18 | `AWG <hz> [amp] [off] [shape]` | DDS 波形：`0-3` / `sin` / `tri` / `sq` / `saw` |
-| 19 | `BODE [points]` / `BODE <n> auto` / `BODE auto` | 扫 AWG->FFT：ARM 路径点数 **4..256**（默认 12 点档案频点，扫频期间通道被占 ≈9.4 s）；**`auto` 子模式交给 PL 扫频器**（arm **≤5 ms 返回**、`BODE auto` 取表，不占命令通道；`a=` 只有幅值、没有相位） |
+| 19 | `BODE [points]` / `BODE <n> auto` / `BODE auto` | 扫 AWG->FFT：ARM 路径点数 **4..256**（默认 12 点档案频点，扫频期间通道被占 ≈9.4 s）；**`auto` 子模式交给 PL 扫频器**（arm **≤5 ms 返回**、`BODE auto` 取表，不占命令通道；`a=` 只有幅值、没有相位）；**扫完交还软件 DAC** —— `BODE auto` 取表后固件调 `awg_off()`（`idx22.en=0` + `idx51=0`，只摘 DDS、保留最后码值），板上不会"扫完还有波形" |
 | 20 | `RVLOAD [hex...]` | 写 IROM 并启动 RV 软核 |
 | 21 | `FEATX` | 软核 10 项特征与 ARM 比对（打 mismatch） |
 
@@ -213,10 +220,10 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 ---
 
-## 当前状态 —— **v1.3.0**
+## 当前状态 —— **v1.3.1**
 
-一条能用的示波器产品线（**v1.3.0 = v1.2.0 + P0-1/P2-5/J2-B**；v1.2.0 = v1.1.0 + J2 阶段 A；
-v1.1.0 = v1.0.0 + J1）：
+一条能用的示波器产品线（**v1.3.1 = v1.3.0 + 纯固件补丁**；v1.3.0 = v1.2.0 + P0-1/P2-5/J2-B；
+v1.2.0 = v1.1.0 + J2 阶段 A；v1.1.0 = v1.0.0 + J1）：
 采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 + 深存储 + PL 软核帧压缩 +
 **J1 全深度 min/max 包络（现在真的能整环）** + **BODE 256 点（ARM 逐点扫 / PL 后台扫两种）**
 + 上位机可调参，在三通道与两条串口上都有真板证据。
@@ -225,7 +232,7 @@ v1.1.0 = v1.0.0 + J1）：
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_v12/.../impl_1/soc_min_wrapper.bit`（**v1.3.0 当前板上这颗**：v1.0.0 的
+- 位流 `artifacts/core_v12/.../impl_1/soc_min_wrapper.bit`（**v1.3.0 / v1.3.1 当前板上这颗**：v1.0.0 的
   R4/R10/R11/R7/R1 + J1 的 `board/rv_deep.sv` + **J2-B 的 `board/bode_eng.sv`** + AWG 两级流水，
   含 W3+W4+W5A+W7），sha256 `31AE6EBB…213433F`，**WNS 2.108 / WHS 0.017 / 0 failing，
   DRC 73 条全 Warning / 0 Error**；表里的 WNS/WHS 已扣掉我们加的 UU（0.300/0.100），
@@ -234,8 +241,13 @@ v1.1.0 = v1.0.0 + J1）：
   上一颗 `core_v11`（0.631/0.026，真实 0.931/0.126）是 v1.1.0/v1.2.0 共用那颗；
   `core_v1`（0.596/0.018，真实 0.896/0.118）与 `core_w5ai`（0.854/0.013，没有 UU、值不可直接比）
   都只作历史对照
-- 固件 **v1.3.0 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
-  `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.3.0 bit=core_v12 xdc=v1`**，
+- **v1.3.1 只改了固件（位流一个字节没变）**：`BODE auto` 取完表补 `awg_off()`（`idx22.en=0` +
+  `idx51=0`，只摘 DDS、不重装 `dac_d`），与 ARM 路径 `BODE <n>` 的收尾一致 —— 以前扫完 DDS
+  仍以 arm 时写下的 sine/100 Hz 驱动 DAC，板上"扫完还有波形"容易被当成上次 `AWG` 没关；
+  另外新增 `scripts\board_regress.ps1`：一条命令刷板 + **12 条判据**
+- 固件 **v1.3.1 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
+  `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.3.1 bit=core_v12 xdc=v1`**
+  （ELF sha256 `DA3E60DDD6FFB622C7BD2ADD48AE2D0E04FC4C96E3A99F444EE857F59C1B8026`），
   host 自测 **444 ok / 0 FAIL**
 - **P0-1 判据修正（本版最值钱的一处）**：`rvz_feature()` 从"只看位流有没有 W7"改成三态
   `NONE`/`NOIMG`/`READY`（`idx33==MAGIC` **且** `idx55==0x46540001` 才算 READY）。
@@ -281,7 +293,7 @@ v1.1.0 = v1.0.0 + J1）：
 | 三通道 | `CH 0/1/2` 切换 + 回读自证 `rb41=0x21A0 rb49=0x0C04`；第二条串口 PS UART0→EMIO→A16/A17 已实现（**外部 dongle 线测未做**） |
 | 触发/命令 | `PROD 0/STOP` 之后取帧自愈；`PLCHK` 的 `trig=/tcnt=` 补齐硬件触发链路证据；`BODE 12` 出 12 个频点（`n=12` 走档案表） |
 | BODE 256 点（ARM） | `BODE 256` 三行 **2497 / 2971 / 13 B** + `done=1`，整条 **9.42 s**（128→256 五档 4.72/5.89/7.07/8.24/9.42 s）；v1.2.0 修掉每帧白等 W7 tap 222 ms（**修前同一个 128 点命令 65.8 s**）；期间与之后 `STAT rvz=skip`、后续命令照常（上板记录 §20） |
-| BODE auto（PL） | `# OK BODE auto n=256 f0=100 ratio_q16=0x0001055f armed=1` → `# BODE n=256 f=…` / `# BODE a=3095,3094,…` / `# BODE done=1`；`a=` 是 **12 位 ADC 码值**（与 `MEAS vpp` 同量纲）、**无相位**；arm **≤5 ms 返回**；`STAT bauto=2/255/256`（`ndone` 8 位在 n=256 饱和）判完成看 `done`+`BODE_N`（上板记录 §21.4） |
+| BODE auto（PL） | `# OK BODE auto n=256 f0=100 ratio_q16=0x0001055f armed=1` → `# BODE n=256 f=…` / `# BODE a=3095,3094,…` / `# BODE done=1`；`a=` 是 **12 位 ADC 码值**（与 `MEAS vpp` 同量纲）、**无相位**；arm **≤5 ms 返回**；`STAT bauto=2/255/256`（`ndone` 8 位在 n=256 饱和）判完成看 `done`+`BODE_N`；**扫完表后固件 `awg_off()` 交还软件 DAC**（`idx22.en=0`+`idx51=0`，上板记录 §21.4 / §22.2） |
 | P0-1 `rvz` 三态 | `RVLOAD deep` 后 `featver=0x46540002`、`STAT rvz=skip` 且 **`rvzs=0`**（tap 一次都没武装）；`BODE 128` 在 **25 s 窗口内**正常回包（这条链在 BODE 补丁之前 ≈57 s，上板记录 §21.2） |
 | 整环深存储 | `PRE 127` → `# DEEP n=131072 frames=128` → `# DEEP_ENV buckets=1024 n=131072 groups=128 min=573 max=2671`；`tools/verify_deep_env.py` 同一份冻结记录**逐桶 1024/1024 完全相等**；回读 128 帧 ≈23 s @115200（上板记录 §21.3） |
 | 帧型 | `FMT 1/2/3/4/5/6` 全部上线：`FMT 3` 真板 `rvz=ok`（帧 `flags=0x08`，协议解码 1024 点）、`FMT 4` `# DEEP n=3072 frames=3`、`FMT 5` `period_bins=1024 zero=2 rms=18…24`、`FMT 6` 见下一行 |
@@ -298,14 +310,14 @@ v1.1.0 = v1.0.0 + J1）：
 | 单帧端到端 ≤5 ms | 现在 **10–13.5 ms** | 传输已够（@1.8432 M 下 921 B 才 ≤5 ms），**采集窗口 8.85 ms** 是瓶颈 ⇒ 要 W3 的 100 MHz 域（1.07 ms，**未做**） |
 | ETS 形状 | 与理想三角残差 **≈15%**（395 码） | `rms=` 只量相邻 bin 差分（18…24 码，1.1%）；平台/台阶是确定性形状偏差，根因未定位（上板记录 §17.7） |
 
-### ⛔ 未做（明确不在 v1.3.0 里）
+### ⛔ 未做（明确不在 v1.3.1 里）
 
 - **`BODE auto` 的相位表**：PL 每点只算时域 `max−min`，`re=/im=` 仍只有 ARM 路径
   `BODE <n>`（128 点 FFT）。要"256 点幅相表"得在 PL 里加 FFT 或回传原始样本，不在本版；
   `a=`/`f=` 的数值也没有参考仪器做逐点比对（只验了量纲与回包形态）。
 - **J3 监护/自恢复**（看 `PLSEQ`/短帧、异常发 `fault`）、**R5 的完整 AWG 打拍重构**（本版只做了
   lite：`awg_dds` 两级流水）、**`R2/R3/R9/R14` 四笔正确性债务**（软核读口扩展、WSTRB、
-  4 KB 窗别名、IROM 异步复位）—— 都在 v1.1 计划里，v1.3.0 一笔没还。
+  4 KB 窗别名、IROM 异步复位）—— 都在 v1.1 计划里，v1.3.0/v1.3.1 一笔没还。
 - **W3 的 100 MHz 快速时钟域**（做完才谈单帧 ≤5 ms）、**W5B 随机 ETS/TDC 时间戳**（台架没有
   >Nyquist 信号源）、**W6 换介质**（UART 已够 50 fps，不值得立项）。
 - `#4 CALFS` / `#6 WIFI`：SPEC §3 契约黑名单；`#15 幅频滚降`：缺模拟低通，本硬件物理不成立。

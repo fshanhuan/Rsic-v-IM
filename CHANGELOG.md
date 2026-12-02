@@ -3,6 +3,61 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列“未做”，避免把 SKIP 当成 PASS。
 
+## [v1.3.1] - 2026-12-02
+
+**纯固件补丁：位流一个字节没变。** 一句话：**`BODE auto` 取完表把 DAC 交还软件** ——
+扫频结束后板上不再留一路 sine；另外新增 `scripts\board_regress.ps1`，一条命令刷板 +
+**12 条判据**，把 2026-12-02 抓到的四个"格式正常、只有数值错"的 bug 固化成发版必过的门。
+位流仍是 `core_v12`（sha256 与 v1.3.0 逐字节相同），换的只有固件：
+**`fw=1.3.1 bit=core_v12 xdc=v1`**。
+
+### 修复
+
+- **`BODE auto` 取表后补 `awg_off()`**：以前扫完 DDS 仍以 arm 时写下的 **sine / 100 Hz**
+  驱动 DAC（`idx22.en=1`、`idx51=100 Hz` 细调），板上"扫完还有波形"，很容易被当成
+  上一次 `AWG` 没关。现在与 ARM 路径的 `BODE <n>` 收尾一致（那边也 `awg_off()`）：
+  `idx22.en=0` + `idx51=0`，**只摘 DDS、不重装 `dac_d`**（保留最后一次码值）。
+- **源码注释里的版本标签**：6 处 `v1.3.1（P0-2）` → `v1.3.1（P2-5）`。深存储"等 done"上限
+  随 n 缩放这件事在计划里的编号是 **P2-5**，不是 P0-2（P0-1 是 `rvz` 三态）。**纯注释**，
+  不改变任何行为。
+
+### 工具
+
+- **`scripts\board_regress.ps1`（本版最值得写的一段）**：一条命令刷板 + 跑固定判据，
+  正常输出 **`== board_regress: PASS (12 checks) ==`**。三段：
+  - **A 整环包络**（`cap 170 s`）：`PRE 127` → `FMT 4`（128 帧）→ `FMT 6`，断言
+    `VER bit=core_v12`、`RVLOAD featver=0x46540002 img=deep`、`# DEEP n=131072 frames=128`、
+    `# DEEP_ENV buckets=1024 n=131072 groups=128`，并调 `tools\verify_deep_env.py` 做
+    **逐桶 1024/1024** 比对（5 条）。
+  - **B PL 自主扫频**（`cap 10 s`）：`BODE 256 auto` → 断言 arm 回包 `n=256 armed=1` →
+    用 `tools\jtag_shell.py` 经 **JTAG 邮箱**轮询 `STAT`（`bauto` 的 done/busy/`ndone=255`）→
+    `BODE auto` 取表 → 调 `tools\verify_bode.py` 校验点数/单调/量纲/12 位域（4 条）。
+  - **C ETS 回归**（`cap 45 s`）：`AWG 29107` + `FMT 5` → 断言 `p=4`、`period_bins=1024`、
+    `awg=1`、`MEAS vpp` 落在 **500..4095**（3 条）。
+  - **为什么要有它**：2026-12-02 一天里抓到的四个 bug（`tap_busy` 门控、每帧 222 ms 白等、
+    vpp 量纲 16×、PS 抢读）**全都是"帧长/CRC/回包格式正常、只有数值错"**，普通断言抓不到；
+    这 12 条判据就是为它们写的（逐桶相等 / 量纲落域 / 表逐点自洽 / ETS 形状）。
+
+### 身份
+
+- 位流 **`core_v12` 未变**：sha256
+  `31AE6EBB505771C0D2F3469F449C26A3DF7BCD0CD00249A37ECE4C365213433F`
+  （WNS 2.108 / WHS 0.017 / DRC 73 Warning 0 Error），**本版没有重新综合**。
+- 固件 **`fw=1.3.1 bit=core_v12 xdc=v1`**：ELF sha256
+  `DA3E60DDD6FFB622C7BD2ADD48AE2D0E04FC4C96E3A99F444EE857F59C1B8026`
+  （v1.3.0 是 `4CA33075…70FD2C`）。
+- 宿主自测 **444 ok / 0 fail**；门禁 **37 项**（与 v1.3.0 同）。
+
+### 备注
+
+- **两个脚本坑**（都写进 `board_regress.ps1` 的注释了）：① 脚本必须存 **UTF-8 with BOM**，
+  PowerShell 5.1 读无 BOM 的 UTF-8 会把中文读坏，报"字符串缺少终止符"；② 抓包里的
+  `# DEEP` / `# DEEP_ENV` / `# ETS` 是**紧贴二进制帧尾**的、不在行首，正则不能用 `(?m)^#`。
+- **`board_regress.ps1` 不进离线门禁**：它需要真板 + 串口（位流/ELF 由脚本自己烧），
+  `scripts\offline_gate.ps1` 仍是 37 项、不碰板子。
+- `docs\位流与构建清单.md` 未改（位流没变，清单里的 sha 仍有效）；`docs\协议_v1.md`、
+  `docs\寄存器表_v1.md` 也未改（本版没有新命令、没有新寄存器）。
+
 ## [v1.3.0] - 2026-12-02
 
 **新位流 `core_v12` + 三项功能（P0-1 / P2-5 / J2 阶段 B）+ 一个被门禁逼出来的性能修复
