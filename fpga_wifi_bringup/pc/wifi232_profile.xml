@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+	<name>WIFI232</name>
+	<SSIDConfig>
+		<SSID>
+			<name>WIFI232</name>
+		</SSID>
+	</SSIDConfig>
+	<connectionType>ESS</connectionType>
+	<connectionMode>auto</connectionMode>
+	<MSM>
+		<security>
+			<authEncryption>
+				<authentication>open</authentication>
+				<encryption>none</encryption>
+			</authEncryption>
+		</security>
+	</MSM>
+</WLANProfile>
