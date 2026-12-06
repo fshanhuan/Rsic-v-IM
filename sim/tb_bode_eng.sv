@@ -35,7 +35,7 @@
  * 13 个用例（每条打印 [PASS]/[FAIL]，最后一行 == RESULT: n pass / m fail ==）：
  *   T0  ★ 寄存器面 idx72..78（只碰 rec_mmio）：复位值（72 = 0x0003_E800 = 1 ms、
  *       76 = 128、77 = 0）、写读自洽、**不钳位**（写 N=300 读回 300）、
- *       79 号仍空闲（读 0、写丢弃、不串到 72）
+ *       79 号**不在 rec_mmio 的译码里**（读 0、写丢弃、不串到 72；系统上 79 归 rv_bridge 的 RV_TASK）
  *   T1  复位：busy/done/cfg_err/ndone/cur/tuning/amp/owns 全 0；表读 0；
  *       "DDS 看到的那根线"（awg_tuning_q）也是 0
  *   T2  ★ 主扫频（剖面 A，8 点）：done=1、busy=0、ndone=8、cur=7；
@@ -588,14 +588,19 @@ module tb_bode_eng;
     endtask
 
     /* =========================================================================
-     * T0：寄存器面（idx72..78）的译码 / 复位值 / 读回 / 不钳位 / 79 号仍空闲
+     * T0：寄存器面（idx72..78）的译码 / 复位值 / 读回 / 不钳位 / 79 号不在本模块
      * -------------------------------------------------------------------------
      * 这一条**只碰 rec_mmio**（不 arm），钉的是：
      *   · 号没接错（写入哪个号、读回哪个影子）；
      *   · 复位值（72 = 0x0003_E800 = settle 1 ms；76 = 128；77 = 0）；
      *   · "不钳位"（写 N=300 读回 300 —— 越界是 bode_eng 在 arm 时的判断，
      *     不是寄存器面偷偷改掉）；
-     *   · 79 号仍是空号（读 0、写丢弃）—— 说明本模块只占到 78。
+     *   · 79 号**不在 rec_mmio 的译码里**（本模块只占到 78）。
+     * ★ core_v13（2026-12-07）改口径：idx79 在**系统上**已经归 rv_bridge 的
+     *   `RV_TASK`（PS 写 / 软核读），不再是一个"空号"。本台子只例化
+     *   `rec_mmio + bode_eng`（没有 rv_bridge），所以这里读 0 只说明
+     *   "**BODE 没有占 79**"，**不**说明"板上读 idx79 是 0"。
+     *   要判后者必须把 rv_bridge 也例化进来（见 sim/tb_rv_task.sv 的 A 例）。
      * ====================================================================== */
     task automatic t0_reg_face;
         logic [31:0] d;
@@ -644,10 +649,10 @@ module tb_bode_eng;
         tbl_read(200, v);
         chk("T0 table point 200 reads 0 while the sweep never ran", v, 0);
 
-        /* ---- 79 号仍是空号 ---- */
+        /* ---- 79 号不在 rec_mmio 的译码里（BODE 只占到 78；系统上那号归 rv_bridge） ---- */
         mmio_wr(79, 32'hDEAD_BEEF);
         mmio_rd(79, d);
-        chk32("T0 idx79 (the one number we left free) still reads 0", d, 32'd0);
+        chk32("T0 idx79 is not decoded by rec_mmio (BODE stops at 78)", d, 32'd0);
         mmio_rd(72, d);
         chk32("T0 a write to idx79 does not disturb idx72", d, 32'h0001_2300);
 
@@ -659,7 +664,7 @@ module tb_bode_eng;
         mmio_wr(76, 32'd128);
         mmio_wr(72, 32'h0000_4000);
         cur_settle = 16'd64;
-        case_done("T0 register face idx72..78: decode, reset values, no clamp, 79 free");
+        case_done("T0 register face idx72..78: decode, reset values, no clamp, 79 not ours");
     endtask
 
     /* =========================================================================

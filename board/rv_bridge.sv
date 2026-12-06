@@ -35,6 +35,15 @@
  *    能写，软核不会把采集配置搞乱）。CPU 的**读**仍然走 rec_mmio 的只读视图
  *    （idx40 采样计数、idx54 帧状态），这样程序能自己节流。
  *
+ * 5) ★ core_v13（2026-12-07）：**RV_TASK / RV_ACK 邮箱**（idx79 / idx80）。
+ *    idx79 `RV_TASK`：PS 写、软核读（[15:0] task id、[31:16] 参数）。软核读**必须**
+ *      走本模块的 `cpu_rd_idx/cpu_rd_data` 第二读视图，否则 PS 一发事务就把软核
+ *      的 idx 抢走（`rvz=badcmp` 那一类静默错帧）。
+ *    idx80 `RV_ACK`：软核写、PS 读（软核回写"我认下了哪个 task id"）。
+ *    ⇒ 功能切换从"停核 + 重载 IROM（HOLD=1）"变成"写 1 个字 + 等 ACK"。
+ *    ★ CPU 写白名单**只加 idx80 这一条**：邮箱只告诉软核该干哪件事，**不给**
+ *      任何配置写权限（DAC / 采样率 / 触发 / 通道 —— `docs/规格_W7软核压缩.md:35`）。
+ *
  * 为什么 IROM 里的程序能改变这些寄存器
  * ------------------------------------
  *   board_top 的 EXT_MMIO=0 时 CPU 根本到不了 rec_mmio。本桥把 EXT_MMIO 打开，
@@ -57,6 +66,18 @@ module rv_bridge (
      * idx55..57/59（软核自己不需要，但调试/TB 用得上）。 */
     input  wire [ 6:0] rd_idx,
     output logic [31:0] rd_data,
+
+    /* ★★ core_v13（2026-12-07）：**软核专用的第二读视图**。
+     * 为什么必须有：`rd_idx` 来自 board_top_ps_rec 的 `mmio_idx = m_req ? PS_idx : ext_idx`
+     *   —— PS 正在发事务的那一拍，这个 mux 会把 idx 抢成 PS 的号。软核读 RV_TASK
+     *   （idx79）时若撞上 PS 的一笔事务，读到的就是 PS 那个寄存器的值，而**结果
+     *   看起来完全正常**（历史上踩过两次：`rvz=badcmp`）。所以软核那一路必须用
+     *   `ext_idx` 单独译码（与 board/rv_zip.sv:346-360 的 cpu_rd_idx/cpu_rd_data
+     *   逐字同一套写法），由 board_top_ps_rec 直接把结果覆盖进 ext_rdata。
+     * ★ 这张表是**白名单**、默认拒绝（返回 0）：只放"软核真的需要读"的号。
+     *   写权限**不跟着这张表走** —— 见下面 CPU 写口那条注释（铁律）。 */
+    input  wire [ 6:0] cpu_rd_idx,
+    output logic [31:0] cpu_rd_data,
 
     /* ---- PS 写口（AXI-Lite 桥给的单拍 we + 原始地址/数据）---- */
     input  wire        ps_we,
@@ -86,6 +107,22 @@ module rv_bridge (
     logic [31:0] words_r;
     logic [31:0] result_r;
 
+    /* ---- ★ core_v13（2026-12-07）：RV_TASK(idx79) / RV_ACK(idx80) 邮箱 ----
+     * 目标：PS 用"写 1 个字"通知常驻软核换一个功能，不必 `HOLD=1` 把 CPU 按进
+     * 复位（那会从 0x0 重跑，切换 = 停核 + 重载 IROM）。
+     *   idx79 RV_TASK：**PS 写、软核读**。[15:0] = task id、[31:16] = 参数。
+     *     ★ 软核读必须走上面的 `cpu_rd_idx/cpu_rd_data` 第二视图，理由见端口注释。
+     *   idx80 RV_ACK ：**软核写、PS 读**。软核回写"我认下了哪个 task id"（通常就是
+     *     原样回写 idx79 的 [15:0]），PS 据此判切换完成。
+     * ★★ 铁律（`docs/规格_W7软核压缩.md:35`）：这张邮箱只告诉软核"该干哪件事"，
+     *   **不给任何配置写权限** —— 点名 DAC / 采样率 / 触发 / 通道。软核的 CPU 写口
+     *   白名单只加"CPU 写 idx80"这一条；idx79 是 PS 写、CPU 只读。谁要把 idx22/51
+     *   （AWG/DDS）或 idx43/44（触发）加进这张白名单，先回去读那条规格。
+     * ★ task 字不做任何动作位/边沿检测：它就是一块普通寄存器，怎么解释由软核的
+     *   分派器决定（B1 的固件工作）。PS 读 idx79 回读的是自己写进去的字（自证用）。 */
+    logic [31:0] task_r;
+    logic [31:0] ack_r;
+
     /* ------------------------- IROM 窗口寄存器 ------------------------- */
     logic [13:0] addr_r;
     logic [31:0] wdata_r;
@@ -104,6 +141,8 @@ module rv_bridge (
             magic_r   <= 32'd0;
             words_r   <= 32'd0;
             result_r  <= 32'd0;
+            task_r    <= 32'd0;
+            ack_r     <= 32'd0;
             addr_r    <= 14'd0;
             wdata_r   <= 32'd0;
             hold_r    <= 1'b0;
@@ -120,6 +159,12 @@ module rv_bridge (
                     7'd57: magic_r   <= cpu_wdata;
                     7'd59: words_r   <= cpu_wdata;
                     7'd21: result_r  <= cpu_wdata;
+                    /* ★ core_v13（2026-12-07）：**白名单只加这一条**（idx80 RV_ACK）。
+                     * 这是软核唯一的**新**写权限，而且它写的是"我认下了哪个 task"，
+                     * 不是任何配置寄存器。铁律见上面 RV_TASK/RV_ACK 的注释：
+                     * DAC（idx22/34/51）、采样率（idx64）、触发（idx43/44）、
+                     * 通道（idx39）一个都不许进这张白名单。 */
+                    7'd80: ack_r     <= cpu_wdata;
                     default: ;
                 endcase
             end
@@ -127,6 +172,10 @@ module rv_bridge (
             /* ---------------- PS 窗口口 ---------------- */
             if (ps_we) begin
                 case (ps_idx)
+                    /* ★ core_v13（2026-12-07）：idx79 RV_TASK —— 写 1 个字通知软核。
+                     * 纯影子寄存器：没有动作位、没有边沿检测；软核侧靠"看到 task id
+                     * 与它上次 ACK 的不一样"来判新任务（分派器在固件里，B1）。 */
+                    7'd79: task_r <= ps_wdata;
                     7'd60: begin
                         wdata_r <= ps_wdata;
                         err_r   <= 1'b0;
@@ -191,6 +240,7 @@ module rv_bridge (
      *   55 FEATVER / 56 PLSEQ / 57 MAGIC / 59 RV_WORDS / 21 RV_RESULT
      *   60 回读 IROM[addr]（停机时；运行时给 0，明确"这不是有效快照"）
      *   61 ADDR / 62 CMD 影子 / 63 状态
+     *   79 RV_TASK（PS 回读自己写的任务字）/ 80 RV_ACK（软核回写的 task id）
      * ------------------------------------------------------------------ */
     always_comb begin
         rd_data = 32'b0;
@@ -206,7 +256,29 @@ module rv_bridge (
             7'd62: rd_data = {29'b0, hold_r, 2'b0};
             /* bit0 busy（恒 0）bit1 done bit2 held bit3 err */
             7'd63: rd_data = {28'b0, err_r, hold_r, done_r, 1'b0};
+            /* ★ core_v13（2026-12-07）：RV 邮箱。PS 读 79 = 回读自己写的任务
+             * 字（自证）；PS 读 80 = 软核回写的 ACK ⇒ "切换完成"的判据。 */
+            7'd79: rd_data = task_r;
+            7'd80: rd_data = ack_r;
             default: rd_data = 32'b0;
+        endcase
+    end
+
+    /* ==================== ★ core_v13：软核专用第二读视图 ====================
+     * 与上面的 `rd_data` **同一张白名单、默认拒绝**，但译码用 `cpu_rd_idx`
+     * （= board_top 的 ext_idx），不会被 PS 事务抢走。
+     * 白名单（只读；写权限另有一张更短的表，见上面 CPU 写口的注释）：
+     *   79 RV_TASK —— 软核"我该干哪件事"的唯一来源
+     *   80 RV_ACK  —— 软核读回自己上次回的 ACK（调试/重试时有用，不会写坏）
+     * 其它 idx 一律 0：**不许**回"邻居寄存器的值"（那正是 rvz=badcmp 那类静默错帧
+     * 的成因）。要加号就往这张表里加，不要在 board_top 里写范围判断。
+     * ====================================================================== */
+    always_comb begin
+        cpu_rd_data = 32'b0;
+        case (cpu_rd_idx)
+            7'd79: cpu_rd_data = task_r;
+            7'd80: cpu_rd_data = ack_r;
+            default: cpu_rd_data = 32'b0;
         endcase
     end
 

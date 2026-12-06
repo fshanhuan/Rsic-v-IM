@@ -207,6 +207,10 @@ module board_top_ps_rec #(
     logic        rv_irom_rd;
     logic [31:0] rv_irom_rdata;
     logic [31:0] rv_rd_data;
+    /* ★ core_v13（2026-12-07）：rv_bridge 的**软核第二读视图**（idx79/80 邮箱）。
+     * 与 rv_deep_cpu_rd_data / rv_zip_cpu_rd_data 同一套路：译码用 ext_idx，
+     * 不被 PS 事务抢读（理由见 board/rv_bridge.sv 端口注释）。 */
+    logic [31:0] rv_cpu_rd_data;
 
     board_top #(
         .IROM_WORDS (IROM_WORDS),
@@ -321,7 +325,15 @@ module board_top_ps_rec #(
     assign ext_rdata = ((ext_idx >= 7'd16) && (ext_idx <= 7'd20))
                        ? rv_deep_cpu_rd_data
                        : ((ext_idx >= 7'd26) && (ext_idx <= 7'd33))
-                         ? rv_zip_cpu_rd_data : mmio_rdata_comb;
+                         ? rv_zip_cpu_rd_data
+                         /* ★ core_v13（2026-12-07）：idx79/80 是 RV_TASK/RV_ACK
+                          * 邮箱，软核必须从**自己那一份**译码里读（rv_bridge 的
+                          * cpu_rd_data）。走 mmio_rdata_comb 的话，PS 一发事务
+                          * 就把 idx 抢走 ⇒ 软核偶发认错任务，而结果看起来完全正常。
+                          * 区间互不重叠（16..20 / 26..33 / 79..80），先后只是行文顺序。 */
+                         : ((ext_idx >= 7'd79) && (ext_idx <= 7'd80))
+                           ? rv_cpu_rd_data
+                           : mmio_rdata_comb;
 
     /* ================= 2b. v2.3 Tier2：软核桥（IROM 写窗口 + 发布寄存器）================= */
     rv_bridge u_rv (
@@ -329,6 +341,9 @@ module board_top_ps_rec #(
         .rst        (rst),
         .rd_idx     (mmio_idx),
         .rd_data    (rv_rd_data),
+        /* ★ core_v13（2026-12-07）：软核第二读视图（RV_TASK/RV_ACK）。 */
+        .cpu_rd_idx  (ext_idx),
+        .cpu_rd_data (rv_cpu_rd_data),
         .ps_we      (m_req & m_we),
         .ps_idx     (m_addr[8:2]),
         .ps_wdata   (m_wdata),
