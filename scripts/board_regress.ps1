@@ -21,7 +21,7 @@
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
 
 .PARAMETER Only
-    A / B / C 里只跑一个（调试时用）。
+    A / B / C / D 里只跑一个（调试时用）。
 
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
@@ -29,13 +29,15 @@
 .EXAMPLE
     powershell -NoProfile -File scripts\board_regress.ps1
     powershell -NoProfile -File scripts\board_regress.ps1 -Only C
+    powershell -NoProfile -File scripts\board_regress.ps1 -Only D
 #>
 [CmdletBinding()]
 param(
-    [string] $Bit = 'artifacts\core_v12\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
+    [string] $Bit = 'artifacts\core_v13\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
-    [string] $Ps7 = 'artifacts\core_v12\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
-    [ValidateSet('', 'A', 'B', 'C')][string] $Only = '',
+    [string] $Ps7 = 'artifacts\core_v13\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
+    [ValidateSet('', 'A', 'B', 'C', 'D')][string] $Only = '',
+    [string] $BitTag = 'core_v13',
     [switch] $KeepGoing
 )
 
@@ -124,7 +126,7 @@ if (($Only -eq '' -or $Only -eq 'A') -and -not $stop) {
         $text = Get-CapText $c.Txt
 
         $ver = Get-ReplyLine $text 'VER\s'
-        if ($ver -and $ver -match 'bit=core_v12') { Pass 'A.1 VER 位流标签 = core_v12' } else { Fail 'A.1 VER 位流标签' ("实际: " + $ver) }
+        if ($ver -and $ver -match ('bit=' + [regex]::Escape($BitTag))) { Pass ("A.1 VER 位流标签 = {0}" -f $BitTag) } else { Fail 'A.1 VER 位流标签' ("实际: " + $ver) }
 
         $rvl = Get-ReplyLine $text 'RVLOAD\s'
         if ($rvl -and $rvl -match 'featver=0x46540002' -and $rvl -match 'img=deep') {
@@ -241,6 +243,75 @@ if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
     } catch {
         Fail 'C ETS 回归' $_.Exception.Message
         if (-not $KeepGoing) { $stop = $true }
+    }
+}
+
+# ==================================================================================
+# D. 深存储**真触发**（CAP t）：接缝上必须真的跨阈值（v1.3.2 / A1）
+# ==================================================================================
+# 为什么这一条值得单独刷两次板：v1.3.1 及以前深存储的"触发"是**软件 force**
+# （arm 之后立刻冻结），而 `CAP t` 之后两条路的回包**长得一模一样**（同样 3 帧、
+# 同样收尾行、CRC 全对）。唯一的差别是"记录的 pre/post 接缝上有没有真的跨阈值"，
+# 所以这里既做正向判据（mode=t 必须跨），也做**反面对照**（mode=f 必须不跨）——
+# 反面对照才是"不是 force 换层皮"的证据。
+#
+# 波形选 1 Hz 方波（`AWG 1 200 128 sq`）：记录只有 3072 点 ≈ 26 ms，比半个周期
+# 500 ms 短得多 ⇒ 一段记录里最多只有一个沿。
+#   · 触发模式：那个沿必然落在接缝上；
+#   · force 模式：接缝落在方波平台的随机相位上，只有 ~2.6% 的概率正好压在沿上
+#     （真撞上了 D.5 会 FAIL 并提示"重跑一次"——这是概率，不是 bug）。
+# ★ `PRE` 必须在 `TRG 1` **之前**：`PRE n` 在 trig_en=1 时是"等 n 次触发再取帧"，
+#   放在后面会一直等触发，抓包直接超时。
+if (($Only -eq '' -or $Only -eq 'D') -and -not $stop) {
+    Say ''
+    Say '[D] 深存储真触发（CAP t：接缝上跨阈值 + force 反面对照）' 'Cyan'
+    try {
+        # ---- D.1..D.3 触发模式 ----
+        $c = Invoke-Capture -Tag 'deep-trig' -CapSec 40 `
+            -Cmds 'VER,AWG 1 200 128 sq,LVL 2048,PRE 2,FMT 4,TRG 1 R,CAP t,STAT'
+        $text = Get-CapText $c.Txt
+
+        $ver = Get-ReplyLine $text 'VER\s'
+        if ($ver -and $ver -match ('bit=' + [regex]::Escape($BitTag))) {
+            Pass ("D.1 位流标签 = {0}（CAP t 需要 RTL_CAPS.bit0）" -f $BitTag)
+        } else { Fail 'D.1 VER 位流标签' ("实际: " + $ver) }
+
+        $deep = Get-ReplyLine $text 'DEEP n='
+        if ($deep -and $deep -match 'n=3072' -and $deep -match 'frames=3' -and $deep -match 'mode=t') {
+            Pass 'D.2 收尾行 n=3072 / frames=3 / mode=t' $deep.Trim()
+        } else { Fail 'D.2 DEEP 收尾行' ("实际: " + $deep) }
+
+        $vt = & $py 'tools\verify_deep_trig.py' $c.Bin --pre 2048 --mode t --stable 64 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Pass 'D.3 接缝上是真跨越（阈值两侧各稳 64 点）' 'verify_deep_trig'
+        } else {
+            Fail 'D.3 真触发判据' (($vt | Where-Object { $_ -match '^(T[0-9]|==)' }) -join ' | ')
+        }
+    } catch {
+        Fail 'D.1-3 触发式 CAP t' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
+    }
+    if (-not $stop) {
+        try {
+            # ---- D.4..D.5 反面对照：同样的波形、同样的阈值，但走 force ----
+            $c2 = Invoke-Capture -Tag 'deep-force' -CapSec 40 `
+                -Cmds 'AWG 1 200 128 sq,LVL 2048,PRE 2,FMT 4,CAP,STAT'
+            $text2 = Get-CapText $c2.Txt
+
+            $deep2 = Get-ReplyLine $text2 'DEEP n='
+            if ($deep2 -and $deep2 -match 'mode=f') {
+                Pass 'D.4 force 模式照样回一份完整记录（mode=f）' $deep2.Trim()
+            } else { Fail 'D.4 force DEEP 收尾行' ("实际: " + $deep2) }
+
+            $vf = & $py 'tools\verify_deep_trig.py' $c2.Bin --pre 2048 --mode f 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Pass 'D.5 反面对照：force 的接缝不是跨越（证明 D.3 不是自证）' 'verify_deep_trig'
+            } else {
+                Fail 'D.5 force 反面对照' (($vf | Where-Object { $_ -match '^(T[0-9]|==)' }) -join ' | ')
+            }
+        } catch {
+            Fail 'D.4-5 force 反面对照' $_.Exception.Message
+        }
     }
 }
 

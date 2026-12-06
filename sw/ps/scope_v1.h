@@ -248,6 +248,27 @@ typedef signed long long   s64;
 #define IDX_DEEP_DATA     69
 #define IDX_DEEP_ST       70
 
+/* ---- v1.3.2（A1）：idx81 RTL_CAPS —— **这颗位流有哪些能力**（只读，写无效）----
+ * 为什么需要它：固件到这一轮为止**没有任何办法问"位流里有没有某个功能"**。
+ *   `bit=core_v12` 那个 tag 是 build_fw.ps1 编译期塞进去的字符串，不是板上读出来的
+ *   ⇒ 拿一颗老位流烧上去，固件照样自称 v1.3.1，写下去的新位被静默忽略，然后
+ *   回一份"看起来正常、内容却是垃圾"的数据（本工程最常见的静默错帧）。
+ * 用法（照 `rvz_feature()` 的三态纪律）：**先读 caps，没有能力就回 501 not_impl**，
+ *   绝不"写下去试试看"。
+ *   bit0 = DEEP_CTL.bit3（深存储触发闸门放开）已实现
+ *   bit1 = idx79/80 `RV_TASK`/`RV_ACK` 邮箱已实现
+ *   bit2 = IROM 异步复位（R14）已修
+ *   bit3 = 软核读口扩展（R2）已做
+ *   [15:8] = core 序号（12 / 13 / …）
+ * ★ 位是**常量**而不是控制位回读 —— 它的语义是"支持/不支持",不是"现在开着没有"。 */
+#define IDX_RTL_CAPS      81
+#define RTL_CAP_TRIGOPEN    0x1U
+#define RTL_CAP_RV_TASK     0x2U
+#define RTL_CAP_IROM_ARST   0x4U
+#define RTL_CAP_CPU_RD_EXT  0x8U
+#define RTL_CAPS_CORE_SHIFT 8
+#define RTL_CAPS_CORE_MASK  0xFFU
+
 /* ---- W5A（2026-12-01）：第二页 idx71 ETS_PHASE（docs/寄存器表_v1.md §13）-----
  *   71 ETS_PHASE  RW  [31:0] 相位偏置，**原样存、原样读回**（不钳位、无动作位）
  * ★ 只改 `awg_dds` 的**查表相位**（`ph_out = ph + phase_off`）：
@@ -480,6 +501,19 @@ typedef signed long long   s64;
 #define DEEP_CTL_ARM      0x1U
 #define DEEP_CTL_FORCE    0x2U
 #define DEEP_CTL_ABORT    0x4U
+/* ★ v1.3.2（A1）：bit3 = TRIGOPEN —— **电平寄存器**（不是单拍动作位）：
+ *   1 = 把采样器的写闸门 `wr_en = run && (!trig_en || trig_fired)` 里的"等触发"
+ *   那一半**旁路掉**，让 FIFO 在触发之前就照常进样本。
+ *   为什么需要它（这是 A1 的全部理由）：`trig_en` 这一位同时管两件事 ——
+ *   `trigger_unit.enable`（判边沿）和采样器写闸门（挡样本）。于是 `TRG 1` 之后
+ *   触发之前**一个样本都不进 FIFO**，而 `deep_mem.wr_en` 接的就是 `fifo_wr`
+ *   ⇒ **预触发历史在物理上不存在**，`trig_ptr` 前的 pre 个点全是上一轮的残留。
+ *   放开闸门之后"判边沿"照旧（仍由 trig_en 管），"攒历史"和"等触发"第一次能同时成立。
+ *   每次写 idx65 都会跟着这一位整字更新，所以 `DEEP_CTL.ABORT`（只带 bit2 的写）
+ *   天然把它清 0；只清闸门、不动记录区就写 `IDX_DEEP_CTL = 0`（三个动作位全 0）。
+ *   ★ 老位流（core_v12 及以前）没译码这一位 ⇒ 写下去被静默忽略 ⇒ 固件必须先用
+ *     `IDX_RTL_CAPS` 的 bit0 探测，否则会回一份"预触发区是垃圾"的记录。 */
+#define DEEP_CTL_TRIGOPEN 0x8U
 #define DEEP_RD_CFGERR    0x1U
 #define DEEP_RD_ARMED     0x2U
 #define DEEP_RD_DONE      0x4U
@@ -489,6 +523,15 @@ typedef signed long long   s64;
  *   只在"记录区收满"之后才来，录满整环 131072 点 @116,432 Sa/s 本身就要 1.126 s
  *   ⇒ 写死 500 ms 会让 `PRE 127` 永远 503（2026-12-02 上板 cap_20261202_183230）。 */
 #define SCOPE_DEEP_TIMEOUT_MS 500U   /* 等 done 的固定底座（W4 的老常量） */
+/* ★ v1.3.2（A1）：触发式深存储（`CAP t`）在 deep_timeout_ms(n) 之上**再加**的
+ * "等触发"余量（ms）。两条时间必须分开算，因为它们是两段独立的时间：
+ *   ① 等触发：从 arm 到第一个真沿 —— 由**信号源**决定，与 n 无关；
+ *   ② 录满记录：从触发到 done —— 由 n 和 fs 决定（= deep_timeout_ms 那一项）。
+ * 取 2000 ms：板级判据用的 1 Hz 方波，最坏要等半个周期 500 ms 才来沿；再留 4×。
+ * ★ 仍然是**有限**的：没触发就一定退出并回 503（文案写 `no trigger`），
+ *   不会变成"无限等"。 */
+#define SCOPE_DEEP_TRIGWAIT_MS 2000U
+
 #define SCOPE_DEEP_DEPTH  131072U    /* 记录区深度 2^17（满环时 idx70.depth 回绕成 0） */
 #define SCOPE_DEEP_FRAME  SCOPE_NS_MAX  /* 一帧 1024 点（沿用 FMT 1 帧型） */
 
@@ -653,6 +696,11 @@ typedef signed long long   s64;
 /* 触发控制位（idx44） */
 #define TRIG_EN           0x1U
 #define TRIG_CLR          0x2U
+/* 触发状态读回（idx45，只读）。bit0 fired 是**粘滞位**：一次触发后一直高，
+ * 直到 TRIG_CTL.clear / GCTL.RESET / RUN 下降沿。v1.3.2（A1）用它区分
+ * "等到超时是因为信号没来沿"（fired=0）还是"沿来了但没录满"（fired=1）。 */
+#define TRIG_ST_FIRED     0x1U
+#define TRIG_ST_ABOVE     0x2U
 #define TRIG_MODE_RISING  0U
 #define TRIG_MODE_FALLING 1U
 #define TRIG_MODE_ANY     2U

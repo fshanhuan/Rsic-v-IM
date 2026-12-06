@@ -1267,6 +1267,18 @@ static u32 g_host_src_budget;
  * 固件必须据此回 501 not_impl，而不是拿 0 当数据发。 */
 static u32 g_host_deep_present = 1U;
 
+/* --- v1.3.2（A1）：触发式深存储的假硬件 ---------------------------------------
+ * 真硬件（core_v13 起）新增两样东西，这里都要建出来，否则"CAP t 到底有没有等真
+ * 触发"在 host 上根本无从判断 —— 而这一项**最危险的失败模式就是"看起来成功了"**：
+ * force 模式照样能回一份完整记录，只是 trig_ptr 贴住 arm 点。
+ *   g_host_rtl_caps        idx81 RTL_CAPS 的读回（缺省 0 = core_v12：没有 bit3 闸门）
+ *   g_host_deep_trigopen   idx65.bit3 的电平（每次写 idx65 整字更新）
+ *   g_host_deep_force_writes  写 idx65 时带 FORCE 的次数 —— **这是判据的观测口**：
+ *                         `CAP t` 必须一次都不写 FORCE，`CAP`（force 模式）必须写一次。 */
+static u32 g_host_rtl_caps;
+static u32 g_host_deep_trigopen;
+static u32 g_host_deep_force_writes;
+
 /* --- v3.11（J1）：假 DP 读口（idx16..20）+ 假"深包络软核"---------------------
  * 真硬件：软核写 idx16 = 一次记录区读，下一拍 idx17 给数据；本模型按同一形状建模：
  *   · 写 idx16 = k ⇒ `g_host_dp_data = host_dp_word(k)`，与 idx69 的图案**同一个
@@ -1941,6 +1953,9 @@ static inline u32 mmio_rd(u32 idx)
              | (g_host_deep_armed   ? DEEP_RD_ARMED  : 0U)
              | (g_host_deep_cfg_err ? DEEP_RD_CFGERR : 0U);
     }
+    /* ★ v1.3.2（A1）：idx81 RTL_CAPS（只读）。缺省 0 = core_v12（没有 bit3 闸门），
+     * 夹具把 g_host_rtl_caps 设成 0x00000D01 就模拟 core_v13。 */
+    if (idx == IDX_RTL_CAPS) { return g_host_rtl_caps; }
     if (idx == IDX_DEEP_ST) {
         return ((g_host_deep_trig & 0xFFFFU) << 16) | (g_host_deep_depth & 0xFFFFU);
     }
@@ -2068,14 +2083,29 @@ static inline void mmio_wr(u32 idx, u32 v)
     if ((idx >= IDX_DEEP_CTL) && (idx <= IDX_DEEP_ST)) {
         if (g_host_deep_present == 0U) { return; }   /* 老位流：写被丢弃 */
         if (idx == IDX_DEEP_CTL) {
+            /* ★ v1.3.2（A1）：bit3 是**电平**寄存器 —— 每次写 idx65 都跟着整字更新，
+             * 所以 `DEEP_CTL_ABORT`（只带 bit2）天然把它清 0，不需要额外清逻辑。 */
+            g_host_deep_trigopen = ((v & DEEP_CTL_TRIGOPEN) != 0U) ? 1U : 0U;
             if ((v & DEEP_CTL_ARM) != 0U) {
                 g_host_deep_depth   = (g_host_deep_pre + g_host_deep_post) & 0x1FFFFU;
                 g_host_deep_armed   = 1U;
                 g_host_deep_done    = 0U;
                 g_host_deep_cfg_err = 0U;
                 g_host_deep_trig    = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+                /* ★ 触发模式（闸门已放开）：done 只能等**真沿**来 ⇒ 从 arm 起按
+                 * done_after_ms 计时；done_after_ms == 0 就等于"永远不来沿"，
+                 * 用来钉"没触发时固件必须到点退出并回 503，而不是干等/自己 force"。
+                 * trig_ptr 的假模型 = arm 时的 ADC_CNT + pre（"攒够 pre 个历史之后
+                 * 来沿"），只是给回包一个可解释的数，判据不看它。 */
+                if (g_host_deep_trigopen != 0U) {
+                    g_host_deep_force_ms = g_ms;
+                    g_host_deep_trig     = (g_mm[IDX_ADC_CNT] + g_host_deep_pre) & 0xFFFFU;
+                }
             }
             if ((v & DEEP_CTL_FORCE) != 0U) {
+                /* ★ 观测口：`CAP t` 必须一次都不写 FORCE，`CAP`（force 模式）必须写一次。
+                 * 这一条就是"真的在等硬件触发"与"换了层皮还是 force"的分界线。 */
+                g_host_deep_force_writes++;
                 g_host_deep_trig     = g_mm[IDX_ADC_CNT] & 0xFFFFU;
                 g_host_deep_armed    = 0U;
                 g_host_deep_force_ms = g_ms;
@@ -5065,7 +5095,11 @@ static const struct cmd CMDS[] = {
     { "CH",    1, "<0|1|2> input channel",                    fn_ch   },
     { "LVL",  -1, "<0..4095> [margin] [0|1] trig/alarm level", fn_lvl },
     { "TRG",  -1, "[0|1] [R|F] trigger on/off, edge",         fn_trg  },
-    { "CAP",   0, "capture one frame (current mode)",         fn_cap  },
+    /* ★ v1.3.2（A1）：argc 从 0 改成 -1 —— `CAP` 多了**一个可选参数 `t`**
+     * （"FMT 4 下等真硬件触发"）。这是参数不是新命令：命令表仍是 21 条。
+     * 为什么必须是可选参数而不是第 22 条命令：21 条是契约的一部分（PC 侧 HELP
+     * 解析、离线判据都在数），而"要不要等触发"本来就是 CAP 的一个开关。 */
+    { "CAP",  -1, "capture one frame ([t] = FMT4 wait real trigger)", fn_cap },
     { "MEAS",  0, "measure min/max/vpp/mean of one frame",    fn_meas },
     { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
     { "PRE",   1, "<0..127> frames; 0 = wait trigger, one frame", fn_pre  },
@@ -6066,9 +6100,9 @@ static u32 deep_timeout_ms(u32 n)
  * ★ 帧体永远是 FMT 1 的二进制 LE16（不是 CSV/FMT2/FMT3）：深存储是"记录模式"，
  *   与帧编码正交；`g_fmt_eff` 记 1，所以 STAT 的 fmt= 会如实报"这次实际发的是 1"。
  * ========================================================================== */
-static int deep_capture(void)
+static int deep_capture(u32 trig_mode)
 {
-    u32 pre, post, n, frames, f, j, k, w, depth, t0, st, to_ms;
+    u32 pre, post, n, frames, f, j, k, w, depth, t0, st, to_ms, trig_ptr;
 
     if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
         || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
@@ -6093,6 +6127,26 @@ static int deep_capture(void)
     if ((mmio_rd(IDX_DEEP_PRE) != pre) || (mmio_rd(IDX_DEEP_POST) != post)) {
         err_reply(ERR_NOT_IMPL, "not_impl (DEEP_PRE/DEEP_POST not decoded)");
         return ERR_NOT_IMPL;
+    }
+
+    /* ---- 1b. 触发模式（`CAP t`）的前置检查（★ v1.3.2 / A1）----
+     * ① 位流里必须有 idx65.bit3（`RTL_CAPS.bit0`）。**没有就 501，写完再试是不行的**：
+     *    老位流把这一位静默忽略 ⇒ 预触发区是上一轮的残留，而帧长/CRC 全对
+     *    （本工程最怕的静默错帧，"看起来完全正常"）。
+     * ② 必须有触发源（`TRG 1`）—— 没有触发源就永远等不到沿，只会白等到超时。
+     * ③ 放闸门**必须在排空 pre 个样本之前**：闸门关着的时候一个样本都不进 FIFO
+     *    （`wr_en = run && (!trig_en || trig_fired)`），排空阶段必然 underrun。 */
+    if (trig_mode != 0U) {
+        if ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_TRIGOPEN) == 0U) {
+            err_reply(ERR_NOT_IMPL, "not_impl (CAP t needs core_v13 RTL_CAPS.bit0)");
+            return ERR_NOT_IMPL;
+        }
+        if (g_trg_en == 0U) {
+            err_reply(ERR_BAD_ARG, "bad_arg (CAP t needs TRG 1)");
+            return ERR_BAD_ARG;
+        }
+        /* 只放闸门，不动记录区（三个动作位全 0） */
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_TRIGOPEN);
     }
 
     /* ---- 2. 清 fired + 确保采集引擎在跑（深存储靠 fifo_wr 供数据）---- */
@@ -6143,9 +6197,33 @@ static int deep_capture(void)
         }
     }
 
-    /* ---- 4. arm（锁存 pre/post、base=wptr）→ force（trig_ptr=wptr）---- */
-    mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM);
-    mmio_wr(IDX_DEEP_CTL, DEEP_CTL_FORCE);
+    /* ---- 4. arm（锁存 pre/post、base=wptr）→ 冻结 ----
+     * ★ v1.3.2（A1）：两条路在这里分岔 —— 这是 A1 的全部实质。
+     *   · force 模式（`CAP`，v1.3.1 及以前唯一的路径）：arm 之后**立刻**写 bit1，
+     *     冻结时刻由软件决定 ⇒ trig_ptr 永远贴住 arm 点，记录里没有"边沿"可言。
+     *   · 触发模式（`CAP t`）：arm 之后**什么都不写**，等 trigger_unit 的 fired
+     *     自己把 deep_mem 的 trig 抬起来 ⇒ trig_ptr 落在真实的跨阈值那一拍上，
+     *     `[trig_ptr-pre, trig_ptr)` 才是真的"沿之前的历史"。 */
+    if (trig_mode == 0U) {
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM);
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_FORCE);
+    } else {
+        /* ★ 为什么这里要**再清一次** fired：fired 是粘滞位，而第 2 步那次清发生在
+         *   排空 pre 个样本**之前** —— 那一段要等 n/fs（PRE 2 是 26 ms，PRE 127 是
+         *   1.1 s），期间信号随时可能过一次阈值 ⇒ arm 那一刻 fired 还高着。
+         *   deep_mem 的 R10 会把"arm 时还高"当成 arm 之后的那一次触发**立刻**记账
+         *   （trig_ptr ≈ 记录区起点），于是拿到的还是上一轮的沿。
+         *   清 → arm 两笔之间只有一次 AXI 往返（~1 µs），撞上真沿的概率 = 沿率×1 µs
+         *   （1 kHz 方波也只有 0.1%）；真撞上了 trig_ptr 会明显偏小，回包里看得见。
+         * ★ arm 与放闸门必须在**同一个字**里写（bit0|bit3）：分开写的话中间那一拍
+         *   闸门会被 arm 的整字写清掉，触发之后的 post 段又会断流。 */
+        mmio_wr(IDX_TRIG_CTL, TRIG_CLR | TRIG_EN
+                | (((u32)g_trg_edge & 0x3U) << 2));
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM | DEEP_CTL_TRIGOPEN);
+        /* ★ 等触发是**另一段**时间（由信号源决定，与 n 无关）⇒ 单独加余量，
+         *   仍然有限：没触发就一定退出并回 503（见下面的 no trigger 分支）。 */
+        to_ms += SCOPE_DEEP_TRIGWAIT_MS;
+    }
 
     /* ---- 5. 等 done：期间必须持续排空 FIFO（否则 !full 把深存储也挡死）----
      * ★ v1.3.1（P2-5）：上限 = to_ms（随 n 缩放，见 §11.7a2），**仍然有限**。
@@ -6171,9 +6249,21 @@ static int deep_capture(void)
             char *mp = mbuf;
 
             mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
-            /* 文案带上**实测**等了多久与 n：现场能直接分辨"等不够"和"一开始就没录"
-             * （后者 pre 排水阶段就会 503 deep_short，根本到不了这里）。 */
-            mp = fmt_str(mp, "deep_timeout (no done in ");
+            /* ★ v1.3.2（A1）：触发模式要分清**两种**超时 ——
+             *   fired=0：信号根本没来沿（该查 LVL / 信号源 / TRG 的边沿方向）；
+             *   fired=1：沿来了但记录没录满（该查排空 / n / fs）。
+             * 两种都回 503，只有短语不同（共用后面那截 ` <ms> ms, n=<n>`）——
+             * 文案必须能分辨，否则现场只能猜；但也不能为了好看把 OCM 撑爆
+             * （这颗固件的余量只有几十字节，见 link_ps_v1.ld 的 SD 缓冲 ASSERT）。 */
+            mp = fmt_str(mp, "deep_timeout (");
+            if ((trig_mode != 0U)
+                && ((mmio_rd(IDX_TRIG_ST) & TRIG_ST_FIRED) == 0U)) {
+                mp = fmt_str(mp, "no trigger in ");
+            } else {
+                /* 文案带**实测**等了多久与 n：现场能直接分辨"等不够"和"一开始就没录"
+                 * （后者 pre 排水阶段就会 503 deep_short，根本到不了这里）。 */
+                mp = fmt_str(mp, "no done in ");
+            }
             mp = fmt_num(mp, waited);
             mp = fmt_str(mp, " ms, n=");
             mp = fmt_num(mp, n);
@@ -6184,6 +6274,11 @@ static int deep_capture(void)
         wdt_feed();
         tick_poll();
     }
+    /* ★ v1.3.2（A1）：闸门用完必须收回 —— 写 idx65 = 0（三个动作位全 0 ⇒ 不 arm、
+     * 不 abort），记录区和 done 都保住，只把 bit3 放掉。不收回的话，后续 `PRE n`
+     * 会因为"闸门还开着"而完全不等触发就开写，形成一种"只在跑过 CAP t 之后才
+     * 出现的怪行为"。 */
+    if (trig_mode != 0U) { mmio_wr(IDX_DEEP_CTL, 0U); }
     if ((st & DEEP_RD_CFGERR) != 0U) {
         mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
         err_reply(ERR_HW, "hw_fail (deep cfg_err: pre+post > 131072)");
@@ -6212,10 +6307,21 @@ static int deep_capture(void)
         frame_bin_samples(SCOPE_NS_MAX, 0U);
         g_seq++;
     }
+    /* ★ v1.3.2（A1）：**只追加**两个字段（位置固定，老解析器按 `n=`/`frames=`
+     * 取值逐字节不受影响，`board_regress` 段 A 就是按这两个字段判的）：
+     *   trig = 本次记录的 trig_ptr 低 16 位（idx70 就是这个宽度，满环会回绕）；
+     *   mode = f（force，冻结时刻由软件决定）/ t（等到了硬件沿）。
+     * ★ `mode=t` 本身**不能**证明"真触发"；承重的证据是"记录在桶边界上真的
+     *   跨了阈值"（tools/verify_deep_trig.py）。 */
+    trig_ptr = mmio_rd(IDX_DEEP_ST) >> 16;
     uart_puts("# DEEP n=");
     uart_put_u32(n);
     uart_puts(" frames=");
     uart_put_u32(frames);
+    uart_puts(" trig=");
+    uart_put_u32(trig_ptr);
+    uart_puts(" mode=");
+    uart_putc((trig_mode != 0U) ? 't' : 'f');
     uart_nl();
     return 0;
 }
@@ -6731,14 +6837,38 @@ static int ets_capture(void)
 static int fn_cap(int argc, char **argv)
 {
     int rc;
+    u32 trig_mode = 0U;
 
-    (void)argc;
-    (void)argv;
+    /* ★ v1.3.2（A1）：`CAP t` = 深存储**等真硬件触发**（只对 FMT 4 有意义）。
+     * ★ 这是**参数**，不是第 22 条命令 —— 命令条数（21）是契约的一部分，
+     *   而"要不要等触发"本来就是 CAP 的一个开关，不该占一个新命令号。
+     * ★ 为什么不做成"`TRG 1` 时 CAP 自动等触发"：`TRG 1` 在别的 FMT 下是
+     *   "PRE n 等一次触发再取帧"的语义，让它顺带改变 CAP 的行为会让 FMT 4 的
+     *   老脚本（`FMT 4`+`CAP` 立刻冻结）**无声地**变成"可能等 2 s 才回"。
+     *   显式写 `CAP t` 才等，`CAP` 永远还是 v1.3.1 的行为。 */
+    if (argc >= 2) {
+        if ((argv[1][0] == 't') || (argv[1][0] == 'T')) {
+            trig_mode = 1U;
+        } else {
+            err_reply(ERR_BAD_ARG, "bad_arg (CAP [t])");
+            return ERR_BAD_ARG;
+        }
+    }
+    if (argc > 2) {               /* 表里是 -1（变长），多的参数在这里挡掉 */
+        err_reply(ERR_ARITY, "bad_arity (CAP [t])");
+        return ERR_ARITY;
+    }
     blk_off();                    /* 一次性取帧：退出块模式（见 blk_off 注释） */
     /* ★ v3.4（W4）：FMT 4 是"深存储记录"，走 idx65..70 的回读路径；
      * 其它档位仍是原来的一帧 frame_send（逐字节不变）。 */
     if (g_fmt == SCOPE_FMT_DEEP) {
-        return deep_capture();
+        return deep_capture(trig_mode);
+    }
+    /* `t` 只对深存储有意义：别的档位没有"记录区"这一说，直接 400，
+     * 不静默忽略（静默忽略 = 用户以为在等触发、实际立刻出来了）。 */
+    if (trig_mode != 0U) {
+        err_reply(ERR_BAD_ARG, "bad_arg (CAP t only for FMT 4)");
+        return ERR_BAD_ARG;
     }
     /* ★ v3.5（W5A）：FMT 5 是"ETS 放大视图" —— 一条 CAP 做 256 次相位步进采集，
      * 回包里先 1536 B 的 12 bit 打包帧，再一行 `# ETS ...`。
@@ -12318,7 +12448,7 @@ int main(void)
         bad += hcheck("W4 CAP+FMT4 ends with '# DEEP n=3072 frames=3'",
                       hout_has("# DEEP n=3072 frames=3") != 0);
         bad += hcheck("W4 CAP+FMT4 sends (pre+post)/1024 = 3 packets of FMT1 size",
-                      (g_tx_bytes >= tx_want) && (g_tx_bytes <= (tx_want + 40U)));
+                      (g_tx_bytes >= tx_want) && (g_tx_bytes <= (tx_want + 80U)));
         /* 帧体逐点：payload 起点 = 帧基址 + 11（13 B 头尾里的 11 B 头） */
         for (f = 0U; (f < 3U) && (okpay != 0U); f++) {
             for (j = 0U; j < SCOPE_NS_MAX; j++) {
@@ -12672,6 +12802,88 @@ int main(void)
         hsend("PRE 1");
         hsend("RVLOAD");                            /* 还原常规镜像（featver 0x46540001），
                                                      * 免得后面的段以为深包络镜像还在 */
+    }
+
+    /* =========================================================================
+     * ★ v1.3.2（A1）：`CAP t` —— 深存储**等真硬件触发**，不是 force 换层皮
+     * 假硬件：idx81 RTL_CAPS（`g_host_rtl_caps`，缺省 0 = core_v12）、
+     *         idx65.bit3 闸门电平（`g_host_deep_trigopen`）、
+     *         写 idx65 带 FORCE 的次数（`g_host_deep_force_writes`，判据的观测口）。
+     * 四件事必须钉住（前三条都是"看起来成功、语义已经错了"的失败模式）：
+     *   ① 位流没有 RTL_CAPS.bit0 ⇒ 501 not_impl（**不许**写完再试：老位流会把
+     *      bit3 静默忽略，回出来的预触发区是上一轮的残留，而帧长/CRC 全对）；
+     *   ② 没有触发源（TRG 0）⇒ 400（不许悄悄退回 force 把命令跑完）；
+     *   ③ 有闸门时 `CAP t` **一次 FORCE 都不写**，且收尾把闸门放回 0
+     *      （不收回的话后续 `PRE n` 会不等触发就开写）；
+     *   ④ 闸门开着但信号永远不来沿 ⇒ 到点退出、回 503 **no trigger**
+     *      （与"沿来了但没录满"的 no done 必须能分辨，现场才知道查哪一头）。
+     * 反面对照：`CAP`（force 模式）必须**写一次** FORCE —— 否则"两条路径"其实是
+     * 同一份代码，这一整段判据就什么也没证明。
+     * ====================================================================== */
+    {
+        u32 fw0;
+
+        /* ★ 先把 PRE 钉成 1（pre=1024 ⇒ n=2048 = **2 帧**）。`PRE 1` 自己会发一帧，
+         * 所以要先喂 FIFO；而且必须在 `TRG 1` **之前**做，否则它会去等触发。 */
+        host_fifo_fill(1024U);
+        hsend("FMT 4");
+        hsend("PRE 1");
+        hsend("TRG 1 R");
+
+        /* ① core_v12：idx81 读回 0 ⇒ 501（而不是写 bit3 试试看） */
+        g_host_rtl_caps = 0U;
+        host_fifo_fill(2048U);
+        hsend("CAP t");
+        bad += hcheck("A1 CAP t on a bitstream without RTL_CAPS.bit0 -> 501 not_impl",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (strstr(g_out, "RTL_CAPS.bit0") != NULL));
+
+        /* ② core_v13 在位、但没有触发源 ⇒ 400 */
+        g_host_rtl_caps = (13U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN;
+        hsend("TRG 0");
+        host_fifo_fill(2048U);
+        hsend("CAP t");
+        bad += hcheck("A1 CAP t without TRG 1 -> 400 bad_arg (no silent force fallback)",
+                      g_last_rc == (u32)ERR_BAD_ARG);
+
+        /* ③ 触发模式：不写 FORCE、闸门开过又收回、收尾行带 mode=t */
+        hsend("TRG 1 R");
+        host_fifo_fill(2048U);
+        g_host_deep_done_after_ms = 5U;        /* 沿在 arm 之后 5 ms 才来 */
+        fw0 = g_host_deep_force_writes;
+        hsend("CAP t");
+        bad += hcheck("A1 CAP t completes off a real edge (done 5 ms after arm)",
+                      g_last_rc == 0U);
+        bad += hcheck("A1 CAP t ends with '# DEEP n=2048 frames=2 ... mode=t'",
+                      (hout_has("# DEEP n=2048 frames=2") != 0)
+                      && (hout_has("mode=t") != 0));
+        bad += hcheck("A1 CAP t never writes DEEP_CTL.FORCE (this is the whole point)",
+                      g_host_deep_force_writes == fw0);
+        bad += hcheck("A1 CAP t leaves the sampler gate closed again (idx65.bit3 = 0)",
+                      g_host_deep_trigopen == 0U);
+
+        /* ④ 闸门开着、但永远不来沿 ⇒ 503 no trigger（不是 no done） */
+        host_fifo_fill(2048U);
+        g_host_deep_done_after_ms = 0U;        /* 永不到 ⇒ 等价于"信号没有沿" */
+        hsend("CAP t");
+        bad += hcheck("A1 CAP t with no edge -> 503 deep_timeout (no trigger in ...)",
+                      (g_last_rc == (u32)ERR_TIMEOUT)
+                      && (strstr(g_out, "no trigger in") != NULL));
+        bad += hcheck("A1 the no-trigger 503 is NOT the no-done wording",
+                      strstr(g_out, "no done in") == NULL);
+
+        /* ⑤ 反面对照：force 模式必须写一次 FORCE、回包 mode=f */
+        host_fifo_fill(2048U);
+        fw0 = g_host_deep_force_writes;
+        hsend("CAP");
+        bad += hcheck("A1 plain CAP still forces exactly once (mode=f, not mode=t)",
+                      (g_last_rc == 0U) && ((g_host_deep_force_writes - fw0) == 1U)
+                      && (hout_has("mode=f") != 0)
+                      && (hout_has("mode=t") == 0));
+
+        g_host_rtl_caps = 0U;                  /* 还原 core_v12 语义给后面的段 */
+        hsend("TRG 0");
+        hsend("FMT 1");
     }
 
     /* =========================================================================
