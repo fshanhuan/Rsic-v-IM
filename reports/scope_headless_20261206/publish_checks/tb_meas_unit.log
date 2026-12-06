@@ -1,0 +1,12 @@
+[PASS] 绐楀彛1 win_cnt        = 0x0000000000000001
+[PASS] 绐楀彛1 min            = 0x0000000000001000
+[PASS] 绐楀彛1 max            = 0x0000000000003000
+[PASS] 绐楀彛1 Vpp            = 0x0000000000002000
+[PASS] 绐楀彛1 mean           = 0x0000000000002000
+[PASS] 绐楀彛2 win_cnt        = 0x0000000000000002
+[PASS] 绐楀彛2 min            = 0x0000000000000800
+[PASS] 绐楀彛2 max            = 0x0000000000000800
+[PASS] 绐楀彛2 Vpp            = 0x0000000000000000
+[PASS] 绐楀彛2 mean           = 0x0000000000000800
+[SELFCHECK] status=PASS
+D:\数微挑战课\FPGA\100302-实验资料-学生\output\scope_publish\sim\tb_meas_unit.sv:89: $finish called at 82071000 (1ps)

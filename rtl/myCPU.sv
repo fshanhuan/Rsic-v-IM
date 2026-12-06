@@ -12,6 +12,13 @@
 //   观察重点四条线：WBU 最终收束 / LSU 的 MEM·MEM_PIPE·MEM2 三级前递 / 分支预测与真实
 //   重定向在 Control 合流 / ecall·mret·fence.i·中断共用 dnpc 收束。细节与实测证据见 syn/修复史_全量.md
 // =============================================================================
+// No ILA is instantiated by the headless scope build. Let synthesis remove
+// unconnected observation nets; preserve the original attributes for ILA builds.
+`ifdef SCOPE_NO_ILA
+`define SCOPE_CPU_DEBUG
+`else
+`define SCOPE_CPU_DEBUG (* mark_debug = "true", keep = "true" *)
+`endif
 module myCPU (
     // ① 时钟与复位：单时钟域。cpu_rst 来自 board/reset_sync.sv（异步置位、同步释放、高有效）。
     input cpu_clk,
@@ -55,31 +62,31 @@ module myCPU (
     // ④ 调试观察口（只给 ILA/仿真看，不参与控制逻辑）。mark_debug 让 ILA 综合后按名字找到
     //   这些网；keep 防止它们因“顶层无负载”被优化掉（board_top_ila 不引出 debug_*）；
     //   两者对 iverilog/ModelSim 是透明注释。行尾注释给出每个口的内部来源。
-    (* mark_debug = "true", keep = "true" *) output  logic debug_wb_have_inst,   // ← WBU_valid：写回级本拍有没有一条有效指令
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_wb_pc,   // ← WBU_pc：写回级 PC（比 debug_ifu_pc 晚 3~4 拍）
-    (* mark_debug = "true", keep = "true" *) output  logic debug_wb_ena,         // ← WBU_R_wen：本拍是否真的写寄存器堆
-    (* mark_debug = "true", keep = "true" *) output  logic [4:0] debug_wb_reg,   // ← WBU_rd：目的寄存器号
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_wb_value,// ← WBU_rd_value：最终提交值（ALU/load/CSR/link 已收束）
+    `SCOPE_CPU_DEBUG output  logic debug_wb_have_inst,   // ← WBU_valid：写回级本拍有没有一条有效指令
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_wb_pc,   // ← WBU_pc：写回级 PC（比 debug_ifu_pc 晚 3~4 拍）
+    `SCOPE_CPU_DEBUG output  logic debug_wb_ena,         // ← WBU_R_wen：本拍是否真的写寄存器堆
+    `SCOPE_CPU_DEBUG output  logic [4:0] debug_wb_reg,   // ← WBU_rd：目的寄存器号
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_wb_value,// ← WBU_rd_value：最终提交值（ALU/load/CSR/link 已收束）
 
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_icache_hit_cnt,  // ← icache_hit_cnt：ICache 命中次数
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_icache_miss_cnt, // ← icache_miss_cnt：ICache 缺失次数
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_dcache_hit_cnt,  // ← dcache_hit_cnt：DCache 命中次数
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_dcache_miss_cnt, // ← dcache_miss_cnt：DCache 缺失次数
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_icache_hit_cnt,  // ← icache_hit_cnt：ICache 命中次数
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_icache_miss_cnt, // ← icache_miss_cnt：ICache 缺失次数
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_dcache_hit_cnt,  // ← dcache_hit_cnt：DCache 命中次数
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_dcache_miss_cnt, // ← dcache_miss_cnt：DCache 缺失次数
 
     // 异常现场（v9 新增 C4）：原来这 4 个口在 board_top 里是**悬空**的（板上看不到异常）。
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_mcause,    // ← IDU_mcause_out：异常/中断原因码（CSR mcause）
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_mepc,      // ← IDU_mepc_out：陷入时的返回 PC（CSR mepc）
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_mtval,     // ← IDU_mtval_out：出错指令编码/出错地址（CSR mtval）
-    (* mark_debug = "true", keep = "true" *) output  logic        debug_trap_take, // ← trap_take：本拍确认接收一次同步异常（单拍脉冲）
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_mcause,    // ← IDU_mcause_out：异常/中断原因码（CSR mcause）
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_mepc,      // ← IDU_mepc_out：陷入时的返回 PC（CSR mepc）
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_mtval,     // ← IDU_mtval_out：出错指令编码/出错地址（CSR mtval）
+    `SCOPE_CPU_DEBUG output  logic        debug_trap_take, // ← trap_take：本拍确认接收一次同步异常（单拍脉冲）
 
     // 重定向诊断三根线（v9 新增 B9）：把“请求 / 背压 / 结果”一起引出来。
     // ★ 不变量：debug_ready 就是下面 IFU_Inst0 的 `.ready(IDU_ready)` 那**同一根网**，
     //   不许换成别的信号，也不许取反/打拍。
     // ★ 不变量：三根必须能**同拍**对齐观察 —— 只看一根分不清"请求没发"还是"发了被门控
     //   吃掉"（dnpc_flag 只有一拍宽，被吃掉不会重发）。踩坑史见 §MYCPU-3
-    (* mark_debug = "true", keep = "true" *) output  logic        debug_dnpc_flag, // ← dnpc_flag：重定向的"请求"（1 bit）
-    (* mark_debug = "true", keep = "true" *) output  logic        debug_ready,     // ← IDU_ready = EXU_ready & ~IFU_stall：下游"背压"，与 IFU 的 .ready 是同一个网
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_ifu_pc,    // ← IFU_pc：重定向的"结果"（取指级 PC 本体，比 debug_wb_pc 早 3~4 拍）
+    `SCOPE_CPU_DEBUG output  logic        debug_dnpc_flag, // ← dnpc_flag：重定向的"请求"（1 bit）
+    `SCOPE_CPU_DEBUG output  logic        debug_ready,     // ← IDU_ready = EXU_ready & ~IFU_stall：下游"背压"，与 IFU 的 .ready 是同一个网
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_ifu_pc,    // ← IFU_pc：重定向的"结果"（取指级 PC 本体，比 debug_wb_pc 早 3~4 拍）
 
     // ★ v12（B）新增：把"停在哪"做成一根 32 位状态字 + 一根拍计数器。
     //   为什么挤成一根而不是各加一个探针：ILA 的 16 个探针宽度是**冻结的**
@@ -98,11 +105,11 @@ module myCPU (
     //   8~10 由 board_top 填：boot_busy / boot_ok / boot_err（见 board/board_top.sv）
     //   ★ 不变量：这根字的低 8 位**只由本模块驱动**，board_top 只能置 8~10 位，
     //     别在板级层再改写低位（两处都驱动同一个 bit 会综合出多驱动）。
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_status,
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_status,
     // ★ v12（B）：mcycle 的低 32 位。板上量"一条指令几拍"**唯一**的可信来源：
     //   ILA 每一拍都带这个数，任意两个采样点之间做差就是精确拍数，不用改被测程序。
     //   （mtime(0x7C0) 是 500kHz 墙钟，量不出拍数 —— 这正是补 Zicntr 的原因。）
-    (* mark_debug = "true", keep = "true" *) output  logic [31:0] debug_mcycle
+    `SCOPE_CPU_DEBUG output  logic [31:0] debug_mcycle
 
 );
 
@@ -1008,3 +1015,5 @@ assign debug_mcycle = IDU_mcycle_dbg;
   );
 
 endmodule
+
+`undef SCOPE_CPU_DEBUG

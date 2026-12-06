@@ -1,0 +1,15 @@
+---- 写列缓冲（800 列，min=max=100）----
+  当前 wr_bank=1 rd_bank=0
+[PASS] 写 bank 与读 bank 相反        = 1
+---- 渲染结果 ----
+  (y=100,x=400) Y = 235  期望 235(波形)
+  (y=201,x=401) Y = 16  期望  16(背景)
+  (y=200,x=400) Y = 70  期望  70(网格 x)
+  (y=250,x=401) Y = 70  期望  70(网格 y)
+[PASS] 波形行 y=100 亮                = 235
+[PASS] 相邻行是背景                 = 16
+[PASS] x=400 是网格线                 = 70
+[PASS] y=250 是网格线                 = 70
+[PASS] 波形压过网格                 = 235
+[SELFCHECK] status=PASS
+D:\��΢��ս��\FPGA\100302-ʵ������-ѧ��\output\scope_publish\sim\tb_scope_display.sv:138: $finish called at 33158530000 (1ps)

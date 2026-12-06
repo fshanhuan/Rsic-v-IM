@@ -1,0 +1,17 @@
+{
+  "before": {
+    "CHECK-3": 1,
+    "DPIP-1": 7,
+    "DPOP-1": 4,
+    "DPOP-2": 4,
+    "REQP-1839": 20,
+    "RTSTAT-10": 1
+  },
+  "after": {
+    "DPIP-1": 7,
+    "DPOP-1": 4,
+    "DPOP-2": 4
+  },
+  "before_count": 37,
+  "after_count": 15
+}

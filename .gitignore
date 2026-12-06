@@ -95,3 +95,18 @@ venv/
 !msim/logs/*.txt
 !teach/log/*.log
 !teach/log_baseline/*.log
+
+# Headless scope inputs and reviewed validation evidence.
+!project_src/
+project_src/*
+!project_src/board_top_rec.sv
+!project_src/boot_rec.hex
+!project_src/boot_rec_dram.hex
+!reports/scope_headless_20261206/**/*.log
+!reports/scope_headless_20261206/**/*.rpt
+!reports/scope_headless_20261206/**/*.json
+scope_vivado/
+artifacts/
+boot_output/
+checks/
+sw/build/

@@ -1,0 +1,2 @@
+NEGATIVE_CORRUPT_SAMPLE_DETECTED
+D:\fpga_scope_work\sim\tb_scope_system.sv:47: $finish called at 51060000 (1ps)

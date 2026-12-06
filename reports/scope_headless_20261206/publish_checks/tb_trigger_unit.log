@@ -1,0 +1,12 @@
+[PASS] T1 上升沿触发次数       = 1
+[PASS] T1 fired                       = 1
+[PASS] T2 下降沿触发次数       = 1
+[PASS] T3 任意边沿（holdoff 限制） = 1
+[PASS] T5 电平+holdoff 次数       = 3
+[PASS] T6 clear 后 fired=0           = 0
+[PASS] T6 clear 后计数=0           = 0
+[PASS] T7 禁用时不触发          = 0
+[PASS] T8 last_sample                 = 36864
+[PASS] T8 above                       = 1
+[SELFCHECK] status=PASS
+D:\��΢��ս��\FPGA\100302-ʵ������-ѧ��\output\scope_publish\sim\tb_trigger_unit.sv:139: $finish called at 2211000 (1ps)

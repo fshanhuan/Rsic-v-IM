@@ -7,7 +7,7 @@
 //   FPGA 上是 0）。删掉下面的 reset 分支，4 态仿真下 rf[0]（x0）恒为 x，任何以 x0 为源操作数
 //   的指令（连 NOP = addi x0,x0,0 都算）都会把 x 污染进 ALU→写回→整条数据通路；仿真侧靠
 //   tb_iverilog 预置 rf[0:31]=0 或 RTL 复位兜住，两条路都指向"仿真里 x0 == 0"。§REGFILE-1
-module RegisterFile #(ADDR_WIDTH = 32, DATA_WIDTH = 5) (
+module RegisterFile #(parameter ADDR_WIDTH = 5, parameter DATA_WIDTH = 32) (
     input                          clock,
     input      [DATA_WIDTH-1:0]    wdata,
     input      [ADDR_WIDTH-1:0]    waddr,

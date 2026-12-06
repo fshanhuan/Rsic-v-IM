@@ -32,8 +32,8 @@ module tb_xadc_sampler;
     logic [6:0]  daddr;
     logic        den, dwe;
     logic [15:0] di, do_;
-    initial begin drdy = 1'b0; do_ = 16'd0; end
     logic        drdy;
+    initial begin drdy = 1'b0; do_ = 16'd0; end
 
     logic        rd_en = 1'b0, clr_ovf = 1'b0;
     logic [15:0] rd_data;

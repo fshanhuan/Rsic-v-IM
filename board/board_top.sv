@@ -33,6 +33,8 @@
  *   上板待补（数码管 / UART / 消抖的具体建议）：见 syn/修复史_全量.md §BOARDTOP-2
  * =========================================================================== */
 module board_top #(
+    // Set only when btn_rst_n is already synchronous to sys_clk.
+    parameter RESET_INPUT_SYNC = 0,
     // IROM 字数（16384 字 = 64KB）★ v13 从 4096 扩上来（CoreMark .text 就 23KB）
     parameter IROM_WORDS = 16384,
     // DRAM 字数（32768 字 = 128KB）★ v13 从 16384 扩上来
@@ -208,7 +210,7 @@ module board_top #(
     logic alive_clr;
     logic irq_ps_clr;
 
-    reset_sync reset_sync_inst (
+    reset_sync #(.ASYNC_ASSERT(!RESET_INPUT_SYNC)) reset_sync_inst (
         .clk         (sys_clk),
         .rst_n_async (btn_rst_n),
         .rst_sync    (cpu_rst)

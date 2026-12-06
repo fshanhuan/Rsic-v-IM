@@ -1,0 +1,2 @@
+RESET_MODES_PASS
+D:\数微挑战课\FPGA\100302-实验资料-学生\output\scope_warning_optimization\sim\tb_reset_modes.sv:28: $finish called at 130000 (1ps)

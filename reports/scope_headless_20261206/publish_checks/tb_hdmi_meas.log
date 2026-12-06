@@ -1,0 +1,8 @@
+---- hdmi_meas 实测（第 3 帧之后）----
+[PASS] 一帧像素时钟         = 663168
+[PASS] 一帧行数               = 628
+[PASS] DE 像素数               = 480000
+[PASS] hsync 低时钟数         = 80384
+[PASS] vsync 低时钟数         = 4224
+[SELFCHECK] status=PASS
+D:\��΢��ս��\FPGA\100302-ʵ������-ѧ��\output\scope_publish\sim\tb_hdmi_meas.sv:108: $finish called at 49025012500 (1ps)

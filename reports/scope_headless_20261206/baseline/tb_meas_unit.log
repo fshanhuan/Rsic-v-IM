@@ -1,0 +1,12 @@
+[PASS] 窗口1 win_cnt        = 0x0000000000000001
+[PASS] 窗口1 min            = 0x0000000000001000
+[PASS] 窗口1 max            = 0x0000000000003000
+[PASS] 窗口1 Vpp            = 0x0000000000002000
+[PASS] 窗口1 mean           = 0x0000000000002000
+[PASS] 窗口2 win_cnt        = 0x0000000000000002
+[PASS] 窗口2 min            = 0x0000000000000800
+[PASS] 窗口2 max            = 0x0000000000000800
+[PASS] 窗口2 Vpp            = 0x0000000000000000
+[PASS] 窗口2 mean           = 0x0000000000000800
+[SELFCHECK] status=PASS
+D:\fpga_scope_work\sim\tb_meas_unit.sv:89: $finish called at 82071000 (1ps)

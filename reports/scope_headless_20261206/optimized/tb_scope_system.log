@@ -1,0 +1,6 @@
+FRAME_COMMIT count=         0 samples=        800 pops=        800 fifo=   0 pc=000001b8
+FRAME_COMMIT count=         1 samples=       1600 pops=       1600 fifo=   0 pc=000001b8
+STATS min=4000 max=c000 mean=8000 trigger=         6
+VIDEO clk=    663168 lines=  628 active=    480000 hslow=     80384 vslow=      4224
+SCOPE_SYSTEM_PASS led=1f committed_columns=       1600 popped_samples=       1600
+D:\fpga_scope_opt\sim\tb_scope_system.sv:67: $finish called at 82898060000 (1ps)

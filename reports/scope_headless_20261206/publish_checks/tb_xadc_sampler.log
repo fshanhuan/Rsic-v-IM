@@ -1,0 +1,19 @@
+---- 交替顺序 ----
+  前 6 次 DRP 地址: 16 1b 16 1b 16 1b
+[PASS] 第1次采样 ch0                    = 22
+[PASS] 第2次采样 ch1                    = 27
+[PASS] 第3次采样 ch0                    = 22
+[PASS] 第4次采样 ch1                    = 27
+---- FIFO ----
+[PASS] FIFO 已满                          = 1
+[PASS] level == 16                          = 16
+[PASS] 样本计数 >= 16                   = 1
+  读 4 次后 level: 16 -> 12
+[PASS] 读 4 个后 level                   = 12
+[PASS] 溢出标志置起                   = 1
+[PASS] 清溢出后为 0                    = 0
+---- 看门狗：DRP 不回应 ----
+  drdy 静音后 den 脉冲数 = 33
+[PASS] 看门狗能自己走出等待态
+[SELFCHECK] status=PASS
+D:\��΢��ս��\FPGA\100302-ʵ������-ѧ��\output\scope_publish\sim\tb_xadc_sampler.sv:185: $finish called at 66670000 (1ps)

@@ -22,28 +22,26 @@
  * 上板连线：.clk(sys_clk，与 CPU 同源) / .rst_n_async(btn_rst_n，低有效) /
  *   .rst_sync(cpu_rst → myCPU.cpu_rst)。
  * =========================================================================== */
-module reset_sync (
-    input  logic clk,
-    input  logic rst_n_async,
+// ASYNC_ASSERT=0 is permitted only when the caller already supplies a
+// clock-domain synchronous reset. The default preserves legacy board behavior.
+module reset_sync #(parameter ASYNC_ASSERT=1)(
+    input logic clk,
+    input logic rst_n_async,
     output logic rst_sync
 );
-
-    // 两级同步寄存器：异步置位、同步释放。（(* async_reg *) 提示工具把这两级放近、
-    //   别合并/优化掉 —— 它们是抗亚稳态链，不是普通打拍。）
-    (* async_reg = "true" *) logic sync_ff1;
-    (* async_reg = "true" *) logic sync_ff2;
-
-    always_ff @(posedge clk or negedge rst_n_async) begin
-        if (!rst_n_async) begin
-            sync_ff1 <= 1'b0;
-            sync_ff2 <= 1'b0;
-        end else begin
-            sync_ff1 <= 1'b1;
-            sync_ff2 <= sync_ff1;
+    (* ASYNC_REG="TRUE" *) logic sync_ff1=1'b0;
+    (* ASYNC_REG="TRUE" *) logic sync_ff2=1'b0;
+    generate if(ASYNC_ASSERT) begin:g_async
+        always_ff @(posedge clk or negedge rst_n_async) begin
+            if(!rst_n_async) begin sync_ff1<=0;sync_ff2<=0;end
+            else begin sync_ff1<=1;sync_ff2<=sync_ff1;end
         end
-    end
-
-    // ★ 不变量：输出取反 —— 内部 0 表示"复位有效"，对外的高有效 rst_sync=1 才是在复位。
-    assign rst_sync = ~sync_ff2;
-
+    end else begin:g_sync
+        // Both assertion and release are timed by the active clock edge.
+        always_ff @(posedge clk) begin
+            sync_ff1<=rst_n_async;
+            sync_ff2<=sync_ff1;
+        end
+    end endgenerate
+    assign rst_sync=~sync_ff2;
 endmodule

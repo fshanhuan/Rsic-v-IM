@@ -1,0 +1,218 @@
+[
+  {
+    "path": "rtl/add.sv",
+    "sha256": "232850216a58fb1a6e98af046305672b03c6088c4c9c282e91ea37673eeb2bd5"
+  },
+  {
+    "path": "rtl/ALU.sv",
+    "sha256": "51201d1dd18bc3c1ec1a8b382c00af4242498be199a666569e2caf32b0261305"
+  },
+  {
+    "path": "rtl/Branch_Predictor.sv",
+    "sha256": "aaf12eb1c74938d57a94da3024cdd1b497049ceb775e55fbe7c1572d37c1c047"
+  },
+  {
+    "path": "rtl/clint.sv",
+    "sha256": "17b1a7f6b8e344e2a898e4825c7a0c637fb4f4d818db51939ca038a86a2d9038"
+  },
+  {
+    "path": "rtl/Control.sv",
+    "sha256": "dee5735bdfd1107c4f4568c4e66b44d9e5a9fb7265678ae14dad29748c0dbcd2"
+  },
+  {
+    "path": "rtl/CSR.sv",
+    "sha256": "1fa0fb0d2f2dd5781c4d7881b9e7b7a7e2230ee3341641c3536536a9ab6fd6af"
+  },
+  {
+    "path": "rtl/Data_hazard.sv",
+    "sha256": "2a8265df2970a01702380cc6ec42cb710de310913d06bdb353ddaa0a237c6007"
+  },
+  {
+    "path": "rtl/DCache.sv",
+    "sha256": "a0e908a10c7036cd7d0cb1a947ab203e6cea8c06541d54ab93869fd6c2037488"
+  },
+  {
+    "path": "rtl/EXU.sv",
+    "sha256": "a1e8e531121317fdee0c69f96555f6454148aca8dc80437ce81fcabaaeaf1a9c"
+  },
+  {
+    "path": "rtl/ICache.sv",
+    "sha256": "6f692aa061915d75d5a7b51da245a0f3428015c27988f94163d1ad99e7358923"
+  },
+  {
+    "path": "rtl/IDU.sv",
+    "sha256": "b27a1901833dae5e1980000bd1bc68933c08858e806dbb7e51abf90fc14ff5cc"
+  },
+  {
+    "path": "rtl/IFU.sv",
+    "sha256": "f4381cea814dca9120d67babeec76fd73b9831491f62c4295157c65442df86ee"
+  },
+  {
+    "path": "rtl/LSU.sv",
+    "sha256": "dac1a51f7f41bea57ddbc8a8cdb6a4aa336132f04d691ed0b5a3cc64b2cc9cda"
+  },
+  {
+    "path": "rtl/MDU_pipelined.sv",
+    "sha256": "005756a5666b48e4369015c095b9c36fd7fa05336f9111cac2df55a843343ef4"
+  },
+  {
+    "path": "rtl/MDU.sv",
+    "sha256": "a182424a960e50e3e907ca84d8f6060e9fd8a9f06a8ca5256b0148d464a12f8b"
+  },
+  {
+    "path": "rtl/myCPU.sv",
+    "sha256": "0ea35fc3b161b3bb9e835a4a1bdf910a910eb4c6151a972087e6c707e16eba5a"
+  },
+  {
+    "path": "rtl/para.sv",
+    "sha256": "583b6cdc642d01e9ab64fb80fa79e8711f7cf8e42608b90b82f5ed95042afdfe"
+  },
+  {
+    "path": "rtl/plic_lite.sv",
+    "sha256": "ecc2dbb99b5646f96fbf655937d7632a77df1e0681f784d713512137f27d525d"
+  },
+  {
+    "path": "rtl/Reg_Stack.sv",
+    "sha256": "8f7647aeb7ca348d4a49c055729a06466dd0595f07cee9264bded150102368b3"
+  },
+  {
+    "path": "rtl/Reg.sv",
+    "sha256": "09df557812c32b9a4f4ab3ce3fa50116ed991a4c80d852207c7bc884a23251d7"
+  },
+  {
+    "path": "rtl/RegisterFile.sv",
+    "sha256": "c859fd9ccf7b4f2cfa5af667d73fbd32bfacc05f3b9c3bcd283adf949be332ec"
+  },
+  {
+    "path": "rtl/sext.sv",
+    "sha256": "0f6fbcefe4831846beac2d0dc2b3db8838ff67e47a0f88a39f195ada984602ce"
+  },
+  {
+    "path": "rtl/soc_map.sv",
+    "sha256": "412c1e948adb42c9344fa4f2ee93c1ec68dafa730e522916adc3d5366a80027d"
+  },
+  {
+    "path": "rtl/WBU.sv",
+    "sha256": "2a405294079d14a34ccc9e6f40596cd1bd8a3fd57341e8b06d04955087293aa1"
+  },
+  {
+    "path": "board/board_top.sv",
+    "sha256": "136193dbba4f022b40b899a9871148950dbbe7db486df44c315c635ac54af609"
+  },
+  {
+    "path": "board/reset_sync.sv",
+    "sha256": "3b24d5cb368ef49a71c1edf5b4a6bc269974c2a0337f1e22ba72a7081fd464fb"
+  },
+  {
+    "path": "board/sync_mem_dp.sv",
+    "sha256": "afc271e842b8af4a0293ade5f25876cfaca2c9476bb4001ca167597aac83ee8b"
+  },
+  {
+    "path": "board/soc_bus.sv",
+    "sha256": "aab1209873d4e7351146e861bf73d0126244193163e9a4e5d2994c310db3a15c"
+  },
+  {
+    "path": "board/uart_rx.sv",
+    "sha256": "546eeae53174bd214c42d2144f25952573b88233fe4162dd7024c18c08f8d6fe"
+  },
+  {
+    "path": "board/uart_tx.sv",
+    "sha256": "8b81ecbfa218efb9c0d53cc581fda61a8d893be3a35522ed07aa0eb3c4c410c9"
+  },
+  {
+    "path": "board/boot_loader.sv",
+    "sha256": "07ab49b77464f48b2cedcc52cc696fd10761236a36611e03afef93b88d190e7c"
+  },
+  {
+    "path": "board/axil_slave.sv",
+    "sha256": "f28b2c3269361e92c33407e96d0cf46163531699f11ad1f62df5d73d757d6a76"
+  },
+  {
+    "path": "board/dram_shared.sv",
+    "sha256": "e19160c9eb288da5752bdd13a5f9d7ee9dfa0ea33c94bd32df4ee9c3c2f3b031"
+  },
+  {
+    "path": "board/ps_ctrl.sv",
+    "sha256": "acb0dd7a0a33b2637f03efcc9f2347dbe05b4ea5789655a9c726f66aae92ee45"
+  },
+  {
+    "path": "board/rec_mmio.sv",
+    "sha256": "836889a76c2b0f7816d88cd6d8aa36323553ae5bfd1ee2f6f4f5d6cb672a6e8e"
+  },
+  {
+    "path": "board/i2c_mmio.sv",
+    "sha256": "3af65b4ead93f5954eff3ca8a81ed98f3ec1786066db73d40ca0934023ba32da"
+  },
+  {
+    "path": "board/i2c_master.sv",
+    "sha256": "8863c193afaddc9af781c0582a85ff60bb23bd24a9cd55760b1c2f20b44b4155"
+  },
+  {
+    "path": "board/xadc_sampler.sv",
+    "sha256": "96dd980b1c8b8d58a14519243279deb7d5a1d187bef091e94b737edc8070e118"
+  },
+  {
+    "path": "board/meas_unit.sv",
+    "sha256": "392998e885a6d6a2eaecaf76bf8ff8acee63fdf4548b59146801ec8f08c95af4"
+  },
+  {
+    "path": "board/trigger_unit.sv",
+    "sha256": "d95872707ff745685ffe809bdccdb2414ac6dc10ab2bf9cfe1cba07012b68e1d"
+  },
+  {
+    "path": "board/scope_display.sv",
+    "sha256": "440fa4e87dd0b0e5d07c513c31eceaccaafcc320c1692dc11eba0d27eb5d3923"
+  },
+  {
+    "path": "board/hdmi_timing.sv",
+    "sha256": "8976e378b6982ca3f45929cbc35e6ae60772b61a3f883f32936dca2f451402d2"
+  },
+  {
+    "path": "board/hdmi_meas.sv",
+    "sha256": "40cefa18509608e8af3cc24748683d1045d8cdfbcaa2dce607a58051fc48b9c6"
+  },
+  {
+    "path": "board/async_fifo.sv",
+    "sha256": "5b76fa9cadef573b1f4013dcbef112dcd4533736752dd6faed23510bfb4337af"
+  },
+  {
+    "path": "board/font5x7.sv",
+    "sha256": "8acac36d0363bce72ffa24790fc1427076ea8386d3c8a76e60873439e195a7c2"
+  },
+  {
+    "path": "board/sync_mem.sv",
+    "sha256": "2d35f97f2877733db2c50b6c21c2ebc81ef86a4796f2269fa438f9b8cfcd644b"
+  },
+  {
+    "path": "board/recorder_core.sv",
+    "sha256": "13e96c7bd0ed7e0c5d8921537683c1d7f86b7fd18049b73c593c26eb329c25d4"
+  },
+  {
+    "path": "project_src/board_top_rec.sv",
+    "sha256": "8ebcfb8abd13e45640a573ce46746e26f8212cba901955d71f2066aa8d0a5502"
+  },
+  {
+    "path": "project_src/boot_rec.hex",
+    "sha256": "259eb826068b558d87fe7f0b914c79bfa90cd213b9647e4007855e7e209cffbe"
+  },
+  {
+    "path": "project_src/boot_rec_dram.hex",
+    "sha256": "de62cb8ba925453f7d3e9d2bb9cea50e9e9de4e51d703aa6b63fb7dbfadfe78a"
+  },
+  {
+    "path": "build_project_rec.tcl",
+    "sha256": "18436321ec3f4b4cd691afe65e43c0cfd15049e3e207385add84851f25ea62ec"
+  },
+  {
+    "path": "v9_board_rec.xdc",
+    "sha256": "99b03bdb6e04add8ded96d826400574f4ddb38e654d2eafc90a06620a1c0ed8e"
+  },
+  {
+    "path": "scope_selftest.c",
+    "sha256": "7f6abbe44d87ab0b0e1db9a329024df101229b04db851997bd616ccd66f44bf2"
+  },
+  {
+    "path": "sim/tb_scope_system.sv",
+    "sha256": "90a20ada393fc529b8ad84f929a232b6d7b3de4f6ac9ff297098a0fcbc7703de"
+  }
+]

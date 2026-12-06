@@ -180,7 +180,7 @@ module Reg_Stack (
 
     // RegisterFile 子块：#(5,32) 按位置对应 (ADDR_WIDTH, DATA_WIDTH) → 5 位地址选 32 个 32 位寄存器
     //   （注意那边两个默认值是反的，别照默认值理解位宽）；waddr=rd、wen=R_wen、wdata 已钳过零。
-    RegisterFile #(5, 32) Reg_inst (
+    RegisterFile #(.ADDR_WIDTH(5), .DATA_WIDTH(32)) Reg_inst (
         .clock    (clock),
         .wdata    (wdata),
         .waddr    (rd),
