@@ -373,6 +373,9 @@ module board_top_ps_rec #(
     logic        adc_fifo_wr;
     logic [15:0] adc_fifo_wdata;
     logic        deep_arm, deep_force, deep_abort;
+    /* ★ core_v13（2026-12-07）：idx65.bit3 = 预触发放行电平（rec_mmio → 采样器）。
+     * 一根线直连，中间没有任何加工：写寄存器 = 下一拍写闸门就放行（或关掉）。 */
+    logic        deep_trigopen;
     logic [16:0] deep_pre, deep_post, deep_rd_addr;
     logic        deep_rd_en;
     logic [15:0] deep_rd_data;
@@ -634,6 +637,8 @@ module board_top_ps_rec #(
         .deep_arm      (deep_arm),
         .deep_force    (deep_force),
         .deep_abort    (deep_abort),
+        /* ★ core_v13（2026-12-07）：idx65.bit3 预触发放行 → 采样器 trig_open */
+        .deep_trigopen (deep_trigopen),
         .deep_pre      (deep_pre),
         .deep_post     (deep_post),
         .deep_rd_addr  (deep_rd_addr),
@@ -681,7 +686,12 @@ module board_top_ps_rec #(
         .BLK_EN (1'b1),
         /* ★ v3.0（2026-11-30）：DRP 配置写通道。这是"运行时把 single-channel IP
          *   改成 {AD11,AD10,AD2} 连续序列"的唯一入口（见 xadc_sampler 文件头）。 */
-        .CFG_EN (1'b1)
+        .CFG_EN (1'b1),
+        /* ★ core_v13（2026-12-07）：预触发放行（idx65.bit3 → trig_open）。
+         *   参数置 1 才启用；老 TB 不传这个参数（默认 0）行为逐拍不变。
+         *   它只把 `trig_open` 并进写闸门，**不动** trigger_unit.enable（见下面
+         *   §3d 的说明与 board/xadc_sampler.sv 文件头）。 */
+        .TRIG_OPEN_EN (1'b1)
     ) u_adc (
         .clk (fclk), .rst (rst),
         /* ★★ 2026-11-19 23:20 修：**`.en` 这一根被漏掉了**。
@@ -724,6 +734,12 @@ module board_top_ps_rec #(
         /* v1 触发闸门：TRIG_CTL.en / trigger_unit.fired */
         .trig_en   (trig_en),
         .trig_fired(trig_fired),
+        /* ★ core_v13（2026-12-07）：预触发放行（idx65.bit3）。
+         *   老条 `trig_en` 一位同时管"要不要判触发"和"要不要往 FIFO 写"，
+         *   于是 TRG 1 之后、触发之前一个样本都不进 FIFO ⇒ 深存储的环里没有
+         *   触发前的真实历史（deep_mem.wr_en 就是 fifo_wr）。这一根把两件事
+         *   解耦：写闸门多一个 `|| trig_open`，而 trigger_unit.enable 一位都没动。 */
+        .trig_open (deep_trigopen),
         /* ★★ core_e1 修（2026-11-29，综合日志抓到的**真 bug**）：
          *   core_d1 的这颗例化**漏了 `.blk(adc_blk)` 这一根**（Vivado 只在
          *   synth 里报 `[Synth 8-7071] port 'blk' is unconnected`，不报错 ⇒
@@ -763,6 +779,29 @@ module board_top_ps_rec #(
      * ★ wr_en 接的是 `do_wr`（含 run / 触发闸门 / 块门控 / !full）⇒ **FIFO 满时
      *   深存储也停**。要连续录满 131072 点，PS 必须同时排空 FIFO（或用 RATE_DIV），
      *   否则深存储跟着 FIFO 一起停在 1024 点。见 docs/寄存器表_v1.md §12.4。
+     *
+     * ★★ core_v13（2026-12-07）：**预触发历史的前提 —— 写闸门必须放行**。
+     *   `trig_en` 一位原来同时管两件事：
+     *     ① trigger_unit 的 `enable = trig_en & adc_run`（要不要判触发）；
+     *     ② 采样器的写闸门 `!trig_en || trig_fired`（要不要往 FIFO 写）。
+     *   ⇒ `TRG 1` 之后、触发之前写闸门是关的，一个样本都不进 FIFO；而
+     *     `deep_mem.wr_en` 接的就是这里的 `fifo_wr` ⇒ 环里根本没有触发前的
+     *     真实样本。所谓"真触发"只能靠软件 `idx65.bit1` force 伪造，
+     *     这就是 A1 记录的那件事（`docs/交接_v1.3.1_与_AB计划.md` §2 A1）。
+     *   修法不是删掉闸门（会改掉 tb_trig_gate 钉住的"跨阈前零写入"，
+     *   也破坏固件 `PRE n` 等触发的语义），而是**解耦**：
+     *     · 新增 idx65.bit3 `deep_trigopen`（电平）→ 采样器 `trig_open`；
+     *     · 写闸门变成 `!trig_en || trig_fired || trig_open`；
+     *     · `trigger_unit.enable` **一个字节都没动**（仍然只有 `trig_en & run`）。
+     *   ⇒ "触发判定开着"和"FIFO 照写"第一次能同时成立：先攒 pre 个真实样本，
+     *     arm 之后在**同一路 adc_last** 上产生跨阈上升沿，深存储冻在
+     *     触发点的 wptr 上，记录区里触发前后都是真波形。
+     *   ★ 兼容：`TRIG_OPEN_EN=0`（参数默认）⇒ 采样器里 `trig_open_e` 恒 0 ⇒
+     *     不接这根线的 13 套老 TB 逐拍不变；本板级显式置 1。
+     *   ★ 代价（写清）：`trig_open=1` 期间 FIFO 一直在进样本 ⇒ 固件必须**持续
+     *     排空**（老规矩不变，见 §12.4）；不过排空本来就必须做（否则 1024 点后
+     *     深存储跟着停写）。反过来，不需要预触发历史的路径（`CAP`/`MEAS`）
+     *     不要写 bit3 就行，老语义原样保留。
      *
      * ★★ J1（2026-12-02）：读口从"PS 独占"变成**两主**（CPU 经 rv_deep 的
      *   idx16、PS 经 rec_mmio 的 idx68），按下面的 mux 合并，**CPU 优先**：

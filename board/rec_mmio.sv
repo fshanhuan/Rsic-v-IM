@@ -47,6 +47,12 @@
  * ★ 2026-12-01（W4）：新增 **idx65..70 深存储**（0x104..0x118）的寄存器面：
  *   65 DEEP_CTL   W bit0=arm(写 1 产生一拍 arm 脉冲) bit1=force trig(单拍)
  *                    bit2=abort/clear(单拍)；R = {done, armed, cfg_err}
+ *                    ★ core_v13（2026-12-07）加 **bit3 = 预触发放行（电平）**：
+ *                      1 = 等触发期间 FIFO 照写（深存储因此真的有 pre 历史）；
+ *                      0 = 老行为（触发前一个样本都不进 FIFO）。
+ *                      每次写 idx65 都按整字更新 ⇒ 只带 bit2 的 ABORT 天然清它。
+ *                      板级 → xadc_sampler.trig_open（TRIG_OPEN_EN=1），
+ *                      **只放行写闸门、不动 trigger_unit.enable**。
  *   66 DEEP_PRE   RW [16:0] 预触发点数，复位 0
  *   67 DEEP_POST  RW [16:0] 触发后点数，复位 1024（= 一帧）
  *   68 DEEP_ADDR  RW [16:0] 回读偏移；**写它的同拍**把 mem[addr] 打进读寄存器
@@ -86,6 +92,18 @@
  *     "J2 的偏离"一节。
  *   ★ 软核到不了这 7 个号（6 位索引 ⇒ 最大 63）⇒ 它们和 64..71 一样是 PS 专页，
  *     这正是 docs/决策_J2_BODE.md §7.3 的架构判断（CPU 不参与）。
+ *
+ * ★★ core_v13（2026-12-07）：第二页再往上加号（`79/80` 留给 RV 邮箱，`81` 是能力字）：
+ *     81 RTL_CAPS   RO  能力位图（**只读常量**，写无效）：bit0 预触发放行 /
+ *                       bit1 RV_TASK 邮箱 / bit2 IROM 释放确定化 / bit3 软核读口扩展 /
+ *                       bit[15:8] = core 序号 13。位定义与**为什么必须有它**见下面
+ *                       RTL_CAPS localparam 的注释（一句话：老位流对未译码 idx 是
+ *                       "写静默丢弃"，固件不先探能力就会拿到一帧看起来正常、
+ *                       其实预触发区是垃圾的数据）。
+ *     79/80 不在本模块译码：`RV_TASK`/`RV_ACK` 属于软核桥（`board/rv_bridge.sv`），
+ *       因为那里才有 PS 写口与软核读/写口，本模块**没有**"PS 正在读"之外的第二视图。
+ *       本模块的 rdata 是纯 OR（`rd_adc | rd_sys | rv_rdata`），所以那两号由 rv_bridge
+ *       的读 mux 贡献，不需要在这里再译一次（重复译码会变成两处判断）。
  *
  * ★ 2026-11-29：idx47..50 从"仅占号"变成**真有 RTL**（v1 采集引擎的寄存器面）：
  *   47/48/49 是纯配置影子（这里存，采样器用）；50 是命令/状态（单拍动作）；
@@ -233,6 +251,14 @@ module rec_mmio (
     output logic        deep_arm,       // idx65.bit0：一拍 arm 脉冲
     output logic        deep_force,     // idx65.bit1：一拍强制触发脉冲
     output logic        deep_abort,     // idx65.bit2：一拍 abort/clear 脉冲
+    /* ★ core_v13（2026-12-07）：idx65.bit3 = **预触发放行电平**（deep_trigopen）。
+     * 它是**电平**而不是单拍脉冲：深存储要在整段"等触发"期间保持 FIFO 照写。
+     * 板级把它接到 xadc_sampler.trig_open（TRIG_OPEN_EN=1），只放行写闸门、
+     * 不动 trigger_unit.enable —— 语义见 board/xadc_sampler.sv 文件头
+     * 「core_v13 预触发放行」。
+     * ★ 它跟着 idx65 的**整字**一起更新（每次写 idx65 都写 `wdata[3]`）⇒
+     *   `DEEP_CTL.ABORT`（只带 bit2 的写）天然把它清 0，不需要额外的清逻辑。 */
+    output logic        deep_trigopen,
     output logic [16:0] deep_pre,       // idx66 DEEP_PRE：预触发点数
     output logic [16:0] deep_post,      // idx67 DEEP_POST：触发后点数（复位 1024）
     output logic [16:0] deep_rd_addr,   // idx68 DEEP_ADDR：回读偏移（写它的同拍有效）
@@ -346,6 +372,29 @@ module rec_mmio (
     localparam logic [7:0]  V1_XDC_VER   = 8'd1;              // SPEC: xdc=v1
     localparam logic [31:0] V1_MAGIC     = 32'h5343_4F50;
     localparam logic [31:0] V1_VER_WORD  = {V1_FW_MAJOR, V1_FW_MINOR, V1_BIT_BUILD, V1_XDC_VER};
+
+    /* ---------------------- idx81 RTL_CAPS（core_v13，2026-12-07 新增）---------------------
+     * 一句话：**固件用来探测"这颗位流有没有这个能力"的唯一手段**。
+     * 为什么必须有它（不是可选的）：老位流对未译码的 idx 是"写静默丢弃、读回 0"。
+     *   若固件在旧位流上写 idx65.bit3（预触发放行）而不先探能力，硬件会**静默忽略**
+     *   那一笔，然后照常回一帧"预触发区是环里残留的垃圾/短帧"的数据 —— 这是
+     *   本项目最怕的**静默错帧**（结果看起来完全正常，判据全过、数据是错的）。
+     *   有了 idx81，固件可以先探 bit0 再决定是否走真触发路径，走不了就退回 force。
+     * 位定义（**每一位都是恒定的常量，不是任何寄存器的回读**）：
+     *   bit0 = 深存储预触发放行（idx65.bit3 / trig_open）支持      —— core_v13 T1
+     *   bit1 = RV_TASK/RV_ACK 邮箱（idx79/80）支持                 —— core_v13 T2
+     *   bit2 = IROM 在 HOLD 释放瞬间的读数据已确定化（R14）          —— core_v13 T3
+     *   bit3 = 软核读口扩展（idx≥64 只读白名单）支持                 —— core_v13 T4
+     *   bit[7:4] = 0（保留）
+     *   bit[15:8] = core 序号 = 13（core_v13）
+     *   bit[31:16] = 0（保留；将来若扩就往上加，0x4654_xxxx 留给 RV 发布寄存器）
+     *   ★ 本提交（T1）只有 bit0 置 1 ⇒ 读回 0x0000_0D01；T2/T3/T4 各自把自己
+     *     的那一位置 1（0x0D03 / 0x0D07 / 0x0D0F）。
+     * ★ 为什么 bit0 必须是常量 1 而不是 `deep_trigopen_r` 的回读：能力是"这颗位流
+     *   有没有这段电路"，不是"现在这个位开没开"。回读电平会让固件在"PS 刚写
+     *   ABORT 把电平清 0"之后误判成"位流没有这个能力"，直接退回 force。
+     * ------------------------------------------------------------------------------ */
+    localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd13, 4'h0, 4'b0001};   // = 0x0000_0D01（T1）
 
     /* ------------------------------ S2：DAC / XADC ------------------------------
      * ★ 读 ADC_DATA 只是"窥视队头"，不会弹出 —— 和其它只读寄存器一致。
@@ -520,6 +569,9 @@ module rec_mmio (
      *   arm/force/abort 是**一拍脉冲**（见端口注释），不在这里常驻。 */
     logic [16:0] deep_pre_r, deep_post_r, deep_addr_r;
     logic        deep_arm_r, deep_force_r, deep_abort_r;
+    /* ★ core_v13（2026-12-07）：idx65.bit3 预触发放行电平（见端口注释）。
+     * 复位 0 = 与"没有这个功能"逐拍一致（老固件从不写 bit3）。 */
+    logic        deep_trigopen_r;
     /* ★ W5A（2026-12-01）：idx71 ETS_PHASE 的影子（32 位全宽，复位 0）。
      * 没有钳位：相位偏置本来就是个"模 2^32"的圆，任何值都合法（`0xFFFF_FFFF` 就是
      * -1 LSB 相位），钳位只会把 ETS 的等间隔网格搞乱。 */
@@ -540,6 +592,7 @@ module rec_mmio (
             deep_arm_r   <= 1'b0;
             deep_force_r <= 1'b0;
             deep_abort_r <= 1'b0;
+            deep_trigopen_r <= 1'b0;     // core_v13：预触发放行复位 0（老行为）
             ets_phase_r  <= 32'd0;       // W5A：复位 0 ⇒ 相位偏置 0（与改前逐点相同）
             gctl_run_r   <= 1'b1;        // 自由采样上电（见上面 §GCTL 的取舍说明）
             gctl_armed_r <= 1'b0;
@@ -621,6 +674,10 @@ module rec_mmio (
                         deep_arm_r   <= wdata[0];
                         deep_force_r <= wdata[1];
                         deep_abort_r <= wdata[2];
+                        /* ★ core_v13（2026-12-07）：bit3 = 预触发放行（**电平**）。
+                         * 每次写 idx65 都跟着整字更新 ⇒ 只带 bit2 的 ABORT 写
+                         * 天然把它清 0（固件不需要额外写一条清位）。 */
+                        deep_trigopen_r <= wdata[3];
                     end
                     7'd66: deep_pre_r  <= wdata[16:0];
                     7'd67: deep_post_r <= wdata[16:0];
@@ -658,6 +715,7 @@ module rec_mmio (
     assign deep_arm     = deep_arm_r;
     assign deep_force   = deep_force_r;
     assign deep_abort   = deep_abort_r;
+    assign deep_trigopen = deep_trigopen_r;   // core_v13：idx65.bit3 → 采样器 trig_open
     assign deep_rd_en   = we && (idx == 7'd68);
     assign deep_rd_addr = deep_rd_en ? wdata[16:0] : deep_addr_r;
 
@@ -990,6 +1048,10 @@ module rec_mmio (
                              bode_stall_err, bode_pop_err, bode_cfg_err,
                              bode_done, bode_busy};
             7'd78: rd_adc = {16'b0, bode_vpp};
+            /* ★ core_v13（2026-12-07）idx81 RTL_CAPS：**只读常量**（写无效，
+             * 由本 case 之外的写口"没人译码"天然保证：写 idx81 落在 default 上）。
+             * 位定义见文件头前面的 RTL_CAPS localparam。 */
+            7'd81: rd_adc = RTL_CAPS;
             /* idx54 FRAME_ST（v1 新增只读状态，占"留号未用"的 54）：
              *   [31:16] frame_cnt   已完成帧数
              *   [15]    frame_lat   帧边界粘滞位（GCTL.RESET 清）

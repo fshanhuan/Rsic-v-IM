@@ -76,6 +76,24 @@
  *      悬空的 z 污染写闸门。
  *   ── 抽取相位 `rate_ph` 在闸门关着时**不推**：触发前的转换结果既不进 FIFO 也不
  *      吃掉抽取相位，触发后的第一个入选点仍按 R 的节拍来（与 RUN=0 的取舍一致）。
+ * ★★ core_v13（2026-12-07）：**core_v13 预触发放行**（`TRIG_OPEN_EN=1`，板级传 1）
+ *   —— 修的是"深存储的预触发历史在物理上不存在"。
+ *   ── 病根：上面那条闸门让 `trig_en` 一位同时管两件事：① trigger_unit 的
+ *      `enable = trig_en & adc_run`（要不要判触发）② 写闸门（要不要往 FIFO 写）。
+ *      `TRG 1` 之后、触发之前写闸门是关的 ⇒ 一个样本都不进 FIFO；而
+ *      `deep_mem.wr_en` 接的就是这里的 `fifo_wr` ⇒ 深存储的环里**没有**触发前的
+ *      真实样本，所谓"真触发"只能靠软件 force 伪造。
+ *   ── 改法：加一根**只放行写闸门**的 `trig_open`（板级 = idx65.bit3）：
+ *          trig_ok = !trig_en || trig_fired || trig_open
+ *      `trigger_unit.enable` **一个字节都没动**（仍然只有 `trig_en & run`）⇒
+ *      "触发判定开着"和"FIFO 照写"第一次能同时成立，预触发历史就是真的。
+ *   ── 为什么不直接把 `trig_en` 从写闸门里删掉：那会改掉老 TB 逐拍语义
+ *      （tb_trig_gate T2 就钉着"跨阈前零写入"），而且固件 `PRE n` 等触发那套
+ *      依赖"触发前不写 FIFO"。所以按本仓库的既有写法用**参数默认值挡掉**：
+ *      `TRIG_OPEN_EN=0`（默认）⇒ `trig_open_e` 恒 0 ⇒ 与改前**逐拍一致**；
+ *      板级显式 `.TRIG_OPEN_EN(1'b1)` 才启用。
+ *   ── `trig_open` 悬空（z）时 case-equality 吃掉 ⇒ 当 0 处理（写闸门保持关），
+ *      不会把 z 传进 `do_wr`/`rate_ph`。
  * ★ `ACQ_EN=0`（默认）**完全保持 2026-11-28 之前的旧行为**：每个转换结果都写 FIFO。
  *   为什么留这个开关：`sim/tb_xadc_sampler.sv` / `sim/tb_recorder.sv` 不传新参数，
  *   它们验证的是"轮询/通道交替/FIFO 满与溢出"本身，不该被 v1 的抽取语义改红。
@@ -173,6 +191,11 @@ module xadc_sampler #(
     parameter int FIFO_AW = 10,         // 1024 深 × 16 位 = 2 KB
     parameter bit ACQ_EN  = 1'b0,       // 0 = 旧行为（兼容老 TB）；1 = v1 采集引擎
     parameter bit TRIG_GATE = 1'b0,     // 0 = 写闸门只有 RUN（兼容老 TB）；1 = 再与触发
+    /* ★ core_v13（2026-12-07）：预触发放行位。0 = 老行为（逐拍不变），
+     *   1 = 把 `trig_open` 并进写闸门（见下面「core_v13 预触发放行」）。
+     *   默认 0 与 TRIG_GATE / BLK_EN / CFG_EN / ACQ_EN 完全同一套套路：
+     *   不接这根线的 13 套老 TB 行为逐拍不变。 */
+    parameter bit TRIG_OPEN_EN = 1'b0,  // 0 = 忽略 trig_open（兼容老 TB）；1 = 预触发历史照写
     parameter bit BLK_EN    = 1'b0,     // 0 = 忽略 blk（兼容老 TB）；1 = v2 块门控生效
     parameter bit CFG_EN    = 1'b0      // 0 = 忽略 cfg_*（兼容老 TB）；1 = v3 DRP 写通道
 ) (
@@ -245,6 +268,15 @@ module xadc_sampler #(
     /* ---- v1 触发闸门（TRIG_GATE=1 时才生效，见文件头）---- */
     input  wire         trig_en,        // idx44 TRIG_CTL.bit0
     input  wire         trig_fired,     // trigger_unit.fired（粘滞，等 clear）
+    /* ---- ★ core_v13（2026-12-07）：预触发放行（TRIG_OPEN_EN=1 时才生效）----
+     * 板级接 rec_mmio 的 `deep_trigopen`（idx65.bit3）。语义**只**是"放行写闸门"：
+     *   · 它不进 trigger_unit 的 `enable`（那个仍然只有 `trig_en & run`）；
+     *   · 它不改抽点/帧边界/ADC_CNT 任何一处。
+     * 为什么需要它：`trig_en=1` 时老写闸门是 `!trig_en || fired`，于是"等触发"
+     *   期间一个样本都不进 FIFO ⇒ 深存储的预触发历史在物理上不存在（深存储的
+     *   wr_en 就是 fifo_wr）。要"触发判定开着 + FIFO 照写"，只能把这两件事解耦，
+     *   这就是这一位。详见文件头「core_v13 预触发放行」。 */
+    input  wire         trig_open,
     /* ---- v2 块门控（BLK_EN=1 时才生效，见文件头）---- */
     input  wire         blk,            // idx38.bit3：1 = 只填一块 frame_ns 就停写
     output logic        frame_stb,      // 每收满 NS 个入队样本打一拍（块模式下 = 块完成）
@@ -359,11 +391,14 @@ module xadc_sampler #(
     wire        acq_run    = ACQ_EN ? run       : 1'b1;   // 1 = 允许写
     wire        acq_rst    = ACQ_EN ? acq_reset : 1'b0;   // 单拍清空
 
-    /* 触发闸门（见文件头「v1 触发闸门」）：
+    /* 触发闸门（见文件头「v1 触发闸门」/「core_v13 预触发放行」）：
      *   TRIG_GATE=0 ⇒ 恒 1，写闸门只剩 RUN，与改前逐拍一致；
-     *   TRIG_GATE=1 ⇒ !trig_en || trig_fired。
-     * 参数为 0 时三元式选常数分支，老 TB 上悬空的 trig_*（z）不会污染 do_wr。 */
-    wire        trig_ok    = (TRIG_GATE && ACQ_EN) ? (!trig_en || trig_fired) : 1'b1;
+     *   TRIG_GATE=1 ⇒ !trig_en || trig_fired || trig_open_e。
+     * 参数为 0 时三元式选常数分支，老 TB 上悬空的 trig_*（z）不会污染 do_wr。
+     * ★ trig_open 用 case-equality 吃掉 z：参数化 TRIG_OPEN_EN=1 的实例若忘了接
+     *   这根线（新 TB 写漏），写闸门应当**保持关**（老语义），而不是变成 x。 */
+    wire        trig_open_e = TRIG_OPEN_EN ? (trig_open === 1'b1) : 1'b0;
+    wire        trig_ok    = (TRIG_GATE && ACQ_EN) ? (!trig_en || trig_fired || trig_open_e) : 1'b1;
 
     wire [8:0]  rate_n = (rate_div_i == 9'd0)  ? 9'd1   :
                          (rate_div_i > 9'd256) ? 9'd256 : rate_div_i;
