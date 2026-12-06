@@ -395,9 +395,11 @@ module xadc_sampler #(
      *   TRIG_GATE=0 ⇒ 恒 1，写闸门只剩 RUN，与改前逐拍一致；
      *   TRIG_GATE=1 ⇒ !trig_en || trig_fired || trig_open_e。
      * 参数为 0 时三元式选常数分支，老 TB 上悬空的 trig_*（z）不会污染 do_wr。
-     * ★ trig_open 用 case-equality 吃掉 z：参数化 TRIG_OPEN_EN=1 的实例若忘了接
-     *   这根线（新 TB 写漏），写闸门应当**保持关**（老语义），而不是变成 x。 */
-    wire        trig_open_e = TRIG_OPEN_EN ? (trig_open === 1'b1) : 1'b0;
+     * ★ core_v13 合稿时改成普通三元式（原稿写的是 `trig_open === 1'b1`）：
+     *   case-equality 在 Vivado 综合里不是可依赖的语法（`[Synth 8-…] case equality`
+     *   这一类问题要到综合中段才报，一次构建 50 min）。仿真里"忘了接线"的兜底
+     *   改为由 TB 显式驱动 0 —— `tb_deep_trigopen` 就是这么做的。 */
+    wire        trig_open_e = TRIG_OPEN_EN ? trig_open : 1'b0;
     wire        trig_ok    = (TRIG_GATE && ACQ_EN) ? (!trig_en || trig_fired || trig_open_e) : 1'b1;
 
     wire [8:0]  rate_n = (rate_div_i == 9'd0)  ? 9'd1   :

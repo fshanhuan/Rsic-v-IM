@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT
 # =============================================================================
 # scripts/offline_gate.ps1  --  one offline regression gate for the whole repo.
 #
@@ -278,7 +278,7 @@ Invoke-Check -Name 'verify_deep_trig --selftest' -Exe $python.Path -SkipReason $
     -Expect '== selftest: PASS ==' -ExpectWhat 'T3/T4/T5 + the force negative control all behave'
 Invoke-Check -Name 'verify_bode --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('tools\verify_bode.py', '--selftest') `
-    -Expect 'selftest：6/6 ok' -ExpectWhat 'C6 cross-mode: PASS/FAIL/SKIP/unpaired fixtures'
+    -Expect '6/6 ok' -ExpectWhat 'C6 cross-mode: PASS/FAIL/SKIP/unpaired fixtures'
 Invoke-Check -Name 'test_raw_replay' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('diag\test_raw_replay.py')
 # Documented baseline for this fixture is "8 PASS / <skip> / 0 FAIL"
@@ -494,6 +494,23 @@ Invoke-Sim -Name 'tb_deep_trigopen' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -Sources @('sim\tb_deep_trigopen.sv', 'board\rec_mmio.sv',
                'board\xadc_sampler.sv', 'board\trigger_unit.sv',
                'board\deep_mem.sv')
+
+# --- B1 (core_v13): the PS->softcore mailbox (idx79 RV_TASK / idx80 RV_ACK) ----
+# Today the ONLY way the PS can talk to the soft core is the IROM window, and it
+# is bolted to HOLD -- so every "switch function" is stop-the-core + rewrite +
+# restart from 0x0.  RV_TASK gives the core a task word it can READ while
+# running; RV_ACK lets it answer.  Two failure modes are invisible on the board:
+#   * the CPU reads the PS-priority mux (idx>=16) and gets whatever the PS was
+#     touching that cycle -- the core would accept the WRONG task and every reply
+#     would still look well formed (this is the `rvz=badcmp` class), so the bench
+#     deliberately drives a PS write on every cycle while the CPU samples;
+#   * the CPU-write whitelist is widened by accident, which would hand a core
+#     with wild pointers the right to change DAC/sample-rate config (docs/规格_W7
+#     软核压缩.md:35) -- the bench pins "CPU may write idx80 and nothing else".
+Invoke-Sim -Name 'tb_rv_task' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_rv_task.sv', 'board\rec_mmio.sv', 'board\rv_bridge.sv',
+               'board\rv_zip.sv', 'board\rv_deep.sv')
 
 # --- W5A: ETS phase offset (2026-12-01) ---------------------------------------
 # awg_dds gets a 32-bit output phase offset (idx71 ETS_PHASE).  The phase

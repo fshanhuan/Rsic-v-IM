@@ -19,8 +19,16 @@
 判据（每条 PASS / FAIL / SKIP，SKIP 不算 PASS）：
     T1 收尾行     抓包里有 `# DEEP n=<n> ... mode=<t|f>`，且 mode 与 `--mode` 相符；
     T2 记录完整   非包络（FMT 1）帧的点数合计 == n（逐帧 1024 点）；
-    T3 接缝跨越   `--mode t`：`v[pre-1] < thr <= v[pre]`（`--edge f` 时反向）；
-                  `--mode f`：接缝**不是**一次跨越（反面对照）；
+    T3 接缝跨越   在 `pre ± --seam-tol`（默认 ±2）的窗口里找**第一处**跨越：
+                  `--mode t`：窗口里必须有（并报出实测偏移）；
+                  `--mode f`：窗口里必须**没有**（反面对照）。
+                  ★ 为什么是"窗口"而不是硬钉 `v[pre-1] < thr <= v[pre]`：
+                  `trig_ptr` 指向跨阈样本本身还是它的下一拍，取决于 `trigger_unit`
+                  相对 `fifo_wr` 打了几拍（RTL 实测：跨阈样本落在 `pre-1`）。硬钉
+                  一个下标会让判据"差一个样本就红"，而"差一个样本"与"根本不是触发"
+                  是两件完全不同的事。窗口只有 5 个样本宽，而 force 的接缝落在
+                  3072 个位置里的随机一处 ⇒ 鉴别力一点没丢（还顺带报"整条记录有几处
+                  跨越"，1 Hz 方波的一屏应该恰好 1 处）。
     T4 两侧稳     接缝前 `--stable` 点全在阈值一侧、之后全在另一侧
                   （防止"刚好在那一拍抖了一下"骗过 T3）；
     T5 电位差     接缝两侧的均值差 ≥ `--minstep`（默认 200 码），
@@ -78,78 +86,101 @@ def is_env(f):
     return bool(f.get("flags", 0) & P.FLAG_ENV)
 
 
-def crossing(v, pre, thr, rising=True):
-    """接缝判定：返回 (是否跨越, 说明)。越界（pre 不在 1..len-1）返回 None。"""
-    if pre < 1 or pre >= len(v):
-        return None, "pre=%d 不在 1..%d 之间" % (pre, len(v) - 1)
-    a, b = v[pre - 1], v[pre]
-    if rising:
-        ok = (a < thr) and (b >= thr)
-        why = "v[%d]=%d < thr=%d <= v[%d]=%d" % (pre - 1, a, thr, pre, b)
-    else:
-        ok = (a > thr) and (b <= thr)
-        why = "v[%d]=%d > thr=%d >= v[%d]=%d" % (pre - 1, a, thr, pre, b)
-    return ok, why
+def is_cross(a, b, thr, rising=True):
+    return (a < thr <= b) if rising else (a > thr >= b)
 
 
-def stable_sides(v, pre, thr, k, rising=True):
-    """接缝前 k 点全在一侧、之后 k 点全在另一侧。返回 (ok, 说明)。"""
-    if pre < k or pre + k > len(v):
-        return None, "记录太短，两侧各 %d 点放不下" % k
-    lo = v[pre - k:pre]
-    hi = v[pre:pre + k]
+def find_cross(v, lo, hi, thr, rising=True):
+    """在 [lo, hi] 里找**第一处**跨越（v[i-1] 在一侧、v[i] 在另一侧）。返回下标或 None。"""
+    lo = max(1, lo)
+    hi = min(len(v) - 1, hi)
+    for i in range(lo, hi + 1):
+        if is_cross(v[i - 1], v[i], thr, rising):
+            return i
+    return None
+
+
+def count_cross(v, thr, rising=True):
+    """整条记录里有多少处跨越（诊断用：1 Hz 方波的一屏记录应该**恰好 1 处**）。"""
+    return sum(1 for i in range(1, len(v)) if is_cross(v[i - 1], v[i], thr, rising))
+
+
+def stable_sides(v, c, thr, k, rising=True):
+    """跨跃点 c 之前 k 点全在一侧、之后 k 点全在另一侧。返回 (ok, 说明)。"""
+    if c < k or c + k > len(v):
+        return None, "记录太短，跨越点两侧各 %d 点放不下" % k
+    lo = v[c - k:c]
+    hi = v[c:c + k]
     if rising:
         ok = all(x < thr for x in lo) and all(x >= thr for x in hi)
     else:
         ok = all(x > thr for x in lo) and all(x <= thr for x in hi)
-    return ok, "前 %d 点 max=%d / 后 %d 点 min=%d（thr=%d）" % (
+    return ok, "跨越点前 %d 点 max=%d / 后 %d 点 min=%d（thr=%d）" % (
         k, max(lo), k, min(hi), thr)
 
 
-def judge(v, pre, thr, mode_t, k_stable, minstep, rising=True):
-    """纯逻辑部分（--selftest 直接调它）：返回 (bad, lines)。"""
+def judge(v, pre, thr, mode_t, k_stable, minstep, rising=True, tol=2):
+    """纯逻辑部分（--selftest 直接调它）：返回 (bad, lines)。
+
+    ★ 为什么不是"硬钉 v[pre-1] < thr <= v[pre]"：`trig_ptr` 到底指向跨阈样本本身
+    还是它的下一拍，取决于 `trigger_unit.fired` 相对 `fifo_wr` 打了几拍（本仓库是
+    "样本拍打一拍再取边沿" ⇒ 实测跨阈样本落在 `pre-1`，`tb_deep_trigopen` 的 T4
+    钉的就是这个）。板上再叠上 FIFO 相位，硬钉一个下标会让判据**差一个样本就红**，
+    而"差一个样本"和"根本不是触发"是两件完全不同的事。
+    所以这里改成：跨越必须落在 `pre ± tol` 的窗口里（默认 ±2），并**报出实测偏移**；
+    真正的鉴别力来自"窗口只有 5 个样本宽，而 force 的接缝落在 3072 个位置里的随机一处"。
+    """
     bad = 0
     out = []
-    ok, why = crossing(v, pre, thr, rising)
-    if ok is None:
-        out.append("T3 SKIP  接缝跨越：%s" % why)
-    elif mode_t:
-        if ok:
-            out.append("T3 PASS  接缝上是真跨越（%s）" % why)
-        else:
-            out.append("T3 FAIL  mode=t 但接缝上不是跨越（%s）" % why)
+    c = find_cross(v, pre - tol, pre + tol, thr, rising)
+    n_all = count_cross(v, thr, rising)
+
+    if mode_t:
+        if c is None:
+            out.append("T3 FAIL  mode=t 但在 pre=%d 附近 ±%d 个样本里没有跨越（thr=%d）"
+                       " —— 这份记录不是硬件沿定住的" % (pre, tol, thr))
             bad += 1
+        else:
+            out.append("T3 PASS  跨越在 v[%d]，比接缝 pre=%d 偏 %+d 个样本（容差 ±%d）"
+                       % (c, pre, c - pre, tol))
     else:
-        if ok:
-            out.append("T3 FAIL  mode=f 的接缝居然正好是一次跨越（%s）"
-                       " —— 这次反面对照没证明到什么，重跑一次" % why)
+        if c is not None:
+            out.append("T3 FAIL  mode=f 的接缝附近居然有一次跨越（v[%d]）"
+                       " —— 这次反面对照没证明到什么，重跑一次" % c)
             bad += 1
         else:
-            out.append("T3 PASS  mode=f 的接缝不是跨越（%s）—— 反面对照成立" % why)
-    # ★ T4/T5 只对 mode=t 有意义：它们要判"这个跨越是不是真台阶而不是噪声"。
-    #   mode=f 的记录是**自由运行**的环，接缝落在方波周期的任意相位上，"两侧稳"
-    #   本来就不成立（除非刚好在平台中间，而那时又必然不是跨越）⇒ 对 force 要求
-    #   T4/T5 等于要求一件物理上不存在的事。所以 force 只留 T3 这一条反面对照。
+            out.append("T3 PASS  mode=f 的接缝 ±%d 个样本里没有跨越 —— 反面对照成立" % tol)
+
+    out.append("     （整条记录共 %d 处跨越；1 Hz 方波的一屏 %d 点应该恰好 1 处）"
+               % (n_all, len(v)))
+
+    # ★ T4/T5 只对 mode=t 有意义（详见上文：force 的接缝落在方波平台的任意相位上，
+    #   "两侧稳"本来就不成立）。force 只留 T3 这一条反面对照。
     if not mode_t:
         out.append("T4 SKIP  mode=f：反面对照只看接缝，不要求两侧稳")
         out.append("T5 SKIP  mode=f：同上")
         return bad, out
-    ok2, why2 = stable_sides(v, pre, thr, k_stable, rising)
+    if c is None:                       # 没有跨越，T4/T5 无从判
+        out.append("T4 SKIP  没有跨越点")
+        out.append("T5 SKIP  没有跨越点")
+        return bad, out
+
+    ok2, why2 = stable_sides(v, c, thr, k_stable, rising)
     if ok2 is None:
         out.append("T4 SKIP  两侧稳定：%s" % why2)
     elif ok2:
-        out.append("T4 PASS  接缝两侧各 %d 点都稳在阈值两侧（%s）" % (k_stable, why2))
+        out.append("T4 PASS  跨越点两侧各 %d 点都稳在阈值两侧（%s）" % (k_stable, why2))
     else:
-        out.append("T4 FAIL  接缝两侧不稳（%s）" % why2)
+        out.append("T4 FAIL  跨越点两侧不稳（%s）" % why2)
         bad += 1
-    if pre >= k_stable and pre + k_stable <= len(v):
-        lo = v[pre - k_stable:pre]
-        hi = v[pre:pre + k_stable]
+    if c >= k_stable and c + k_stable <= len(v):
+        lo = v[c - k_stable:c]
+        hi = v[c:c + k_stable]
         step = abs(sum(hi) / float(len(hi)) - sum(lo) / float(len(lo)))
         if step >= minstep:
-            out.append("T5 PASS  接缝两侧均值差 %.1f 码 >= %d" % (step, minstep))
+            out.append("T5 PASS  跨越点两侧均值差 %.1f 码 >= %d" % (step, minstep))
         else:
-            out.append("T5 FAIL  接缝两侧均值差只有 %.1f 码 < %d（不是方波的台阶？）"
+            out.append("T5 FAIL  跨越点两侧均值差只有 %.1f 码 < %d（不是方波的台阶？）"
                        % (step, minstep))
             bad += 1
     else:
@@ -168,12 +199,24 @@ def selftest():
         if not cond:
             bad += 1
 
-    # ① 真触发：接缝正好是上升沿
+    # ① 真触发：跨越正好落在接缝上（v[pre-1] 线下、v[pre] 线上）
     v = [1000] * pre + [3000] * 8
     b, _ = judge(v, pre, thr, True, k, 200)
-    chk("真触发（接缝上升沿）=> mode=t 全过", b == 0)
+    chk("真触发（跨越在 v[pre]）=> mode=t 全过", b == 0)
     b, _ = judge(v, pre, thr, False, k, 200)
     chk("同一份数据当成 mode=f => T3 必须 FAIL（反面对照有效）", b == 1)
+
+    # ①b ★ 关键：RTL 实测的偏移量（trig_ptr 指向跨阈样本的**下一拍**）
+    #     跨越落在 v[pre-1] 上 —— 容差内必须照样 PASS，否则板上会"差一个样本就红"
+    v = [1000] * (pre - 1) + [3000] * 9
+    b, lines = judge(v, pre, thr, True, k, 200)
+    chk("真触发但跨跃在 v[pre-1]（RTL 实测偏移）=> 仍须 PASS", b == 0)
+    chk("偏移要在输出里说明（偏 -1）", any("偏 -1" in x for x in lines))
+
+    # ①c 偏 3 个样本就超容差（窗口 ±2），必须 FAIL —— 容差不是"随便偏都行"
+    v = [1000] * (pre - 3) + [3000] * 11
+    b, _ = judge(v, pre, thr, True, k, 200)
+    chk("跨越偏 -3（超出 ±2 容差）=> mode=t 必须 FAIL", b >= 1)
 
     # ② force：接缝落在方波的**平台中间**（真正的跨越在别处），不是跨越
     v2 = [1000] * 10 + [3000] * 6
@@ -214,7 +257,9 @@ def main(argv=None):
                     help="t = 触发式（接缝必须是跨越）；f = force（接缝必须不是）")
     ap.add_argument("--thr", type=int, default=-1, help="触发阈值（省略则取抓包 STAT 的 lvl=）")
     ap.add_argument("--edge", choices=["r", "f"], default="r")
-    ap.add_argument("--stable", type=int, default=64, help="接缝两侧稳判的点数")
+    ap.add_argument("--stable", type=int, default=64, help="跨跃点两侧稳判的点数")
+    ap.add_argument("--seam-tol", type=int, default=2,
+                    help="跨越允许偏离 pre 的样本数（RTL 实测偏差 -1；默认 ±2）")
     ap.add_argument("--minstep", type=int, default=200, help="两侧均值差下限（码）")
     ap.add_argument("--expect-n", type=int, default=0)
     ap.add_argument("--selftest", action="store_true")
@@ -283,7 +328,7 @@ def main(argv=None):
         t2_bad = 1
 
     # --- T3/T4/T5 ---
-    bad, lines = judge(pts, a.pre, thr, a.mode == "t", a.stable, a.minstep, rising)
+    bad, lines = judge(pts, a.pre, thr, a.mode == "t", a.stable, a.minstep, rising, a.seam_tol)
     for ln in lines:
         print(ln)
 
