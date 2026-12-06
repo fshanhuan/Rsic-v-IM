@@ -297,7 +297,12 @@ def main(argv=None):
     # --- 阈值 ---
     thr = a.thr
     if thr < 0:
-        lm = LVL_FIELD.search(buf)
+        # ★ 只在最后一条 `# STAT` 行里找 `lvl=`：抓包里别处也会出现这个字面量
+        #   （`AWG`/`HELP` 的回显、以及 v1 早期的 `lvl=0` 横幅）—— 实测踩过：
+        #   第一次上板按"全文第一个 lvl=" 取到了 `lvl=0`，于是窗口里当然找不到跨越。
+        st = re.findall(rb"#\s*STAT[^\r\n]*", buf)
+        src = st[-1] if st else buf
+        lm = LVL_FIELD.search(src)
         if lm is None:
             print("T1 FAIL  没给 --thr，抓包里也没有 STAT 的 `lvl=`"
                   " —— 阈值是这条判据的输入，不许猜")

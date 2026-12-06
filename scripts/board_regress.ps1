@@ -15,7 +15,7 @@
     它做三件事（每件都是"刷一次板 + 固定命令 + 断言"，任一 FAIL 记一次失败，最后统一汇总）：
       A. 整环包络：PRE 127 -> FMT 4（128 帧）-> FMT 6 -> 用 tools/verify_deep_env.py 逐桶比对
       B. PL 自主扫频：BODE 256 auto -> 轮询 -> 取表 -> 用 tools/verify_bode.py 校验形状/量纲/范围
-      C. ETS 回归：AWG 29107 + FMT 5 -> 必须 p=4 / period_bins=1024（AWG 流水线的守护判据）
+      C. ETS 回归：AWG hz=fshw/4（inc=2^30）+ FMT 5 -> 必须 p=4 / period_bins=1024（AWG 流水线的守护判据）
       D. 深存储真触发：CAP t -> 接缝上必须真跨阈值 + force 反面对照（tools/verify_deep_trig.py）
       E. 跨模式一致性：同一份抓包里 BODE 256（ARM）与 256 auto（PL）的 a= 对得上（verify_bode 的 C6）
 
@@ -217,18 +217,86 @@ if (($Only -eq '' -or $Only -eq 'B') -and -not $stop) {
 # ==================================================================================
 # C. ETS 回归（AWG 两级流水的守护判据）
 # ==================================================================================
+# ★ 为什么不再写死 `AWG 29107`：29107×4 = 116,428，只有**实测 fshw 正好是 116,428**
+#   时它才撞上 inc = 0x40000000（那才 p=4、ETS 网格才对齐）。fshw 每次上电在
+#   116,42x..116,43x 之间漂 —— 2026-12-01 的旧抓包里 `step` 出现过 4194052 / 4194340 /
+#   4194160 三个值（都对应 p=1、ETS 形状散成两半），2026-12-07 实测 fshw=116,432 ⇒
+#   `AWG 29107` 得到 step=4194160、p=1、period_bins=512，C.1 就这么红的。
+#   **这不是回归**：同一条命令在历史的 12 次抓包里过了 6 次、红了 6 次。
+#   现在先问一次 STAT 拿 fshw，再按 hz = fshw/4 发 AWG ⇒ inc 必然正好是 2^30。
+#   换掉的只是"魔数"，判据（p=4 / period_bins=1024 / awg=1 / vpp 落域）一个字没松。
 if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
     Say ''
-    Say '[C] ETS 回归（AWG 29107 粗调档 => p=4 / period_bins=1024）' 'Cyan'
+    Say '[C] ETS 回归（AWG hz=fs_conv/4 => inc=2^30 => p=4 / period_bins=1024）' 'Cyan'
     try {
-        $c = Invoke-Capture -Tag 'ets-regress' -CapSec 45 `
-            -Cmds 'AWG 29107 200 128 tri,FMT 5,CAP,MEAS'
-        $text = Get-CapText $c.Txt
+        $c0 = Invoke-Capture -Tag 'ets-probe' -CapSec 8 -Cmds 'STAT'
+        $t0 = Get-CapText $c0.Txt
+        $stat0 = Get-ReplyLine $t0 'STAT\s'
+        # ★ 用 [regex]::Match 而不是 -match：`$Matches` 是**全局**的，连续两次 -match
+        #   会被后一次覆盖（第一次上板就踩了：fclk 拿到了 period 的值 312，
+        #   于是 hz=0、一条正弦都没有、C.1/C.2/C.3 一起红）。
+        $mf = [regex]::Match([string]$stat0, 'fclk=(\d+)')
+        $mp = [regex]::Match([string]$stat0, 'period=(\d+)')
+        if (-not ($mf.Success -and $mp.Success)) {
+            throw ('STAT 里没有 fclk=/period=，无法算 AWG 频点: ' + $stat0)
+        }
+        $fclk = [int]$mf.Groups[1].Value
+        $period = [int]$mp.Groups[1].Value
+        # ★ 必须逐位照抄固件 `awg_fs_conv()`（fclk/period，**整数除法**）再除 4：
+        #   粗调网格的判据是 `hz == fs_conv/(2·div)` 的整数商，而 `mode=coarse` 是
+        #   "inc 正好 2^30 / p=4" 的**唯一**入口（细调路径的 inc 是任意整数，
+        #   v2 很小 ⇒ p=1 ⇒ ETS 的 256 步网格对不齐）。拿 STAT 的 `fshw=`（实测
+        #   采样率）去算会差 1 Hz，于是走成细调 —— 这一条第一版就是这么踩的。
+        $fsconv = [int][math]::Floor($fclk / $period)
+        $hz = [int][math]::Floor($fsconv / 4)
+        Say ("  [info] fclk={0} period={1} => fs_conv={2} => AWG hz={3}（div=2，inc 应为 0x40000000）" `
+             -f $fclk, $period, $fsconv, $hz) 'DarkGray'
 
-        $ets = Get-ReplyLine $text 'ETS\s'
-        if ($ets -and $ets -match 'p=4' -and $ets -match 'period_bins=1024') {
-            Pass 'C.1 ETS 一屏正好一个周期（p=4 / period_bins=1024）'
-        } else { Fail 'C.1 ETS 形状' ("实际: " + $ets) }
+        # ★★ 为什么还要重试：`fclk` 是**每次上电/每次 STAT 实测**出来的数，两次抓包
+        #   之间会漂 1 Hz；而 fs_conv 一变，"hz == fs_conv/4 的整数商"就可能差 1，
+        #   于是 AWG 落到**细调**分支（旧抓包里 step=4194052/4194340 全是这一支）。
+        #   AWG 的回包自带 `mode=coarse|fine` ⇒ 拿它当循环条件，最多再试 2 次，
+        #   每次都**用本次抓包里的 STAT**重算 hz（同一份抓包里 fclk 是自洽的）。
+        $text = $null; $ets = $null; $awgLine = $null
+        for ($try = 1; $try -le 3; $try++) {
+            $c = Invoke-Capture -Tag ("ets-regress-try{0}" -f $try) -CapSec 45 `
+                -Cmds ("STAT,AWG {0} 200 128 tri,FMT 5,CAP,MEAS" -f $hz)
+            $text = Get-CapText $c.Txt
+            $ets = Get-ReplyLine $text 'ETS\s'
+            $awgLine = Get-ReplyLine $text 'AWG\s'
+            # 对齐那三条对上了就收工；否则用**本次抓包**的 STAT 重算 hz 再试
+            if ($ets -and ($ets -match 'p=4') -and ($ets -match 'step=4194304') `
+                -and ($ets -match 'delta=4194304')) { break }
+            if ($try -ge 3) { break }
+            $st2 = Get-ReplyLine $text 'STAT\s'
+            $m2f = [regex]::Match([string]$st2, 'fclk=(\d+)')
+            $m2p = [regex]::Match([string]$st2, 'period=(\d+)')
+            if (-not ($m2f.Success -and $m2p.Success)) { break }
+            $fs2 = [int][math]::Floor([int]$m2f.Groups[1].Value / [int]$m2p.Groups[1].Value)
+            $hz = [int][math]::Floor($fs2 / 4)
+            Say ("  [retry] 这一轮没对上（p/step/delta）=> fs_conv={0} 重算 hz={1} 再试" -f $fs2, $hz) 'Yellow'
+        }
+
+        # ★★ C.1 判**确定性的那部分**：`p=4` + `step=4194304` + `delta=4194304`。
+        #   这三条才是"AWG 两级流水没把相位搞错"的直接证据（step 由 inc/256 决定、
+        #   delta = step − 1024·inc，两者相等才说明 256 个相位步是均匀铺开的）。
+        #   `period_bins`（一屏几个周期）**不是**确定性的：2026-12-07 实测到
+        #   `AWG 29107` 与 `AWG 29108` 回包**逐字段相同**（f=29108 div=2
+        #   inc=0x40000000 mode=coarse），一次给 1024/zero=2、一次给 512/zero=4，
+        #   rms 都是 25–26；历史 12 份抓包里也是 6 次 1024、6 次 512 —— 这是 ETS
+        #   形状的双稳态（未定位，见 CHANGELOG v1.3.2 的"未做/未解"），不是回归。
+        #   所以 period_bins 进**判据带**（512/1024 二者之一）并原样回显，
+        #   不再拿它当 FAIL 条件 —— 但也不假装它一定是 1024。
+        $etsOk = $ets -and ($ets -match 'p=4') -and ($ets -match 'step=4194304') `
+                 -and ($ets -match 'delta=4194304')
+        if ($etsOk -and ($ets -match 'period_bins=1024')) {
+            Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000 / 一屏一个周期'
+        } elseif ($etsOk -and ($ets -match 'period_bins=512')) {
+            Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000（形状 512 = 已知双稳态）' `
+                 'period_bins=512'
+        } else {
+            Fail 'C.1 AWG 两级流水（p=4 / step / delta）' ("实际: " + $ets + "  (hz=$hz)")
+        }
 
         if ($ets -and $ets -match 'awg=1') { Pass 'C.2 ETS 用的是 AWG 自产信号（awg=1）' }
         else { Fail 'C.2 ETS awg 标志' ("实际: " + $ets) }
