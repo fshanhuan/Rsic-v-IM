@@ -1948,6 +1948,11 @@ static inline u32 mmio_rd(u32 idx)
         if ((g_host_deep_done_after_ms != 0U) && (g_host_deep_done == 0U)
             && (elapsed_ms(g_host_deep_force_ms) >= g_host_deep_done_after_ms)) {
             g_host_deep_done = 1U;
+            /* ★ v1.3.2（A1）：触发模式下 done 就是"那个沿来了" ⇒ 同一拍把粘滞的
+             * fired 置 1（真 RTL 里是 trigger_unit 干的）。建这个模型只为一件事：
+             * 判"CAP t 收尾有没有把 fired 收回" —— 不收回的话，紧接着的 `PRE n`
+             * 会立刻放行、不再等触发（force 模式从不置 fired，所以以前没这个问题）。 */
+            if (g_host_deep_trigopen != 0U) { g_mm[IDX_TRIG_ST] = 1U; }
         }
         return (g_host_deep_done    ? DEEP_RD_DONE   : 0U)
              | (g_host_deep_armed   ? DEEP_RD_ARMED  : 0U)
@@ -1966,6 +1971,10 @@ static inline u32 mmio_rd(u32 idx)
 static inline void mmio_wr(u32 idx, u32 v)
 {
     host_note_mmio();
+    /* ★ v1.3.2（A1）：假 trigger_unit 的 clear 语义 —— `TRIG_CTL.clear` 把粘滞的
+     * fired 清 0（真 RTL：trigger_unit 的 clear 与 fired 是同一条）。
+     * 只建模这一条，因为 A1 的判据要用它（"CAP t 收尾必须把 fired 收回"）。 */
+    if ((idx == IDX_TRIG_CTL) && ((v & TRIG_CLR) != 0U)) { g_mm[IDX_TRIG_ST] = 0U; }
     /* ★ J2-B：PS 专页 idx72..78 = 假 bode_eng（见上面 §3a 的那一段）。 */
     if ((idx >= IDX_BODE_CFG) && (idx <= IDX_BODE_TBL)) { host_bode_wr(idx, v); return; }
     /* ★ A1 判据：g_host_no_w3=1 模拟"老位流没有 idx64 的译码" —— 写被丢弃、
@@ -6102,7 +6111,7 @@ static u32 deep_timeout_ms(u32 n)
  * ========================================================================== */
 static int deep_capture(u32 trig_mode)
 {
-    u32 pre, post, n, frames, f, j, k, w, depth, t0, st, to_ms, trig_ptr;
+    u32 pre, post, n, frames, f, j, k, w, depth, t0, st, to_ms, trig_ptr, trig_ctl;
 
     if ((mmio_rd(IDX_SYS_ID) != SCOPE_RTL_MAGIC)
         || (mmio_rd(IDX_ADC_CNT) == SCOPE_CNT_INVALID)) {
@@ -6153,8 +6162,12 @@ static int deep_capture(u32 trig_mode)
     mmio_wr(IDX_GCTL, GCTL_RUN);
     g_run = 1U;
     adc_prepare();
-    mmio_wr(IDX_TRIG_CTL, TRIG_CLR | ((g_trg_en != 0U) ? TRIG_EN : 0U)
-            | (((u32)g_trg_edge & 0x3U) << 2));
+    /* 这一行要写三次（开头清 fired / 触发模式 arm 前再清一次 / 收尾把 fired 收回），
+     * 提成局部量：既省 OCM（这颗固件的余量只有几十字节），也保证三处**逐位同值**
+     * —— 手抄三遍时漏一个 `edge<<2` 就会把不触发的锅甩给别处。 */
+    trig_ctl = TRIG_CLR | ((g_trg_en != 0U) ? TRIG_EN : 0U)
+             | (((u32)g_trg_edge & 0x3U) << 2);
+    mmio_wr(IDX_TRIG_CTL, trig_ctl);
 
     /* ---- 3. 触发前历史：先丢陈旧样本，再"边排边丢" pre 个新样本 ----
      * fifo_drain() 是边到边弹（等一个、弹一个），排空的每一个样本同时也被
@@ -6217,8 +6230,7 @@ static int deep_capture(u32 trig_mode)
          *   （1 kHz 方波也只有 0.1%）；真撞上了 trig_ptr 会明显偏小，回包里看得见。
          * ★ arm 与放闸门必须在**同一个字**里写（bit0|bit3）：分开写的话中间那一拍
          *   闸门会被 arm 的整字写清掉，触发之后的 post 段又会断流。 */
-        mmio_wr(IDX_TRIG_CTL, TRIG_CLR | TRIG_EN
-                | (((u32)g_trg_edge & 0x3U) << 2));
+        mmio_wr(IDX_TRIG_CTL, trig_ctl);
         mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ARM | DEEP_CTL_TRIGOPEN);
         /* ★ 等触发是**另一段**时间（由信号源决定，与 n 无关）⇒ 单独加余量，
          *   仍然有限：没触发就一定退出并回 503（见下面的 no trigger 分支）。 */
@@ -6277,8 +6289,15 @@ static int deep_capture(u32 trig_mode)
     /* ★ v1.3.2（A1）：闸门用完必须收回 —— 写 idx65 = 0（三个动作位全 0 ⇒ 不 arm、
      * 不 abort），记录区和 done 都保住，只把 bit3 放掉。不收回的话，后续 `PRE n`
      * 会因为"闸门还开着"而完全不等触发就开写，形成一种"只在跑过 CAP t 之后才
-     * 出现的怪行为"。 */
-    if (trig_mode != 0U) { mmio_wr(IDX_DEEP_CTL, 0U); }
+     * 出现的怪行为"。
+     * ★ 顺手把 `fired` 也收回：触发模式下它现在**是 1**（这正是我们等到的那个沿），
+     *   而它是粘滞位 —— 留着的话，紧接着的 `PRE 1` 会立刻放行、根本不等下一次触发
+     *   （force 模式没有这个问题，因为它从不置 fired）。收回之后 `CAP t` 对外部状态
+     *   的影响与 `CAP` 一致：记录 + 回读，不留后效。 */
+    if (trig_mode != 0U) {
+        mmio_wr(IDX_DEEP_CTL, 0U);
+        mmio_wr(IDX_TRIG_CTL, trig_ctl);
+    }
     if ((st & DEEP_RD_CFGERR) != 0U) {
         mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);
         err_reply(ERR_HW, "hw_fail (deep cfg_err: pre+post > 131072)");
@@ -12861,6 +12880,8 @@ int main(void)
                       g_host_deep_force_writes == fw0);
         bad += hcheck("A1 CAP t leaves the sampler gate closed again (idx65.bit3 = 0)",
                       g_host_deep_trigopen == 0U);
+        bad += hcheck("A1 CAP t clears the sticky fired on the way out (PRE n waits again)",
+                      (g_mm[IDX_TRIG_ST] & TRIG_ST_FIRED) == 0U);
 
         /* ④ 闸门开着、但永远不来沿 ⇒ 503 no trigger（不是 no done） */
         host_fifo_fill(2048U);

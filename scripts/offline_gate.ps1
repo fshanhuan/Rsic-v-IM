@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 # =============================================================================
 # scripts/offline_gate.ps1  --  one offline regression gate for the whole repo.
 #
@@ -267,6 +267,18 @@ Invoke-Check -Name 'reset_state --selftest' -Exe $python.Path -SkipReason $pytho
     -Arguments @('diag\reset_state.py', '--selftest')
 Invoke-Check -Name 'chk_timing --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('diag\chk_timing.py', '--selftest')
+# --- v1.3.2: the two A-side judges must be self-tested ------------------------
+# `verify_deep_trig.py` decides "is this record really edge-triggered" from the
+# pre/post seam alone, and `verify_bode.py`'s C6 decides "do the two BODE paths
+# agree".  Both are the ONLY evidence for A1/A2, and both would silently pass a
+# wrong record if their own logic drifted -- so their `--selftest` (which feeds
+# them hand-built waveforms/tables with known answers) is a gate item.
+Invoke-Check -Name 'verify_deep_trig --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\verify_deep_trig.py', '--selftest') `
+    -Expect '== selftest: PASS ==' -ExpectWhat 'T3/T4/T5 + the force negative control all behave'
+Invoke-Check -Name 'verify_bode --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\verify_bode.py', '--selftest') `
+    -Expect 'selftest：6/6 ok' -ExpectWhat 'C6 cross-mode: PASS/FAIL/SKIP/unpaired fixtures'
 Invoke-Check -Name 'test_raw_replay' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('diag\test_raw_replay.py')
 # Documented baseline for this fixture is "8 PASS / <skip> / 0 FAIL"
@@ -465,6 +477,23 @@ Invoke-Sim -Name 'tb_period' -Iverilog $iverilog.Path -Vvp $vvp.Path `
 Invoke-Sim -Name 'tb_deep_mem' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources @('sim\tb_deep_mem.sv', 'board\deep_mem.sv')
+
+# --- A1 (v1.3.2): the missing half of "real trigger" --------------------------
+# `trig_en` used to gate BOTH the edge detector and the FIFO write enable, and
+# deep_mem taps fifo_wr -- so with `TRG 1` no sample entered the ring before the
+# edge and the "pre-trigger history" was simply the previous run's leftovers
+# (frame length and CRC still perfect). idx65.bit3 (TRIGOPEN) opens only the
+# write gate; the edge detector still obeys trig_en.  This bench pins the three
+# things that would each be silent on the board: (a) trig_open=0 behaves bit for
+# bit like before, (b) trig_open=1 lets samples through with fired=0, (c) an arm
+# followed by one real threshold crossing freezes with the crossing exactly on
+# the pre/post seam -- plus an ABLATION (trig_open tied 0 => never freezes) so
+# the bit cannot be decoration, and idx81 RTL_CAPS == 0x0000_0D01 write-ignored.
+Invoke-Sim -Name 'tb_deep_trigopen' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources @('sim\tb_deep_trigopen.sv', 'board\rec_mmio.sv',
+               'board\xadc_sampler.sv', 'board\trigger_unit.sv',
+               'board\deep_mem.sv')
 
 # --- W5A: ETS phase offset (2026-12-01) ---------------------------------------
 # awg_dds gets a 32-bit output phase offset (idx71 ETS_PHASE).  The phase

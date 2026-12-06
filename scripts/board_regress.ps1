@@ -16,12 +16,14 @@
       A. 整环包络：PRE 127 -> FMT 4（128 帧）-> FMT 6 -> 用 tools/verify_deep_env.py 逐桶比对
       B. PL 自主扫频：BODE 256 auto -> 轮询 -> 取表 -> 用 tools/verify_bode.py 校验形状/量纲/范围
       C. ETS 回归：AWG 29107 + FMT 5 -> 必须 p=4 / period_bins=1024（AWG 流水线的守护判据）
+      D. 深存储真触发：CAP t -> 接缝上必须真跨阈值 + force 反面对照（tools/verify_deep_trig.py）
+      E. 跨模式一致性：同一份抓包里 BODE 256（ARM）与 256 auto（PL）的 a= 对得上（verify_bode 的 C6）
 
 .PARAMETER Bit / Elf / Ps7
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
 
 .PARAMETER Only
-    A / B / C / D 里只跑一个（调试时用）。
+    A / B / C / D / E 里只跑一个（调试时用）。
 
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
@@ -36,7 +38,7 @@ param(
     [string] $Bit = 'artifacts\core_v13\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
     [string] $Ps7 = 'artifacts\core_v13\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
-    [ValidateSet('', 'A', 'B', 'C', 'D')][string] $Only = '',
+    [ValidateSet('', 'A', 'B', 'C', 'D', 'E')][string] $Only = '',
     [string] $BitTag = 'core_v13',
     [switch] $KeepGoing
 )
@@ -312,6 +314,60 @@ if (($Only -eq '' -or $Only -eq 'D') -and -not $stop) {
         } catch {
             Fail 'D.4-5 force 反面对照' $_.Exception.Message
         }
+    }
+}
+
+# ==================================================================================
+# E. 跨模式数值一致性：同一份抓包里 `BODE 256`（ARM）与 `BODE 256 auto`（PL）
+#    两条**完全不同的实现**量同一个物理信号；离线判据 = tools/verify_bode.py 的 C6
+# ==================================================================================
+# 为什么值得单独一条：到今天为止门禁只看"回得齐不齐"（长度/单调/量纲/范围），
+# 从来没有一条判据问"两条实现量出来的增益对得上吗"。v1.3.1 让 `BODE auto` 也按
+# BODE 口径写 idx22，两条路径第一次可比 ⇒ 现在可以互相对拍。
+# ★ 必须要求 C6 是 **[PASS]**，不能只看退出码：C6 的 SKIP 不改变退出码
+#   （没有可比数据 = 这条门禁没判），而"频点表整体错档"会走 SKIP 而不是 FAIL。
+if (($Only -eq '' -or $Only -eq 'E') -and -not $stop) {
+    Say ''
+    Say '[E] 跨模式数值一致性（BODE 256 ARM vs BODE 256 auto）' 'Cyan'
+    try {
+        # ARM 扫 256 点 ≈9.4 s，随后 auto 只写描述字 + arm 就返回；两次回包落在同一个 cap。
+        $c = Invoke-Capture -Tag 'bode-cross' -CapSec 40 `
+            -Cmds 'VER,BODE 256,BODE 256 auto,STAT'
+        $text = Get-CapText $c.Txt
+
+        $arm = Get-ReplyLine $text 'OK BODE auto'
+        if (-not ($arm -and $arm -match 'n=256' -and $arm -match 'armed=1')) {
+            throw ('BODE 256 auto 没武装: ' + $arm)
+        }
+
+        # 用 JTAG 邮箱把 auto 的三行取回来，**追加进同一个 cap 文件** ——
+        # C6 要的就是"一份文件里两种模式都在"。
+        $mb = Get-ReplyLine $text 'MB line='
+        if (-not $mb) { throw '抓包里没有 `# MB line=...`，无法用 JTAG 邮箱取 auto 表' }
+        if ($mb -notmatch 'line=(0x[0-9a-fA-F]+)\s+len=(0x[0-9a-fA-F]+)\s+req=(0x[0-9a-fA-F]+)') {
+            throw ("MB 行格式不认识: " + $mb)
+        }
+        $mbLine = $Matches[1]; $mbLen = $Matches[2]; $mbReq = $Matches[3]
+        Start-Sleep -Seconds 2
+        $tbl = & $py 'tools\jtag_shell.py' --cmd 'BODE auto' --mb-line $mbLine --mb-len $mbLen --mb-req $mbReq 2>&1
+        $autoLines = @($tbl | Where-Object { $_ -match '# BODE ' })
+        if ($autoLines.Count -ne 3) {
+            Say ("  [warn] auto 取表只拿到 {0} 行（期望 3 行），C6 会 SKIP" -f $autoLines.Count) 'Yellow'
+        }
+        $autoLines | Add-Content -Path $c.Txt -Encoding UTF8
+
+        $vtxt = & $py 'tools\verify_bode.py' $c.Txt --verbose 2>&1
+        $c6 = @($vtxt | Where-Object { $_ -match '\]\s+C6' }) | Select-Object -Last 1
+        if ($LASTEXITCODE -eq 0 -and $c6 -match '\[PASS\]') {
+            Pass 'E.1 跨模式 a= 一致（BODE 256 vs 256 auto）' `
+                 (($c6 -replace '^\s*\[PASS\]\s*C6\s*', '') -replace ' —— .*$', '')
+        } else {
+            Fail 'E.1 跨模式 a= 一致' ($c6 + ' | ' + (($vtxt | Select-Object -Last 3) -join ' | '))
+        }
+        Say ("  [info] 合并抓包: {0}（ARM 来自 UART，auto 来自 JTAG，同一份文件）" -f $c.Txt) 'DarkGray'
+    } catch {
+        Fail 'E 跨模式一致性' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
     }
 }
 
