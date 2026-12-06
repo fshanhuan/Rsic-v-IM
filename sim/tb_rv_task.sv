@@ -16,7 +16,8 @@
  *     └─ rv_deep  （idx16..20，J1 的 CPU 数据通路；自带第二读视图）
  *   ext_rdata（软核读值）= 16..20 → rv_deep 的软核视图
  *                        / 26..33 → rv_zip  的软核视图
- *                        / 79..80 → rv_bridge 的软核视图（**本项新增**）
+ *                        / **≥64**  → rv_bridge 的软核视图（79/80 邮箱）
+ *                                    | rec_mmio 的软核只读白名单（64/65/70/81）
  *                        / 其它    → mmio_rdata_comb（PS 优先，老行为）
  *
  * 用例（每例一行 [PASS]/[FAIL]，末尾汇总，有 FAIL 用 $fatal 非零退出）：
@@ -30,6 +31,8 @@
  *   E 既有窗口不受影响：软核写 idx26/idx31（rv_zip）与 idx16/idx19（rv_deep）
  *     照旧生效，并且在 PS 撞拍时它们的第二视图也照旧给对值；
  *   F idx81 RTL_CAPS 的 bit1 = 1（T2 提交时整字 = 0x0000_0D03）。
+ *   G（T4）软核读 idx≥64 白名单：64/65/70/81 读得到（跟着 PS 写走、撞拍也对），
+ *     72/82/127 恒 0（**不是**邻居寄存器的值）；bit3=1、bit2=0（R14 未做）。
  *
  * 跑法（工程根目录，.vvp 一定编到 %TEMP%）：
  *   iverilog -g2012 -o %TEMP%\tb_rv_task.vvp sim\tb_rv_task.sv ^
@@ -66,6 +69,8 @@ module tb_rv_task;
     logic [31:0] rv_deep_cpu_rd_data;
     logic [31:0] rv_all_rdata;
     logic [31:0] ext_rdata;              // 软核读值（板级 §2 的 mux）
+    /* ★ T4：rec_mmio 的软核只读白名单视图（idx64/65/70/81） */
+    logic [31:0] rec_cpu_rd_data;
 
     /* rv_deep 的深存储读口（本台不连 deep_mem：只验证"软核写 idx16 照旧发读、
      * 地址照旧对，idx17 照旧读回 deep_rd_data"） */
@@ -87,6 +92,8 @@ module tb_rv_task;
         .clk (clk), .rst (rst),
         .we (ps_we), .idx (mmio_idx), .wdata (ps_wdata), .rdata (mmio_rdata_comb),
         .rv_rdata (rv_all_rdata),
+        /* ★ T4：软核只读白名单视图（译码用 cpu_idx，不被 PS 事务抢） */
+        .cpu_rd_idx (cpu_idx), .cpu_rd_data (rec_cpu_rd_data),
 
         .h_scl_oe (), .h_sda_oe (), .h_sda_rd (1'b1),
         .a_scl_oe (), .a_sda_oe (), .a_sda_rd (1'b1),
@@ -115,8 +122,10 @@ module tb_rv_task;
 
         .deep_arm (), .deep_force (), .deep_abort (), .deep_trigopen (),
         .deep_pre (), .deep_post (), .deep_rd_addr (), .deep_rd_en (),
-        .deep_rd_data (16'd0), .deep_done (1'b0), .deep_armed (1'b0),
-        .deep_cfg_err (1'b0), .deep_trig_ptr (17'd0), .deep_depth (17'd0),
+        .deep_rd_data (16'd0),
+        /* ★ T4 的 G 例要判软核能不能读到深存储状态：给几个可辨的非零值 */
+        .deep_done (1'b1), .deep_armed (1'b0), .deep_cfg_err (1'b0),
+        .deep_trig_ptr (17'h00007), .deep_depth (17'h00018),
 
         .trig_th (), .trig_mode (), .trig_en (), .trig_clear (),
         .trig_fired (1'b0), .trig_above (1'b0), .trig_cnt (32'd0),
@@ -177,13 +186,13 @@ module tb_rv_task;
 
     assign rv_all_rdata = rv_rd_data | rv_zip_rd_data | rv_deep_rd_data;
 
-    /* 与 board_top_ps_rec.sv §2 的 ext_rdata 逐字同构（T2 版：加了 79..80 分支） */
+    /* 与 board_top_ps_rec.sv §2 的 ext_rdata 逐字同构（T4 版：idx≥64 走两张白名单的或） */
     assign ext_rdata = ((cpu_idx >= 7'd16) && (cpu_idx <= 7'd20))
                        ? rv_deep_cpu_rd_data
                        : ((cpu_idx >= 7'd26) && (cpu_idx <= 7'd33))
                          ? rv_zip_cpu_rd_data
-                         : ((cpu_idx >= 7'd79) && (cpu_idx <= 7'd80))
-                           ? rv_cpu_rd_data
+                         : (cpu_idx >= 7'd64)
+                           ? (rv_cpu_rd_data | rec_cpu_rd_data)
                            : mmio_rdata_comb;
 
     /* ------------------------------ 计分 ------------------------------ */
@@ -429,12 +438,75 @@ module tb_rv_task;
         $display("---- F: idx81 RTL_CAPS bit1 = RV_TASK mailbox supported ----");
 
         ps_read(7'd81, rdv);
-        $display("       (idx81 read = 0x%08x; T2 提交时的完整值 = 0x0000_0D03)", rdv);
+        $display("       (idx81 read = 0x%08x; T2 提交时 = 0x0000_0D03、T4 起 = 0x0000_0D0B)", rdv);
         chk("F bit0 (deep trigopen)", (rdv >> 0) & 1, 1);
         chk("F bit1 (RV task mailbox)", (rdv >> 1) & 1, 1);
         chk("F core number [15:8]", (rdv >> 8) & 32'hFF, 13);
 
         case_done("F RTL_CAPS bit1 set");
+    endtask
+
+    /* =========================================================================
+     * G（T4）：软核读口扩展 —— idx≥64 只读白名单
+     *   允许的读得到（64/65/70/81，且在 PS 撞拍时也对）；
+     *   不在表里的恒 0（**不是**邻居寄存器的值：idx72 在 PS 侧明明是 0x0003E800）。
+     * ====================================================================== */
+    task automatic case_g_cpu_read_table;
+        int i;
+        int bad;
+        case_err = 0;
+        $display("---- G: CPU read whitelist for idx>=64 (64/65/70/81; others read 0) ----");
+
+        /* idx64 SAMPLE_PERIOD：读得到，且跟着 PS 写（只读视图，不是固化常量） */
+        cpu_read(7'd64, rdv);
+        chk("G idx64 (period reset 312) via CPU view", rdv, 32'h0000_0138);
+        ps_write(7'd64, 32'h0000_01F4);          // 500 拍
+        cpu_read(7'd64, rdv);
+        chk("G idx64 follows the PS write (500)", rdv, 32'h0000_01F4);
+
+        /* idx65 DEEP_CTL 读视图 {done, armed, cfg_err}：本台把 done 钉成 1 */
+        cpu_read(7'd65, rdv);
+        chk("G idx65 deep state via CPU view (done=1)", rdv, 32'h0000_0004);
+
+        /* idx70 DEEP_ST {trig_ptr[15:0], depth[15:0]} = {7, 0x18} */
+        cpu_read(7'd70, rdv);
+        chk("G idx70 DEEP_ST via CPU view", rdv, 32'h0007_0018);
+
+        /* idx81 RTL_CAPS：T4 起 bit3 也置 1（整字 0x0000_0D0B） */
+        cpu_read(7'd81, rdv);
+        $display("       (idx81 via CPU view = 0x%08x; T4 提交时的完整值 = 0x0000_0D0B)", rdv);
+        chk("G idx81 RTL_CAPS via CPU view", rdv, 32'h0000_0D0B);
+        chk("G bit3 = CPU read port extended", (rdv >> 3) & 1, 1);
+        chk("G bit2 = 0 (R14 not done in this bitstream)", (rdv >> 2) & 1, 0);
+
+        /* 不在表里的 idx≥64：恒 0，且**不是**邻居的值 */
+        ps_read(7'd72, rdv);
+        chk("G PS view idx72 BODE_CFG is nonzero", rdv, 32'h0003_E800);
+        cpu_read(7'd72, rdv);
+        chk("G idx72 NOT in the CPU table -> 0 (not the neighbour)", rdv, 32'h0000_0000);
+        cpu_read(7'd82, rdv);
+        chk("G idx82 (unused) -> 0", rdv, 32'h0000_0000);
+        cpu_read(7'd127, rdv);
+        chk("G idx127 (top of 7-bit space) -> 0", rdv, 32'h0000_0000);
+
+        /* 撞拍：PS 在发 idx72 事务时，软核读 idx64 仍必须是 500 */
+        bad = 0;
+        for (i = 0; i < 8; i++) begin
+            @(negedge clk);
+            ps_sel = 1'b1; ps_we = 1'b0; ps_idx = 7'd72;
+            cpu_idx = 7'd64;
+            @(negedge clk);
+            if (ext_rdata !== 32'h0000_01F4) bad++;
+        end
+        ps_sel = 1'b0;
+        chk("G idx64 under PS collision: mismatches", bad, 0);
+
+        /* 两张表按位或不能互相踩：idx79 仍来自 rv_bridge 的表 */
+        ps_write(7'd79, 32'h00CD_000B);
+        cpu_read(7'd79, rdv);
+        chk("G idx79 still from rv_bridge's table", rdv, 32'h00CD_000B);
+
+        case_done("G CPU read whitelist (idx>=64) works and defaults to 0");
     endtask
 
     /* ================================ 主流程 ================================ */
@@ -453,6 +525,7 @@ module tb_rv_task;
         case_d_whitelist();
         case_e_existing_windows();
         case_f_rtl_caps();
+        case_g_cpu_read_table();
 
         $display("");
         $display("==================================================================");

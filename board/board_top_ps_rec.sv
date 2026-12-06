@@ -211,6 +211,10 @@ module board_top_ps_rec #(
      * 与 rv_deep_cpu_rd_data / rv_zip_cpu_rd_data 同一套路：译码用 ext_idx，
      * 不被 PS 事务抢读（理由见 board/rv_bridge.sv 端口注释）。 */
     logic [31:0] rv_cpu_rd_data;
+    /* ★ core_v13（2026-12-07 T4）：rec_mmio 的软核只读白名单视图（idx≥64 的一小撮：
+     * idx64/65/70/81）。与 rv_bridge 的 cpu_rd_data 按位或 —— 两边表不重叠，
+     * 都不在表里的 idx≥64 恒 0（**默认拒绝**，不回邻居的值）。 */
+    logic [31:0] rec_cpu_rd_data;
 
     board_top #(
         .IROM_WORDS (IROM_WORDS),
@@ -326,13 +330,15 @@ module board_top_ps_rec #(
                        ? rv_deep_cpu_rd_data
                        : ((ext_idx >= 7'd26) && (ext_idx <= 7'd33))
                          ? rv_zip_cpu_rd_data
-                         /* ★ core_v13（2026-12-07）：idx79/80 是 RV_TASK/RV_ACK
-                          * 邮箱，软核必须从**自己那一份**译码里读（rv_bridge 的
-                          * cpu_rd_data）。走 mmio_rdata_comb 的话，PS 一发事务
-                          * 就把 idx 抢走 ⇒ 软核偶发认错任务，而结果看起来完全正常。
-                          * 区间互不重叠（16..20 / 26..33 / 79..80），先后只是行文顺序。 */
-                         : ((ext_idx >= 7'd79) && (ext_idx <= 7'd80))
-                           ? rv_cpu_rd_data
+                         /* ★ core_v13（2026-12-07）：idx≥64 走**软核第二视图**：
+                          * rv_bridge 的白名单（79 RV_TASK / 80 RV_ACK）与 rec_mmio
+                          * 的白名单（64/65/70/81）按位或。两边都不在表里 ⇒ 恒 0。
+                          * 走 mmio_rdata_comb 的话，PS 一发事务就把 idx 抢走 ⇒
+                          * 软核偶发认错任务 / 读到邻居寄存器，而结果看起来完全正常。
+                          * ★ 默认拒绝是刻意的：**不许**回"邻居寄存器的值"（那正是
+                          * rvz=badcmp 那一类静默错帧的成因）。要加号就加进两张表之一。 */
+                         : (ext_idx >= 7'd64)
+                           ? (rv_cpu_rd_data | rec_cpu_rd_data)
                            : mmio_rdata_comb;
 
     /* ================= 2b. v2.3 Tier2：软核桥（IROM 写窗口 + 发布寄存器）================= */
@@ -584,6 +590,9 @@ module board_top_ps_rec #(
         .clk (fclk), .rst (rst),
         .we (m_req & m_we), .idx (mmio_idx), .wdata (m_wdata),
         .rdata (mmio_rdata_comb), .rv_rdata (rv_all_rdata),
+        /* ★ core_v13（2026-12-07 T4）：软核只读白名单视图（idx≥64 的 64/65/70/81） */
+        .cpu_rd_idx  (ext_idx),
+        .cpu_rd_data (rec_cpu_rd_data),
 
         // I2C：本工程不接器件，全部钉住
         .h_scl_oe (), .h_sda_oe (), .h_sda_rd (1'b1),
