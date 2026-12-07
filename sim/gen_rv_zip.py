@@ -392,7 +392,7 @@ def _emit_call(a, imm):
     a("jal ra, emit")
 
 
-def build_program():
+def build_program(oneshot=False):
     """The RVZ-v2 compressor.  Register plan:
 
         s0  IROM data window 0x0002_0000      s7  w  (block bit width / 12 = escape)
@@ -415,6 +415,12 @@ def build_program():
     more than 9 bits is *escaped*: the header says 12 and the 16 samples go out
     as raw 12-bit values (the sample loop stashes them at s9+64 while it computes
     the residuals, so the pack loop can be reused verbatim).
+
+    `oneshot=True` is for the resident dispatcher (sim/gen_rv_dispatch.py, D1):
+    it drops the three identity publications (idx55/57/59 -- the dispatcher owns
+    them), drops the idx32 tap_ready poll (the task word *is* the trigger) and
+    ends in a park sentinel instead of `j loop`.  The default (False) is what
+    produces sim/prog_zip.hex and sw/ps/rv_zip_prog.h, byte for byte unchanged.
     """
     a = ZipAsm()
 
@@ -424,32 +430,44 @@ def build_program():
     a("lui s9, 0x%X" % (STAGING_ADDR >> 12))  # 0x0002_4000 block staging
     a("lui a1, 0x%X" % (CRC_ADDR >> 12))      # 0x0002_1000 CRC32 table base
     a("li s4, 16")                     # 16 samples per block（v2；块数是 64）
-    # idx55 FEATVER = 0x46540001
-    a("lui t0, 0x46540")
-    a("addi t0, t0, 1")
-    a("sw t0, 0x%03X(s1)" % MM_FEAT)
-    # idx57 RV_MAGIC = 0x53434F50
-    a("lui t0, 0x53435")
-    a("addi t0, t0, -176")             # 0x53435000 - 0xB0
-    a("sw t0, 0x%03X(s1)" % MM_MAGIC)
-    # idx59 = low 16 bits of the IROM header word (16368)
-    a("lui t0, 0x10")                  # 0x10000
-    a("add a7, s0, t0")                # 0x0003_0000
-    a("addi a7, a7, -64")              # 0x0002_FFC0
-    a("lw t1, 0(a7)")
-    a("slli t1, t1, 16")
-    a("srli t1, t1, 16")               # words[15:0]
-    a("sw t1, 0x%03X(s1)" % MM_WORDS)
+    # ★ oneshot（sim/gen_rv_dispatch.py 的常驻分派器）：身份发布由分派器负责
+    #   （idx55 = 0x46540003 表明"常驻的是分派器镜像"），本函数体不再覆盖它；
+    #   默认路径（oneshot=False）逐字节不变。
+    if not oneshot:
+        # idx55 FEATVER = 0x46540001
+        a("lui t0, 0x46540")
+        a("addi t0, t0, 1")
+        a("sw t0, 0x%03X(s1)" % MM_FEAT)
+        # idx57 RV_MAGIC = 0x53434F50
+        a("lui t0, 0x53435")
+        a("addi t0, t0, -176")             # 0x53435000 - 0xB0
+        a("sw t0, 0x%03X(s1)" % MM_MAGIC)
+        # idx59 = low 16 bits of the IROM header word (16368)
+        a("lui t0, 0x10")                  # 0x10000
+        a("add a7, s0, t0")                # 0x0003_0000
+        a("addi a7, a7, -64")              # 0x0002_FFC0
+        a("lw t1, 0(a7)")
+        a("slli t1, t1, 16")
+        a("srli t1, t1, 16")               # words[15:0]
+        a("sw t1, 0x%03X(s1)" % MM_WORDS)
 
     # ---- main loop (spec §3.1) -------------------------------------------
-    a.label("loop")
-    a("lw t0, 0x%03X(s1)" % MM_RES_ST)               # idx32 RES_ST
-    a("sw x0, 0x%03X(s1)" % MM_PLSEQ)               # idx56 heartbeat (+1 in hardware)
-    a("andi t1, t0, 1")
-    a("beqz t1, loop")                 # !tap_ready -> nothing to do
-    a("andi t1, t0, 2")
-    a("bnez t1, loop")                 # previous frame not acked yet
-    a("sw x0, 0x%03X(s1)" % MM_RES_ADDR)               # idx28 = 0: take the frame, wptr = 0
+    if oneshot:
+        # ★ 常驻分派器模式：任务字已经说明"该压一帧"，所以**不轮询 idx32**
+        #   （那是"ARM 武装了一帧"的门；分派器模式下由 PS 在写任务字之前 arm）。
+        #   仍然先写 idx28=0：清结果区写指针，并在真板上消费 tap_ready
+        #   （board/rv_zip.sv:269-277 只有 tap_ready=1 时才置 tap_busy，
+        #    而 idx30 的发布又在 rv_zip.sv:292 门控在 tap_busy 上）。
+        a("sw x0, 0x%03X(s1)" % MM_RES_ADDR)
+    else:
+        a.label("loop")
+        a("lw t0, 0x%03X(s1)" % MM_RES_ST)               # idx32 RES_ST
+        a("sw x0, 0x%03X(s1)" % MM_PLSEQ)               # idx56 heartbeat (+1 in hardware)
+        a("andi t1, t0, 1")
+        a("beqz t1, loop")                 # !tap_ready -> nothing to do
+        a("andi t1, t0, 2")
+        a("bnez t1, loop")                 # previous frame not acked yet
+        a("sw x0, 0x%03X(s1)" % MM_RES_ADDR)               # idx28 = 0: take the frame, wptr = 0
     a("li s10, -1")                    # CRC init 0xFFFF_FFFF
     a("mv s11, x0")                    # len = 0
     a("mv a5, x0")                     # word buffer
@@ -556,7 +574,13 @@ def build_program():
     a("xori s10, s10, -1")             # xorout
     a("sw s10, 0x%03X(s1)" % MM_RES_CRC)              # idx31 CRC32
     a("sw s11, 0x%03X(s1)" % MM_RES_LEN)              # idx30 len -> publish (done=1)
-    a("j loop")
+    if oneshot:
+        # ★ 函数体结束：停在这里等分派器补一条 `j <done>`（见 build_body()）。
+        #   不能 `ret`：本函数体内部用 ra 调 emit（jal ra, emit），ra 已被覆盖。
+        a.label("dispatch_park")
+        a("j dispatch_park")
+    else:
+        a("j loop")
 
     # ---- emit: a0 = byte -> CRC32 + little-endian word into idx29 --------
     a.label("emit")
@@ -620,6 +644,24 @@ def build_image():
     img += CRC_TABLE
     assert len(img) == IMAGE_WORDS
     return img
+
+
+def build_body():
+    """One-shot RVZ body for the resident dispatcher (sim/gen_rv_dispatch.py).
+
+    Returns (words, park_index).  `park_index` is the word index of the
+    `dispatch_park: j dispatch_park` sentinel the body ends with; the dispatcher
+    generator patches that one word into `j <its done label>` when it places the
+    body at its final address.  The body is position independent (every branch /
+    jump inside it is PC-relative and it never `lui`s a *code* address), so it can
+    be placed at any word offset >= 0 without a relocation pass.
+
+    `sim/prog_zip.hex` and `sw/ps/rv_zip_prog.h` do NOT come from this path --
+    they come from build_image()/build_program() and stay byte-identical.
+    """
+    words = build_program(oneshot=True)
+    labels, _total = _LAST_ASM._layout()
+    return words, labels["dispatch_park"] // 4
 
 
 # ---------------------------------------------------------------------------

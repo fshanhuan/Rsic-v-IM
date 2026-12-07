@@ -140,7 +140,7 @@ HDR_ADDR  = IROM_BASE + HDR_WORD * 4      # 0x0002_FFC0
 # 2. The program
 # ---------------------------------------------------------------------------
 
-def build_program():
+def build_program(oneshot=False):
     """Full-depth MIN/MAX envelope.  Register plan:
 
         s0  IROM data window 0x0002_0000      s5  min of this bucket
@@ -148,6 +148,7 @@ def build_program():
         s2  bucket index b (0..1023)          s7  end address of this bucket
         s3  G = n / 1024 (points per bucket)  s9  seq of the last served request
         s4  n (points to scan)                a7  descriptor base 0x0002_FFD8
+        (oneshot 模式下 s4 是**输入**：调用者跳进来之前就把 n 放进 s4)
         t0  address k inside the bucket       t1  value read back
         t2/t3  scratch for the descriptor checks
 
@@ -158,55 +159,74 @@ def build_program():
     inner loop does NOT poll idx18.valid (that would cost 2 extra instructions
     per point = +21 ms on a full-depth scan).  If a board ever returns the
     previous value here, that assumption is the first thing to re-check.
+
+    `oneshot=True` is for the resident dispatcher (sim/gen_rv_dispatch.py, D1):
+    no descriptor word 16374 (no magic/buckets/n validation, no seq de-dupe, no
+    idx55/57/59 identity publication -- the dispatcher owns those), **n arrives in
+    s4 from the caller** (runtime value, see build_body()), and the body ends in a
+    park sentinel instead of `j loop`.  The default (False) is what produces
+    sim/prog_deep.hex and sw/ps/rv_deep_prog.h, byte for byte unchanged (it still
+    reads n from IROM word 16375 and validates the descriptor exactly as before).
     """
     a = DeepAsm()
 
     # ---- prologue: bases + identity (same three publications as the others)
     a("lui s0, 0x%X" % (IROM_BASE >> 12))     # 0x0002_0000
     a("lui s1, 0x%X" % (MMIO_BASE >> 12))     # 0x1000_0000
-    # a7 = descriptor base 0x0002_FFD8 = 0x30000 - 40
-    a("lui t0, 0x10")
-    a("add a7, s0, t0")                       # 0x0003_0000
-    a("addi a7, a7, -40")                     # 0x0002_FFD8 (word 16374)
-    # idx55 FEATVER = 0x46540002
-    a("lui t0, 0x46540")
-    a("addi t0, t0, 2")
-    a("sw t0, 0x%03X(s1)" % MM_FEAT)
-    # idx57 RV_MAGIC = 0x53434F50
-    a("lui t0, 0x53435")
-    a("addi t0, t0, -176")                    # 0x53435000 - 0xB0
-    a("sw t0, 0x%03X(s1)" % MM_MAGIC)
-    # idx59 = low 16 bits of the IROM header word (16368)
-    a("lui t0, 0x10")
-    a("add t1, s0, t0")                       # 0x0003_0000
-    a("addi t1, t1, -64")                     # 0x0002_FFC0
-    a("lw t2, 0(t1)")
-    a("slli t2, t2, 16")
-    a("srli t2, t2, 16")                      # words[15:0]
-    a("sw t2, 0x%03X(s1)" % MM_WORDS)
-    a("mv s9, x0")                            # no request served yet
+    if not oneshot:
+        # a7 = descriptor base 0x0002_FFD8 = 0x30000 - 40
+        a("lui t0, 0x10")
+        a("add a7, s0, t0")                       # 0x0003_0000
+        a("addi a7, a7, -40")                     # 0x0002_FFD8 (word 16374)
+        # idx55 FEATVER = 0x46540002
+        a("lui t0, 0x46540")
+        a("addi t0, t0, 2")
+        a("sw t0, 0x%03X(s1)" % MM_FEAT)
+        # idx57 RV_MAGIC = 0x53434F50
+        a("lui t0, 0x53435")
+        a("addi t0, t0, -176")                    # 0x53435000 - 0xB0
+        a("sw t0, 0x%03X(s1)" % MM_MAGIC)
+        # idx59 = low 16 bits of the IROM header word (16368)
+        a("lui t0, 0x10")
+        a("add t1, s0, t0")                       # 0x0003_0000
+        a("addi t1, t1, -64")                     # 0x0002_FFC0
+        a("lw t2, 0(t1)")
+        a("slli t2, t2, 16")
+        a("srli t2, t2, 16")                      # words[15:0]
+        a("sw t2, 0x%03X(s1)" % MM_WORDS)
+        a("mv s9, x0")                            # no request served yet
 
     # ---- main loop: heartbeat, then look for a new descriptor --------------
-    a.label("loop")
-    a("sw x0, 0x%03X(s1)" % MM_PLSEQ)         # idx56: rv_bridge bumps the counter
-    a("lw t0, 12(a7)")                        # seq
-    a("beq t0, s9, loop")                     # already served this one
-    a("lw t1, 0(a7)")                         # {16'h4A31, buckets}
-    a("srli t2, t1, 16")
-    a("li t3, 0x%X" % REQ_MAGIC)
-    a("bne t2, t3, loop")                     # not a deep-envelope request
-    a("slli t1, t1, 16")
-    a("srli t1, t1, 16")                      # buckets
-    a("li t2, %d" % BUCKETS)
-    a("bne t1, t2, loop")                     # buckets is fixed at 1024
-    a("lw s4, 4(a7)")                         # n
-    a("andi t2, s4, %d" % (BUCKETS - 1))
-    a("bnez t2, loop")                        # n % 1024 != 0 -> not ours
-    a("li t2, %d" % BUCKETS)
-    a("bltu s4, t2, loop")                    # n < 1024 -> not ours
+    if oneshot:
+        pass    # 常驻分派器模式（sim/gen_rv_dispatch.py）：任务字就是触发 —— **没有**
+                # descriptor 读、没有 magic/buckets 校验、没有 seq 去重、也不做身份发布
+                # （分派器负责 idx55/57/59）。
+                # ★★ n **不是常量**：调用者必须在跳进来之前把 n 放进 s4（本函数的寄存器
+                #   规划里 s4 就是 n）。分派器的做法是 n = idx79[31:24] * 1024，并在
+                #   body 前面判 1 <= k <= 128（非法就 ACK[26]=err，根本不进来）。
+                #   所以这一支既不设 s4、也不碰描述字 16375。
+    else:
+        a.label("loop")
+        a("sw x0, 0x%03X(s1)" % MM_PLSEQ)         # idx56: rv_bridge bumps the counter
+        a("lw t0, 12(a7)")                        # seq
+        a("beq t0, s9, loop")                     # already served this one
+        a("lw t1, 0(a7)")                         # {16'h4A31, buckets}
+        a("srli t2, t1, 16")
+        a("li t3, 0x%X" % REQ_MAGIC)
+        a("bne t2, t3, loop")                     # not a deep-envelope request
+        a("slli t1, t1, 16")
+        a("srli t1, t1, 16")                      # buckets
+        a("li t2, %d" % BUCKETS)
+        a("bne t1, t2, loop")                     # buckets is fixed at 1024
+        a("lw s4, 4(a7)")                         # n
+        a("andi t2, s4, %d" % (BUCKETS - 1))
+        a("bnez t2, loop")                        # n % 1024 != 0 -> not ours
+        a("li t2, %d" % BUCKETS)
+        a("bltu s4, t2, loop")                    # n < 1024 -> not ours
 
     # ---- accepted: G = n / 1024 (a shift: buckets is 2^10, so no divider) --
-    a("mv s9, t0")                            # remember seq
+    if not oneshot:
+        a("mv s9, t0")                        # remember seq
     a("srli s3, s4, 10")                      # G = n >> 10
     a("sw x0, 0x%03X(s1)" % MM_RES_ADDR)      # idx28 = 0: wptr = 0 (also clears tap_ready)
     a("mv s2, x0")                            # b = 0
@@ -252,7 +272,12 @@ def build_program():
     a("sw t1, 0x%03X(s1)" % MM_DP_CTL)        # idx19.bit0 = 1 → DP done（唯一的完成信号）
     a("li t1, %d" % BUCKETS)
     a("sw t1, 0x%03X(s1)" % MM_RES_LEN)       # idx30：被 tap_busy 门控 ⇒ 本档无效
-    a("j loop")
+    if oneshot:
+        # ★ 函数体结束：停在这里等分派器补一条 `j <done>`（见 build_body()）。
+        a.label("dispatch_park")
+        a("j dispatch_park")
+    else:
+        a("j loop")
 
     code = a.assemble()
     global _LAST_ASM
@@ -288,6 +313,33 @@ def build_image():
     """code + 0 fill to IMAGE_WORDS (the CPU never runs past `j loop`)."""
     code = build_program()
     return list(code) + [0] * (IMAGE_WORDS - len(code))
+
+
+def build_body():
+    """One-shot envelope body for the resident dispatcher (sim/gen_rv_dispatch.py).
+
+    **The caller must put n in s4 before jumping in** -- that is the register the
+    standalone program also uses for "points to scan" (see the register plan), and
+    it is how n stays a *runtime* value: the dispatcher computes n = k*1024 from
+    idx79[31:24] and validates 1 <= k <= 128 before it jumps.  That is the whole
+    point of the dispatcher version: `FMT 6` must work for every PRE (n from 1024
+    to 131072), and in resident mode there is no IROM descriptor write (that would
+    need HOLD=1, i.e. exactly the stop-and-reload we are removing).
+
+    Returns (words, park_index).  `park_index` is the word index of the
+    `dispatch_park: j dispatch_park` sentinel the body ends with; the dispatcher
+    generator patches that one word into `j <its done label>` when it places the
+    body at its final address.  The body is position independent (all internal
+    branches/jumps are PC-relative, and the only `lui`s are data addresses), so
+    it can be placed at any word offset without a relocation pass.
+
+    `sim/prog_deep.hex` and `sw/ps/rv_deep_prog.h` do NOT come from this path --
+    they come from build_image()/build_program() and stay byte-identical (that
+    path keeps reading n from IROM word 16375).
+    """
+    words = build_program(oneshot=True)
+    labels, _total = _LAST_ASM._layout()
+    return words, labels["dispatch_park"] // 4
 
 
 # ---------------------------------------------------------------------------
