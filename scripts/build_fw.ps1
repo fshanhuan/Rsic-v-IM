@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 # =============================================================================
 # scripts/build_fw.ps1  --  build the ARM firmware that runs on the Zynq PS.
 #
@@ -124,7 +124,11 @@ if (-not $FwVer)  { $FwVer  = [string]$env:FW_VER }
 if (-not $FwVer)  { $FwVer  = Get-GitTagVersion }
 if (-not $FwVer)  { $FwVer  = '1.0.0' }
 if (-not $BitTag) { $BitTag = [string]$env:BIT_TAG }
-if (-not $BitTag) { $BitTag = 'core_w5ai' }
+# ★ v1.4.1：缺省位流标签 = **当前发行态**（`core_v15`，v1.4.0/v1.4.1 共用这颗）。
+#   以前缺省是 `core_w5ai`：不带 -BitTag 编出来的固件会印 `bit=core_w5ai`，
+#   与板上那颗对不上 —— 而 `fw=/bit=` 这串正是"三件套同源"的自证（见 docs/位流与构建清单 §4）。
+#   要编历史固件仍可显式 `-BitTag core_w5ai`（或设 `$env:BIT_TAG`）。
+if (-not $BitTag) { $BitTag = 'core_v15' }
 if (-not $XdcVer) { $XdcVer = [string]$env:XDC_VER }
 if (-not $XdcVer) { $XdcVer = 'v1' }
 

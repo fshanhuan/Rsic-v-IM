@@ -64,6 +64,16 @@
   （实测报 "FMT 4 一共吐了 10240 点"）。
 - **`board_regress` 段 G 从 4 条涨到 6 条**：G.5 `STAT rvz=ok`（分派器下 RVZ 真的
   走任务字、且逐点比对通过）、G.6 `verify_rvz.py` 独立解码。**上板 6/6 PASS**。
+- **`build_fw.ps1` 的缺省 `-BitTag` 从 `core_w5ai` 改成 `core_v15`**：不带参数编出来的
+  就是与板上那颗同源的发行固件（`fw=1.4.1 bit=core_v15`，ELF sha 逐字节可复现
+  = `2A04D56F…`）。以前缺省是 `core_w5ai`，一不显式给 `-BitTag` 就印出错的 `bit=`。
+- **`build_fw.ps1` 补 UTF-8 BOM**（它是含中文的 `.ps1`，之前没有 BOM 是侥幸）：
+  Windows PowerShell 5.1 按 ANSI 读 BOM-less 文件时，某些汉字的字节对会把**换行吃掉**，
+  于是**下一行代码被并进上一行注释**。本轮实测到的症状：`$BitTag` 的缺省赋值被吞，
+  编出来的固件印 `bit=`（空）而构建"成功"。带 BOM 后一切正常 ——
+  这就是 `docs/交接_v1.4.0` §8 第 3 条坑的**另一个变种**（不是写坏文件，是**静默改语义**）。
+- 上板默认 **24 条**（A5+B4+C3+D5+E1+G6）、`-Only F` +3；`board_regress.ps1` 的缺省
+  三件套也一并改成当前发行态（`core_v15` + 它的 `ps7_init.tcl` + `-BitTag core_v15`）。
 
 ### 未做（明确写）
 
