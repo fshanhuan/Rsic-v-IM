@@ -1,4 +1,4 @@
-# QUICKSTART —— 三条命令上手（v1.0.0）
+# QUICKSTART —— 三条命令上手（v1.4.1）
 
 > 目标：**5 分钟内看到波形**，或者在没有板子的机器上**确认仓库是绿的**。
 > 细节都指向别的文档，这里只给最短路径。文档地图见 [`README.md`](README.md)。
@@ -57,7 +57,7 @@ python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
 
 ```powershell
 python tools\jtag_shell.py --cmd "VER" --from-banner COM13
-#   期望： # VER fw=1.0.0 bit=core_v1 xdc=v1
+#   期望： # VER fw=1.4.1 bit=core_v15 xdc=v1
 python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 JTAG 邮箱）
 ```
 
@@ -76,7 +76,7 @@ python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 J
 
 ```powershell
 powershell -NoProfile -File scripts\offline_gate.ps1
-#   期望最后：42 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
+#   期望最后：43 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
 ```
 
 单件自测（都无 Qt、无硬件依赖）：
@@ -100,6 +100,6 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 - 想改命令/帧：读 [`协议_v1.md`](协议_v1.md) §2–§3；
 - 想改寄存器/RTL：先看 [`寄存器表_v1.md`](寄存器表_v1.md)（**新号必须先登记**）；
 - 想知道"现在到底成没成"：[`上板记录_v1.md`](上板记录_v1.md) + `../README.md` 的"当前状态"；
-- 接手下一轮：[`交接_上下文.md`](交接_上下文.md) §12.5（踩过的坑）与 §12.6（开场命令）。
+- 接手下一轮：[`交接_v1.4.1_与_后续计划.md`](交接_v1.4.1_与_后续计划.md)（现状 §1、契约变化 §4、坑清单 §8、开场命令 §9）。
 
 License: CC BY 4.0

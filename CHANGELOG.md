@@ -3,6 +3,92 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.4.1] - 2026-12-07
+
+**把 v1.4.0 交出去的四件事一起收口**：RVZ 也走任务字（B1 的另一半）、退役
+`RVLOAD zip` 腾出 OCM、`STAT denv=` 不再说谎、`FEATX` 在错的镜像下明确 501。
+**位流没换**（仍是 `core_v15`）—— 这一版全部是固件 + 工具 + 文档。
+
+### 新增（B1：RVZ 走任务字；v1.4.0 只做了深包络那半）
+
+- **`rv_img_can_zip()` → `rv_img_zip_mode()`**（1 = 内置 zip 镜像自己轮询
+  `idx32`；2 = 常驻分派器，由 PS 投 `task 1`；0 = 压不了）。分派器还要 `RTL_CAPS.bit4`。
+- **`rv_task_run()` 拆成 `rv_task_post()` + `rv_task_wait()`**：RVZ 的投递与等完之间
+  **必须**夹着 `fifo_drain()` —— 分派器的 zip 体一进去就写 `idx28` 取帧，而
+  `tap_ready` 要等第 1024 个样本被弹出才立起来（`board/rv_zip.sv:232-240`）。
+  顺序错了的症状是"体跑完了、`idx30` 发布被 `tap_busy` 挡掉"（`rv_zip.sv:292`）⇒
+  `res_done` 永远 0 ⇒ 每帧白等 222 ms。所以硬顺序是
+  **ack(`idx30=0`) → arm(`idx32`) → 这一帧弹完 → post(`idx79`) → wait(done) → 拉结果**。
+- **帧内投递不许说话**（`quiet=1`）：那时正在发二进制帧流，插一行 ASCII 会让 PC 侧
+  CRC 当场崩。失败只落在 `STAT` 上：`rvz=skip` + `rvzs` 最高位置 1（正常值 bit31 恒 0）。
+- **`rvz_fetch()` 多一个 `spin_max`**：任务字模式下传 **1**（已经等过 ACK done，
+  发布必然已经发生）；再等 200 ms 只会把真故障伪装成"慢"。
+- **host 假模型里真的建了分派器**（v1.4.0 只记账）：`g_host_rv_ack` /
+  `g_host_zip_pending` / `g_host_task_runs`，冻结之后**等任务字**才压。这是唯一能
+  在离线判"顺序对不对"的手段 —— 顺序错 → 永远 pending → 固件超时 → 判据红。
+
+### 修复（三处"说谎"）
+
+- **A.2 `STAT denv=` 三态**：原来只认 `0x46540002` ⇒ 载分派器时报 `none`，而 `FMT 6`
+  明明能跑（task 2）。现在 `none / img / dispatch` 三态，判据在 `deep_env_hdr()` 一处。
+  载分派器跑完一轮后是 **`denv=dispatch/1024`**（上板实证，见 §上板记录 25.3）。
+- **A.3 `FEATX` 的前置判据**：只在内置载入镜像（`featver=0x46540001`）下成立。
+  以前是"撞上去再说"：深包络镜像/分派器都不认 `0xF00D`，于是白等 200 ms 回 503；
+  更糟的是这条命令**已经把 1024 字帧数据写进 IROM** ⇒ 常驻分派器被写成垃圾
+  （现场只看到"FEATX 超时"）。现在：**写 IROM 之前**就 501 + 指路，
+  host 判据用 IROM 写计数钉住"一个词都不写"。
+- **A.4 `capture.py` 开头"丢帧"是误判**：`-Only F` 抓包里 `PRE 127` 那份 587 KB
+  **全是 CSV 文本帧**（`CAP <seq> 1024 v0,v1,…`），二进制帧解析器当然数不到。
+  实测：`cap_20261207_213810.bin` 587,618 B 文本 + 130 帧二进制（128×FMT 4 + 2×ENV），
+  一帧没丢。**已知行为，不必修**。
+
+### 变更（C.1：`RVLOAD zip` 退役，OCM −4,528 B）
+
+- 删掉 `#include "rv_zip_prog.h"` 与 `zip` 词源；`RVLOAD zip` 回
+  `501 not_impl (RVLOAD zip retired in v1.4.1: use RVLOAD dispatch)`。
+  理由：那份镜像 **5,120 B const**，而它能做的事分派器全会（RVZ = task 1）。
+  文件本身留在仓库（`tb_rv_zip_prog`、`gen_drift` 仍拿它比对），只是**不编进固件**。
+- OCM：`_irq_stack_top` **0x19CA0 → 0x18AF0**（−4,528 B）、`_sd_buf_base` 0x1A000 → **0x19000**、
+  `_sd_buf_size` 0x5FF0 → **0x6FF0**（28,656 B）。E.1 的目标是 `≤ 0x19600`，现在低 **0xB10**。
+  余量（4 KB 对齐后的真实值）= `0x19000 − 0x18AF0` = **1,296 B**；离 `0x1A000` 的绝对余量 = **5,392 B**。
+
+### 工具 / 门禁 / 上板回归
+
+- **新增 `tools/verify_rvz.py`**（含 `--selftest` 3/3）：用 `protocol.py` 里**自己那份**
+  RVZ 解码器把抓包里的 `FMT 3` 帧解出来，判 flags（bit4 置 / bit3 清 / bit0 清）、
+  ns、点数与 12 位范围。固件的 `rvz=ok` 是"软核自己发布的流"自证，这一条是
+  "串口上那帧 payload 也合法"的**独立**证据（两份实现互证）。
+- **`verify_deep_env.py` 修一处误判**：参照帧只认 **LE16 普通帧**（`flags == 0`）。
+  `FMT 2/3/5` 也是"非包络帧"，但它们不是"把记录区按顺序吐出来"的那一档 ——
+  段 G 末尾加一条 `FMT 3 CAP` 后，RVZ 的 1024 点混进参照，`--expect-n 3072` 直接判错
+  （实测报 "FMT 4 一共吐了 10240 点"）。
+- **`board_regress` 段 G 从 4 条涨到 6 条**：G.5 `STAT rvz=ok`（分派器下 RVZ 真的
+  走任务字、且逐点比对通过）、G.6 `verify_rvz.py` 独立解码。**上板 6/6 PASS**。
+
+### 未做（明确写）
+
+- **`period_bins` 双稳态仍未定位**：同一会话、数字参数逐位相同的两条 `FMT 5 CAP`
+  给出 512 和 341（抓包 `cap_20261207_190528`）。要定位得上示波器看 DAC 引脚
+  （怀疑 4 样点/周期时的台阶/毛刺）。段 C 因此只判确定性三条。
+- **R14（IROM 异步复位）仍然不做**（`RTL_CAPS.bit2` 恒 0）：三条理由见
+  `docs/寄存器表_v1.md` §16.6 —— 接 `cpu_rst_eff` 会丢 RVLOAD 的写、给读数据加
+  异步复位会破坏 1R1W BRAM 推断、"释放瞬间读到旧字"在 `myCPU.sv:335-345` 里不可达。
+- **`tb_bus` 那 4 项陈旧失败**：修前修后一样、不在门禁里；要么修，要么标 legacy。
+- **板级"切换延迟"仍只有 1 ms 分辨率**（台子 37..42 拍 ≈ 1 µs）。要真数字得加
+  GPIO 翻转 + 示波器。
+
+### 身份
+
+- 位流 **`core_v15`**（**未变**）：sha256
+  `C20EF4CD787E58E4A3C7FC15AD97BE243DD2F6D68818E9EA41D671F795E9DEF6`（4,045,691 B），
+  WNS 1.388 / WHS 0.020、DRC 73 全 Warning 0 Error。
+- 固件 **`fw=1.4.1 bit=core_v15 xdc=v1`**：ELF sha256
+  `2A04D56F0C59EFA0D67847DFB03FE9E13C18862F2AAA3282E969B103EC8A7472`
+  （text 55,824 / data 76 / bss 46,496）。
+- host 自测 **472 ok / 0 fail**（v1.4.0 是 457；+15 条新的 B1/B2/A2/A3/C1 判据）。
+- 离线门禁 **43 项**（16 套 TB；本版新增 `verify_rvz --selftest`，TB 未增删）；上板默认 **24 条**（A5+B4+C3+D5+E1+G6）、
+  `-Only F` +3。
+
 ## [v1.4.0] - 2026-12-07
 
 **软核终于"常驻"了**：`RVLOAD dispatch` 装一次，之后每换一个功能只是**写一个 `idx79`

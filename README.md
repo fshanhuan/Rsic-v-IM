@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v1.4.0）
+# EES331 示波器 / 记录仪（v1.4.1）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -33,7 +33,7 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态（v1.3.1）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
+**当前诚实状态（v1.4.1）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
 AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，v1.1.0 叠加
 **J1 全深度 min/max 包络**（`FMT 6`，软核读口），v1.2.0 把 **`BODE` 点数上限做到 256**
 （纯固件），v1.3.0 换新位流 **`core_v12`**：**P0-1 判据修正**（`rvz` 三态）、
@@ -43,6 +43,13 @@ v1.3.1 是**纯固件补丁**（位流 `core_v12` 一个字节没变）：`BODE 
 **v1.3.2 是 `core_v13` 位流 + 配套固件**：深存储第一次能"等真硬件沿"（`CAP t`），
 并放入软核任务字邮箱（`idx79/80`）作为"无复位切换功能"的地基。细节见
 [`CHANGELOG.md`](CHANGELOG.md) 的 v1.3.2 段与 [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §23。
+**v1.4.0 换 `core_v15`**：软核**常驻**了 —— `RVLOAD dispatch` 装一次，之后换功能只写一个
+`idx79` 任务字 + 等 ACK，不停核、不重写 IROM、不复位（`STAT plseq` 单调涨就是证据）；
+同一颗位流还修掉两个"看不见"的缺陷（MMIO 索引 6→7 位、`RTL_CAPS` 位宽截断）。
+**v1.4.1 是纯固件/工具**（位流仍是 `core_v15`）：RVZ 也走任务字、`RVLOAD zip` 退役
+（腾 5,120 B OCM）、`STAT denv=` 三态、`FEATX` 在错的镜像下明确 501。
+下一步（要仪器）：`period_bins` 双稳态定位、R14 硬化 —— 见
+[`docs/交接_v1.4.1_与_后续计划.md`](docs/交接_v1.4.1_与_后续计划.md)。
 档案 22 项判据 **19/22 已真板 PASS**；#4/#6 是契约黑名单，#15 在本硬件上物理不成立（环路上没有模拟低通）。
 七份真板夹具重放全部 0 FAIL。**"已验证 / 未达标 / 未做"三张清单在文末「当前状态」**，
 不把 SKIP 当成 PASS。
@@ -82,8 +89,8 @@ powershell -NoProfile -File scripts\offline_gate.ps1
 ```
 
 > 上板回归一条命令：`powershell -NoProfile -File scripts\board_regress.ps1` —— 刷板 +
-> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器**共 **22 条判据**（`PASS (22 checks)`；`-Only F` 另加整环真触发 3 条）。
-> 需要板子与串口，位流/ELF 由脚本自己烧；**不进离线门禁**，理由见
+> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器**共 **24 条判据**（`PASS (24 checks)`；G 段 6 条里 G.5/G.6 是 v1.4.1 新加的"RVZ 走任务字 + 独立解码"；`-Only F` 另加整环真触发 3 条）。
+> 需要板子与串口，位流/ELF 由脚本自己烧（缺省就是 `core_v15`）；**不进离线门禁**，理由见
 > [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §22.6。
 
 证据与细节：[`docs/交付_v0.2.0.md`](docs/交付_v0.2.0.md)（交付结论）、
@@ -128,7 +135,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `sim/` `msim/` `wave/` | testbench、ModelSim 运行目录、黄金波形 | Apache-2.0 |
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
-| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + 22 条判据）、`offline_gate.ps1`（离线门禁 42 项） | MIT |
+| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + **24 条判据**）、`offline_gate.ps1`（离线门禁 **43 项**） | MIT |
 | `docs/` | 寄存器表、协议、决策记录；**先看 [`docs/README.md`](docs/README.md)（文档索引）与 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)（三条命令）**；`docs/_legacy_11-22/` 是上一版文档（**只读**）。提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
@@ -191,8 +198,8 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 | 17 | `DAC <0..255>` | 软件 DAC（清 `REC_DDS` 与使能） |
 | 18 | `AWG <hz> [amp] [off] [shape]` | DDS 波形：`0-3` / `sin` / `tri` / `sq` / `saw` |
 | 19 | `BODE [points]` / `BODE <n> auto` / `BODE auto` | 扫 AWG->FFT：ARM 路径点数 **4..256**（默认 12 点档案频点，扫频期间通道被占 ≈9.4 s）；**`auto` 子模式交给 PL 扫频器**（arm **≤5 ms 返回**、`BODE auto` 取表，不占命令通道；`a=` 只有幅值、没有相位）；**扫完交还软件 DAC** —— `BODE auto` 取表后固件调 `awg_off()`（`idx22.en=0` + `idx51=0`，只摘 DDS、保留最后码值），板上不会"扫完还有波形" |
-| 20 | `RVLOAD [hex...]` | 写 IROM 并启动 RV 软核 |
-| 21 | `FEATX` | 软核 10 项特征与 ARM 比对（打 mismatch） |
+| 20 | `RVLOAD [deep\|dispatch\|hex…]` | 写 IROM 并启动 RV 软核。词源：无参 = 内置载入镜像（`FEATX` 要用它）、`deep` = 深包络镜像、**`dispatch` = 常驻分派器**（装一次之后换功能只写 `idx79` 任务字，见 [`docs/协议_v1.md`](docs/协议_v1.md) §2.5-20.1）、`hex…` = 自测。**`zip` 自 v1.4.1 退役**（回 `501` 并指路） |
+| 21 | `FEATX` | 软核 10 项特征与 ARM 比对（打 mismatch）。**只在内置载入镜像（`featver=0x46540001`）下成立**：其它镜像下在写 IROM 之前就回 `501`（v1.4.1 起） |
 
 > `STOP` = `PROD 0`、`EDGE` = `TRG`、`FMT` = `ENV` 是别名，不占 21 条名额。
 
@@ -223,40 +230,49 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 ---
 
-## 当前状态 —— **v1.3.1**
+## 当前状态 —— **v1.4.1**
 
-一条能用的示波器产品线（**v1.3.1 = v1.3.0 + 纯固件补丁**；v1.3.0 = v1.2.0 + P0-1/P2-5/J2-B；
-v1.2.0 = v1.1.0 + J2 阶段 A；v1.1.0 = v1.0.0 + J1）：
+一条能用的示波器产品线（**v1.4.1 = v1.4.0 + 纯固件/工具**；v1.4.0 = v1.3.2 + `core_v15`；
+v1.3.2 = v1.3.0 + `core_v13`；v1.3.0 = v1.2.0 + P0-1/P2-5/J2-B；v1.2.0 = v1.1.0 + J2 阶段 A；
+v1.1.0 = v1.0.0 + J1）：
 采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 + 深存储 + PL 软核帧压缩 +
 **J1 全深度 min/max 包络（现在真的能整环）** + **BODE 256 点（ARM 逐点扫 / PL 后台扫两种）**
-+ 上位机可调参，在三通道与两条串口上都有真板证据。
-**产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**；版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
++ **v1.4.0 的软核常驻（不停核换功能）** + 上位机可调参，在三通道与两条串口上都有真板证据。
+**产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**；版本变更见 [`CHANGELOG.md`](CHANGELOG.md)；
+下一轮入口见 [`docs/交接_v1.4.1_与_后续计划.md`](docs/交接_v1.4.1_与_后续计划.md)。
+
+> ★ 下面这些条目写的是 **v1.3.x 时代的实测数字**（功能一个都没退：v1.4.0/v1.4.1 只加不减），
+> 其中"位流/固件身份、门禁条数、上板条数、`RVLOAD zip`、`rvz` 判据名"这几处已按
+> **v1.4.1** 更新；要看 v1.4.x 到底加了什么，看 [`CHANGELOG.md`](CHANGELOG.md) 的头两节。
 
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_v12/.../impl_1/soc_min_wrapper.bit`（**v1.3.0 / v1.3.1 当前板上这颗**：v1.0.0 的
-  R4/R10/R11/R7/R1 + J1 的 `board/rv_deep.sv` + **J2-B 的 `board/bode_eng.sv`** + AWG 两级流水，
-  含 W3+W4+W5A+W7），sha256 `31AE6EBB…213433F`，**WNS 2.108 / WHS 0.017 / 0 failing，
-  DRC 73 条全 Warning / 0 Error**；表里的 WNS/WHS 已扣掉我们加的 UU（0.300/0.100），
-  **真实余量 setup 2.408 / hold 0.117 ns**。时序门仍是
+- 位流 `artifacts/core_v15/.../impl_1/soc_min_wrapper.bit`（**v1.4.0 / v1.4.1 当前板上这颗**：
+  v1.3.2 的 `core_v13` + **CPU 侧 MMIO 索引 6→7 位** + T4 的 `idx≥64` 软核只读白名单
+  + `RTL_CAPS.bit4`，含 W3+W4+W5A+W7），sha256
+  `C20EF4CD787E58E4A3C7FC15AD97BE243DD2F6D68818E9EA41D671F795E9DEF6`，
+  **WNS 1.388 / WHS 0.020 / 0 failing，DRC 73 条全 Warning / 0 Error**；表里的 WNS/WHS
+  已扣掉我们加的 UU（0.300/0.100），**真实余量 setup 1.688 / hold 0.120 ns**。时序门仍是
   **`WNS ≥ 0.30` 且 `WHS ≥ 0.00`**（= 真实 hold ≥0.10 ns，即"保留 100 ps 之后不许负"）。
-  上一颗 `core_v11`（0.631/0.026，真实 0.931/0.126）是 v1.1.0/v1.2.0 共用那颗；
-  `core_v1`（0.596/0.018，真实 0.896/0.118）与 `core_w5ai`（0.854/0.013，没有 UU、值不可直接比）
-  都只作历史对照
-- **v1.3.1 只改了固件（位流一个字节没变）**：`BODE auto` 取完表补 `awg_off()`（`idx22.en=0` +
-  `idx51=0`，只摘 DDS、不重装 `dac_d`），与 ARM 路径 `BODE <n>` 的收尾一致 —— 以前扫完 DDS
-  仍以 arm 时写下的 sine/100 Hz 驱动 DAC，板上"扫完还有波形"容易被当成上次 `AWG` 没关；
-  另外新增 `scripts\board_regress.ps1`：一条命令刷板 + **22 条判据**
-- 固件 **v1.3.1 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
-  `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.3.1 bit=core_v12 xdc=v1`**
-  （ELF sha256 `DA3E60DDD6FFB622C7BD2ADD48AE2D0E04FC4C96E3A99F444EE857F59C1B8026`），
-  host 自测 **444 ok / 0 FAIL**
-- **P0-1 判据修正（本版最值钱的一处）**：`rvz_feature()` 从"只看位流有没有 W7"改成三态
-  `NONE`/`NOIMG`/`READY`（`idx33==MAGIC` **且** `idx55==0x46540001` 才算 READY）。
+  LUT **38,330** / FF **30,465** / BRAM 114.5 / DSP 15。
+  上一颗 `core_v13`（v1.3.2）是 A1 深触发的位流；`core_v12`（2.108/0.017，真实 2.408/0.117）
+  是 v1.3.0/v1.3.1 那颗；`core_v11`（0.631/0.026）是 v1.1.0/v1.2.0 共用那颗 —— 都只作历史对照
+- **v1.4.1 只改了固件/工具（位流一个字节没变）**：RVZ 也走任务字（`rv_img_zip_mode()` 的
+  2 号模式：arm → 这一帧弹完 → 写 `idx79` → 等 ACK done）、**`RVLOAD zip` 退役**（回 501 指路，
+  一次腾 5,120 B OCM ⇒ `_irq_stack_top` 0x19CA0→0x18AF0、真实余量 864 B→**1,296 B**）、
+  `STAT denv=` 三态（`none`/`img`/**`dispatch`**）、`FEATX` 前置判据（错的镜像下 501 且不写 IROM）；
+  另外新增 `tools/verify_rvz.py`（FMT 3 帧的独立解码判据），`board_regress` 段 G 4→**6** 条
+- 固件 **v1.4.1 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
+  `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.4.1 bit=core_v15 xdc=v1`**
+  （ELF sha256 `2A04D56F0C59EFA0D67847DFB03FE9E13C18862F2AAA3282E969B103EC8A7472`，
+  `text 55,840 / data 76 / bss 46,480`），host 自测 **472 ok / 0 FAIL**
+- **P0-1 判据修正（v1.3.0 最值钱的一处，v1.4.1 又扩了一档）**：`rvz` 判据从"只看位流有没有 W7"
+  改成三态 `NONE`/`NOIMG`/`READY`；v1.4.1 起这个函数叫 **`rv_img_zip_mode()`**
+  （`0` = 压不了 / `1` = 内置 zip 镜像自轮询 `idx32` / `2` = 常驻分派器投 `task 1`，还要 `RTL_CAPS.bit4`）。
   装 `RVLOAD deep` 之后 `STAT rvz=skip` 且 **`rvzs=0`** —— tap 一次都不武装，每帧不再白等
   222 ms；`BODE 128` 在 **25 s 窗口内**正常回包（这条链在 BODE 补丁之前要 ≈57 s）。
-  `RVLOAD` 五条出口统一清缓存（含失败路径）
+  `RVLOAD` 每条出口统一清缓存（含失败路径）
 - **P2-5：`PRE` 0..127（131072 整环）**：`pre = 1024×k`，`PRE 127` ⇒ pre 130048 + post 1024
   = **131072**；`deep_capture()` 的等 done 超时改成 `500 + 2×(n×1000/fs)`（n=131072 ⇒ 2.75 s，
   旧的 500 ms 必然超时）。实测 `# DEEP n=131072 frames=128` +
@@ -281,8 +297,9 @@ v1.2.0 = v1.1.0 + J2 阶段 A；v1.1.0 = v1.0.0 + J1）：
   与 `MEAS vpp` 同量纲；**没有相位**（第 2 行只有 `a=`，`re=/im=` 仍走 ARM 路径）。
   `ndone` 8 位在 n=256 时饱和到 255：`STAT bauto=2/255/256` 是正常完成，
   **判完成看 `done` + `BODE_N`，不看 `ndone==n`**；与取帧抢 FIFO 时置 `pop_err` 收工
-- 门禁 `scripts\offline_gate.ps1` **42 项**（v1.3.2 加了 `tb_deep_trigopen`、`tb_rv_task`
-  与两个判据自检；此前是 `tb_rv_deep_prog` 112 pass、`tb_bode_eng` 13 pass）、
+- 门禁 `scripts\offline_gate.ps1` **43 项**（v1.4.1 加了 `verify_rvz --selftest`；v1.3.2 加了
+  `tb_deep_trigopen`、`tb_rv_task` 与两个判据自检；此前是 `tb_rv_deep_prog` 112 pass、
+  `tb_bode_eng` 13 pass）、
   `diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项、
   `tools/protocol.py`（自测，含 FMT 5 + 三条坏帧禁令）与
@@ -300,9 +317,9 @@ v1.2.0 = v1.1.0 + J2 阶段 A；v1.1.0 = v1.0.0 + J1）：
 | BODE auto（PL） | `# OK BODE auto n=256 f0=100 ratio_q16=0x0001055f armed=1` → `# BODE n=256 f=…` / `# BODE a=3095,3094,…` / `# BODE done=1`；`a=` 是 **12 位 ADC 码值**（与 `MEAS vpp` 同量纲）、**无相位**；arm **≤5 ms 返回**；`STAT bauto=2/255/256`（`ndone` 8 位在 n=256 饱和）判完成看 `done`+`BODE_N`；**扫完表后固件 `awg_off()` 交还软件 DAC**（`idx22.en=0`+`idx51=0`，上板记录 §21.4 / §22.2） |
 | P0-1 `rvz` 三态 | `RVLOAD deep` 后 `featver=0x46540002`、`STAT rvz=skip` 且 **`rvzs=0`**（tap 一次都没武装）；`BODE 128` 在 **25 s 窗口内**正常回包（这条链在 BODE 补丁之前 ≈57 s，上板记录 §21.2） |
 | 整环深存储 | `PRE 127` → `# DEEP n=131072 frames=128` → `# DEEP_ENV buckets=1024 n=131072 groups=128 min=573 max=2671`；`tools/verify_deep_env.py` 同一份冻结记录**逐桶 1024/1024 完全相等**；回读 128 帧 ≈23 s @115200（上板记录 §21.3） |
-| 帧型 | `FMT 1/2/3/4/5/6` 全部上线：`FMT 3` 真板 `rvz=ok`（帧 `flags=0x08`，协议解码 1024 点）、`FMT 4` `# DEEP n=3072 frames=3`、`FMT 5` `period_bins=1024 zero=2 rms=18…24`、`FMT 6` 见下一行 |
+| 帧型 | `FMT 1/2/3/4/5/6` 全部上线：`FMT 3` 真板 `rvz=ok`（帧 `flags=0x10`(RVZ)，协议解码 1024 点；v1.4.1 起分派器下也走这条 = `task 1`）、`FMT 4` `# DEEP n=3072 frames=3`、`FMT 5` `period_bins=1024 zero=2 rms=18…24`、`FMT 6` 见下一行 |
 | J1 全深度包络 | `FMT 6`：先 `RVLOAD deep`（`featver=0x46540002`）+ `PRE n`/`FMT 4`/`CAP` 冻结一帧，再 `FMT 6` 出 **2 帧 ENV**（512 对/帧，2061 B）+ `# DEEP_ENV`；实测 **n=3072（G=3）**、**n=9216（G=9）** 与 **n=131072（整环）** 三种深度，`tools/verify_deep_env.py` 用同一份冻结记录**逐桶比对 1024/1024 桶完全相等** |
-| W7 软核压缩 | `RVLOAD words=1280 … img=zip`；v2 流头 `52 5A 02 40`；29 kHz 三角 1608 B、稀疏折点 448 B、1 kHz 自环 1068 B |
+| W7 软核压缩 | `RVLOAD dispatch`（`task 1`）产出同一份流：v1.4.1 实测 `STAT rvz=ok rvzn=228 rvzc=7783b8f1 rvzf=445`（912 B / 44.5%），`tools/verify_rvz.py` 独立解码 1024 点；v2 流头 `52 5A 02 40`；29 kHz 三角 1608 B、稀疏折点 448 B、1 kHz 自环 1068 B（`RVLOAD zip` 自 v1.4.1 退役） |
 | 快档串口 | 28 个候选速率逐一试读，**只有 `--baud 1843200` 能读出 `# VER/# PLCHK/# STAT`**；`--fast` = 同义 |
 
 ### ⚠️ 未达标（有数、有原因，**不是** PASS）
