@@ -183,8 +183,11 @@
  * 包含 —— estim.h 靠 SCOPE_V1_H 哨兵判断 u16/u32 是否已定义（见 estim.h 头注释）。
  * 它自己的 FFT 暂存/过零表（10 KB）在 estim.c 的 .bss 里，不占本文件的预算。 */
 #include "estim.h"
-#include "rv_zip_prog.h"  /* W7：RVLOAD zip 的内置镜像（sim/gen_rv_zip.py 生成；
-                           * 现在是**占位版 1 字**，真镜像由 lead 之后重新生成） */
+/* ★ v1.4.1（C.1）：`rv_zip_prog.h` **不再包含** —— `RVLOAD zip` 已退役。
+ * 那份镜像是 5,120 B 的 const，而它做的每一件事常驻分派器都能做（RVZ = task 1，
+ * 深包络 = task 2），留着只为"少写一个词"白占 OCM（当时余量只剩 864 B）。
+ * 文件本身还在（`sim/gen_rv_zip.py` 的产物、`tb_rv_zip_prog` 与门禁的 gen_drift
+ * 还拿它比对），只是不编进固件。 */
 #include "rv_deep_prog.h" /* v3.11（J1）：RVLOAD deep 的内置镜像
                            * （sim/gen_rv_deep.py 生成，featver=0x46540002） */
 /* ★ v1.4.0（B1）：**常驻分派器**镜像（`sim/gen_rv_dispatch.py` 生成）。
@@ -1294,11 +1297,19 @@ static u32 g_host_deep_present = 1U;
 static u32 g_host_rtl_caps;
 static u32 g_host_deep_trigopen;
 static u32 g_host_deep_force_writes;
-/* ★ v1.4.0（B1）：任务字邮箱的**记账**（本版不建假分派器 —— 真的那一个在 core_v15 上板验）。
- * 唯一的用处是把"固件有没有在 bit4=0 的情况下**还是写了** idx79"变成可判的事：
- * 写了就是 bug（它该在写之前就 501）。 */
+/* ★ v1.4.0（B1）：任务字邮箱的**记账**；v1.4.1 起它旁边的三个变量把"假分派器"
+ * 真的建了出来 —— 因为固件现在会写任务字并**等** ACK，模型不给回应就只能测超时。
+ *   g_host_rv_ack       idx80 的读回（PS 等的就是它：{task, epoch, busy/done}）
+ *   g_host_zip_pending  1 = 有一帧已冻结、正等任务字（分派器模式的 zip 入口）
+ *   g_host_task_runs    真跑了几个任务（判据："一帧只该有一次 task 1"）
+ * ★ 为什么非要建模：v1.4.0 那个"不建假分派器"的版本只能判"bit4=0 时有没有乱写"，
+ *   而 B.1 的正确性恰恰在**顺序**上（arm → 冻结 → 任务字），顺序错了只有模型
+ *   能看出来（真板要示波器）。 */
 static u32 g_host_rv_task;
 static u32 g_host_rv_task_writes;
+static u32 g_host_rv_ack;
+static u32 g_host_zip_pending;
+static u32 g_host_task_runs;
 
 /* --- v3.11（J1）：假 DP 读口（idx16..20）+ 假"深包络软核"---------------------
  * 真硬件：软核写 idx16 = 一次记录区读，下一拍 idx17 给数据；本模型按同一形状建模：
@@ -1333,24 +1344,17 @@ static u32 host_dp_word(u32 k)
 static u32 g_host_no_w3;
 static u32 g_host_xadc_go_dead;
 
-/* 冻结 + 假软核跑一趟（第 1024 个**被弹出**的样本落盘那一拍调用，见上面的注释）。
- * 调用点已经清掉 g_host_tap_arm（= RTL 的 tap_arm<=0），这里只负责换半区 + 发布。 */
-static void host_zip_freeze(void)
+/* 假软核"压一帧"的那一半（v1.4.1 从 host_zip_freeze 拆出来）：
+ * 声明取走冻结帧（清 tap_ready）→ 压缩 → 发布 res_len/res_crc/res_done + pub_cnt。
+ * 拆出来的理由：**常驻分派器模式下这一段不是冻结那一拍发生的**，而是等 PS 写完
+ * 任务字之后（真 RTL 的 zip 体入口就是任务字）。所以冻结只"备好一帧"，
+ * 谁来压由调用者决定。 */
+static void host_zip_run(void)
 {
     u16 v[HOST_ZIP_TAP_N];
     u8  buf[2048];
     u32 i, nbytes, len, crc, word;
 
-    g_host_tap_n   = 0U;                        /* 写缓冲换到另一半（下一帧从 0 开始录） */
-    g_host_tap_seq = g_mm[IDX_ADC_CNT] & 0xFFFFU;
-    if (g_host_zip_ver != RV_ZIP_VER_MAGIC) { return; }   /* 老位流：没有软核 */
-    /* 规格 §2.1：上一帧还没被应答（res_done 还挂着）⇒ 这一帧只能丢，
-     * **不覆盖**已经冻结的那一帧，只置粘滞的 tap_drop。 */
-    if ((g_host_res_done != 0U) || (g_host_tap_ready != 0U)) {
-        g_host_tap_drop = 1U;
-        return;
-    }
-    g_host_tap_ready = 1U;
     /* 假软核：看到 tap_ready → 声明取走这一帧（清 tap_ready）→ 压缩 → 发布 */
     g_host_tap_ready = 0U;
     g_host_res_err   = 0U;
@@ -1374,6 +1378,34 @@ static void host_zip_freeze(void)
     g_host_res_len  = len;
     g_host_res_done = 1U;
     g_host_pub_cnt++;
+}
+
+/* 1 = 现在是"分派器模式"（镜像 3 且邮箱够得着）：冻结之后要**等任务字**才压。 */
+static u32 host_zip_defer(void);
+
+/* 冻结 + 假软核跑一趟（第 1024 个**被弹出**的样本落盘那一拍调用，见上面的注释）。
+ * 调用点已经清掉 g_host_tap_arm（= RTL 的 tap_arm<=0），这里只负责换半区 + 发布。 */
+static void host_zip_freeze(void)
+{
+    g_host_tap_n   = 0U;                        /* 写缓冲换到另一半（下一帧从 0 开始录） */
+    g_host_tap_seq = g_mm[IDX_ADC_CNT] & 0xFFFFU;
+    if (g_host_zip_ver != RV_ZIP_VER_MAGIC) { return; }   /* 老位流：没有软核 */
+    /* 规格 §2.1：上一帧还没被应答（res_done 还挂着）⇒ 这一帧只能丢，
+     * **不覆盖**已经冻结的那一帧，只置粘滞的 tap_drop。 */
+    if ((g_host_res_done != 0U) || (g_host_tap_ready != 0U)) {
+        g_host_tap_drop = 1U;
+        return;
+    }
+    g_host_tap_ready = 1U;
+    if (host_zip_defer() != 0U) {
+        /* ★ 分派器模式：帧冻结好了，但**没人会来压**，除非 PS 写任务字。
+         * tap_ready 留在 1 —— 这正是真 RTL 的样子（`rv_zip.sv:232-240` 冻结时置位，
+         * 谁来取走由写 idx28 的那个主决定）。固件若把任务字写得比冻结早，
+         * 这里就永远 pending ⇒ 固件超时 ⇒ 判据红。**这就是顺序的判据。** */
+        g_host_zip_pending = 1U;
+        return;
+    }
+    host_zip_run();
 }
 
 /* 方波 + 锯齿，12 位码，按 XADC 的**左对齐 16 位**摆放（[15:4] 是码）
@@ -1542,6 +1574,9 @@ static u32  g_host_hold;
 static u32  g_host_irom_done;
 static u32  g_host_irom_err;
 static u32  g_host_irom_loaded;        /* 1 = RVLOAD 写过 0xA55A 头字 */
+/* ★ v1.4.1（A.3）：IROM 被写过的次数 —— "FEATX 在错的镜像下必须**一个词都不写**"
+ * 这条判据的观测口（写一帧 1024 字 + 十项 + 请求字会把分派器当场写成垃圾）。 */
+static u32  g_host_irom_writes;
 /* ★ v3.11（J1）：0 = 固化/内置镜像（featver 0x46540000/1）、2 = 深包络镜像
  * （featver 0x46540002）。假软核靠它发布"是哪一份程序在跑"—— 与真板上
  * "程序自己写 idx55"同一因果链，因为 RVLOAD 是唯一知道镜像身份的模块。 */
@@ -1550,30 +1585,17 @@ static u32  g_host_rv_bad;             /* 故障注入：软核看到的第 0 �
 static u16  g_host_rv_frame[SCOPE_NS_MAX];
 static void host_rv_serve(void);
 
-/* ★ v3.11（J1）：假"深包络软核"——把描述字里的一次请求算成 1024 个桶，写进
- * rv_zip 的结果区（g_host_res[] + res_len + res_done + pub_cnt，与真 CPU 写
- * idx29/idx30 等效）。返回 1 = 真的扫了（发布），0 = 没有新请求 / 描述字不认识。
- * 为什么直接算而不是解释 prog_deep.hex：这条证据链要证明的是"ARM 对结果区/描述字
- * 的用法正确"，软核程序本身由 sim/gen_rv_deep.py --selftest 用 RV32I 解释器验证
+/* 按记录区图案算 1024 个桶、写进结果区，并置 DP 口的 done。
+ * 两条入口共用同一份实现：
+ *   · `host_deep_serve()`      —— IROM 描述字那条老路（RVLOAD deep）；
+ *   · `host_rv_task_serve()`   —— 任务字 task 2 那条新路（RVLOAD dispatch）。
+ * 为什么直接算而不是解释 prog_deep.hex：这条链要证明的是"ARM 对结果区/描述字的
+ * 用法正确"，软核程序本身由 sim/gen_rv_deep.py --selftest 用 RV32I 解释器验证
  * （两条链互不依赖，只有"记录区图案"这一条公式是共用的）。 */
-static u32 host_deep_serve(void)
+static void host_deep_scan(u32 n)
 {
-    u32 req, buckets, n, seq, g, b, i, mn, mx;
+    u32 g = n / SCOPE_DENV_BUCKETS, b, i, mn, mx;
 
-    req     = g_host_irom[RV_DP_REQ_WORD & 0x3FFFU];
-    n       = g_host_irom[RV_DP_N_WORD & 0x3FFFU];
-    seq     = g_host_irom[RV_DP_SEQ_WORD & 0x3FFFU];
-    buckets = req & 0xFFFFU;
-    if ((g_host_dp_present == 0U) || (seq == g_host_dp_seq)) { return 0U; }
-    if ((req >> 16) != RV_DP_REQ_MAGIC) { return 0U; }
-    /* 描述字不合法 ⇒ 什么都不动（让 ARM 503 超时，绝不发一份假结果） */
-    if ((buckets != SCOPE_DENV_BUCKETS) || (n < SCOPE_DENV_BUCKETS)
-        || ((n % SCOPE_DENV_BUCKETS) != 0U)) {
-        return 0U;
-    }
-    g_host_dp_seq = seq;
-    g_host_dp_scans++;
-    g = n / SCOPE_DENV_BUCKETS;
     g_host_res_err  = 0U;
     g_host_res_wptr = 0U;
     for (b = 0U; b < SCOPE_DENV_BUCKETS; b++) {
@@ -1598,7 +1620,79 @@ static u32 host_deep_serve(void)
      * 计数，跟着不涨）—— 只置 DP 口的 done（idx19.bit0），这是这一档唯一能等到的
      * 完成信号。宿主判据因此能钉住"等错信号就 503"这件事（今天踩的就是它）。 */
     g_host_dp_done = 1U;
+}
+
+/* ★ v3.11（J1）：假"深包络软核"——把描述字里的一次请求算成 1024 个桶，写进
+ * rv_zip 的结果区（g_host_res[] + res_len + res_done + pub_cnt，与真 CPU 写
+ * idx29/idx30 等效）。返回 1 = 真的扫了（发布），0 = 没有新请求 / 描述字不认识。
+ * 为什么直接算而不是解释 prog_deep.hex：这条证据链要证明的是"ARM 对结果区/描述字
+ * 的用法正确"，软核程序本身由 sim/gen_rv_deep.py --selftest 用 RV32I 解释器验证
+ * （两条链互不依赖，只有"记录区图案"这一条公式是共用的）。 */
+static u32 host_deep_serve(void)
+{
+    u32 req, buckets, n, seq;
+
+    req     = g_host_irom[RV_DP_REQ_WORD & 0x3FFFU];
+    n       = g_host_irom[RV_DP_N_WORD & 0x3FFFU];
+    seq     = g_host_irom[RV_DP_SEQ_WORD & 0x3FFFU];
+    buckets = req & 0xFFFFU;
+    if ((g_host_dp_present == 0U) || (seq == g_host_dp_seq)) { return 0U; }
+    if ((req >> 16) != RV_DP_REQ_MAGIC) { return 0U; }
+    /* 描述字不合法 ⇒ 什么都不动（让 ARM 503 超时，绝不发一份假结果） */
+    if ((buckets != SCOPE_DENV_BUCKETS) || (n < SCOPE_DENV_BUCKETS)
+        || ((n % SCOPE_DENV_BUCKETS) != 0U)) {
+        return 0U;
+    }
+    g_host_dp_seq = seq;
+    g_host_dp_scans++;
+    host_deep_scan(n);
     return 1U;
+}
+
+/* 1 = 现在是"分派器模式"（镜像 3 且邮箱够得着）：冻结之后要**等任务字**才压。
+ * 与固件那份判据（rv_img_zip_mode 的 2 号模式）**独立写**：固件错、模型对，
+ * 判据才有意义。 */
+static u32 host_zip_defer(void)
+{
+    return ((g_host_rv_img == 3U)
+            && ((g_host_rtl_caps & RTL_CAP_RV_TASK_OK) != 0U)) ? 1U : 0U;
+}
+
+/* 假分派器：PS 写 idx79 时被 mmio_wr 调用。语义按 sim/gen_rv_dispatch.py：
+ *   认下 → 置 busy → 跑体 → 置 done（epoch/task 原样回显）。
+ * ★ 故意**不做** epoch 去重：固件每帧都换 epoch（那是它该做的），这里若是同一
+ *   word 重复写（bug），让任务再跑一遍反而更早暴露问题。
+ * ★ 本模型里 body 是同步跑完的（busy 那一拍看不见），所以 PS 只会看到 done ——
+ *   与真板"几十拍就结束"的观察一致，判据不依赖中间那一拍。 */
+static void host_rv_task_serve(u32 word)
+{
+    u32 task  = word & RV_ACK_TASK_MASK;
+    u32 epoch = (word >> RV_ACK_EPOCH_SHIFT) & RV_ACK_EPOCH_MASK;
+    u32 k     = (word >> 24) & 0xFFU;
+    u32 base  = ((epoch & RV_ACK_EPOCH_MASK) << RV_ACK_EPOCH_SHIFT) | task;
+
+    if (host_zip_defer() == 0U) { return; }        /* 没装分派器：写下去也没人接 */
+    if (task == RV_TASK_RVZ) {
+        g_host_rv_ack = base | RV_ACK_BUSY;
+        g_host_task_runs++;
+        if (g_host_zip_pending != 0U) {
+            g_host_zip_pending = 0U;
+            host_zip_run();           /* 取走冻结帧 → 压缩 → 发布 idx30/31 */
+        }
+        /* pending=0（任务字来得太早）⇒ 发布被"tap_busy 门控"挡掉的效果：
+         * res_done 保持 0，固件那边必须判 skip 而不是 badcmp。 */
+        g_host_rv_ack = base | RV_ACK_DONE;
+    } else if (task == RV_TASK_DEEPENV) {
+        g_host_rv_ack = base | RV_ACK_BUSY;
+        g_host_task_runs++;
+        if ((k >= 1U) && (k <= 128U) && (g_host_dp_present != 0U)) {
+            host_deep_scan(k * SCOPE_NS_MAX);
+        }
+        g_host_rv_ack = base | RV_ACK_DONE;
+    } else {
+        /* task 0（idle）与未知任务：真分派器对未知任务回 err；这里只处理 idle。 */
+        g_host_rv_ack = base | ((task == RV_TASK_IDLE) ? RV_ACK_DONE : RV_ACK_ERR);
+    }
 }
 
 /* v3.0：host 侧的"假 XADC 配置寄存器阵列"（只服务 CH 1/2 的读回自证）。
@@ -1983,10 +2077,10 @@ static inline u32 mmio_rd(u32 idx)
      * 夹具把 g_host_rtl_caps 设成 0x00000D01 就模拟 core_v13。 */
     if (idx == IDX_RTL_CAPS) { return g_host_rtl_caps; }
     /* ★ v1.4.0（B1）：idx79 任务字（PS 回读自己写的那个字）/ idx80 ACK。
-     * 本版**不建假分派器**（真的那个在 core_v15 上板验），ACK 恒 0 ⇒ 任何"真的去等 ACK"
-     * 的路径都会超时。所以判据只看"有没有在没有 bit4 的情况下乱写 idx79"。 */
+     * ★ v1.4.1：ACK **不再是恒 0** —— 装了分派器（img=3 + bit4）时由
+     *   host_rv_task_serve() 按真 RTL 的时序置 {busy} → {done}。 */
     if (idx == IDX_RV_TASK) { return g_host_rv_task; }
-    if (idx == IDX_RV_ACK)  { return 0U; }
+    if (idx == IDX_RV_ACK)  { return g_host_rv_ack; }
     if (idx == IDX_DEEP_ST) {
         return ((g_host_deep_trig & 0xFFFFU) << 16) | (g_host_deep_depth & 0xFFFFU);
     }
@@ -2001,8 +2095,14 @@ static inline void mmio_wr(u32 idx, u32 v)
      * fired 清 0（真 RTL：trigger_unit 的 clear 与 fired 是同一条）。
      * 只建模这一条，因为 A1 的判据要用它（"CAP t 收尾必须把 fired 收回"）。 */
     if ((idx == IDX_TRIG_CTL) && ((v & TRIG_CLR) != 0U)) { g_mm[IDX_TRIG_ST] = 0U; }
-    /* ★ v1.4.0（B1）：任务字写入只记账（见 g_host_rv_task_writes 的注释）。 */
-    if (idx == IDX_RV_TASK) { g_host_rv_task_writes++; g_host_rv_task = v; }
+    /* ★ v1.4.0（B1）：任务字写入只记账（见 g_host_rv_task_writes 的注释）。
+     * ★ v1.4.1：装了分派器就**真的跑**（host_rv_task_serve），否则只记账 ——
+     *   这一条就是"bit4=0 时固件乱写 idx79"那个判据的观测口。 */
+    if (idx == IDX_RV_TASK) {
+        g_host_rv_task_writes++;
+        g_host_rv_task = v;
+        host_rv_task_serve(v);
+    }
     /* ★ J2-B：PS 专页 idx72..78 = 假 bode_eng（见上面 §3a 的那一段）。 */
     if ((idx >= IDX_BODE_CFG) && (idx <= IDX_BODE_TBL)) { host_bode_wr(idx, v); return; }
     /* ★ A1 判据：g_host_no_w3=1 模拟"老位流没有 idx64 的译码" —— 写被丢弃、
@@ -2026,6 +2126,7 @@ static inline void mmio_wr(u32 idx, u32 v)
             g_host_irom_err = 1U;           /* CPU 在跑：拒绝写（安全门） */
         } else {
             g_host_irom[g_host_irom_addr & 0x3FFFU] = g_host_irom_wd;
+            g_host_irom_writes++;       /* A.3 判据：见 g_host_irom_writes 的注释 */
             if (((g_host_irom_addr & 0x3FFFU) == (RV_HDR_WORD & 0x3FFFU))
                 && ((g_host_irom_wd >> 16) == 0xA55AU)) {
                 g_host_irom_loaded = 1U;    /* RVLOAD 写了头字 ⇒ 载入镜像在跑 */
@@ -3915,6 +4016,10 @@ static void fifo_flush_stale(void)
  * ========================================================================== */
 #if SCOPE_RVZIP_EN
 #define RVZ_SPIN 200000UL        /* 等 res_done 的上界（保守 ≈ 200 ms @ AXI 1 µs 读） */
+/* v1.4.1（B.1）：任务字模式下等 ACK done 的上界。台子实测 RVZ 体 51,020 拍
+ * （1.405 ms @ 36.3 MHz），板上按 3 倍余量取 100 ms；它只兜"分派器卡住"，
+ * 正常路径一笔都不会等满。 */
+#define RVZ_TASK_DONE_MS 100U
 
 enum {
     RVZ_ST_NONE = 0,
@@ -3940,32 +4045,52 @@ static u16 g_rvz_samp[RV_ZIP_NS_REQUIRED];  /* 2,048 B 解压出来的 1024 个�
 /* ★★ v1.3.0（P0-1）：判据是三态，不是二态 ★★
  *   位流有 W7 窗口（idx33 == MAGIC）只说明**硬件有能力**收一帧；能不能真的拿到
  *   压缩流，还取决于 IROM 里**现在跑的是哪一份程序**：
- *     固化镜像 0x46540000 / FEATX 0x46540001 / 深包络 0x46540002 —— 除了载入的
- *     zip 镜像，谁都不写 idx30/31（发布通道），tap 录满也永远不会 res_done。
- *   所以"要不要 arm tap"必须**同时**要求 idx55 FEATVER == RV_FEATVER_LOADED。
+ *     固化镜像 0x46540000 / FEATX 0x46540001 / 深包络 0x46540002 / 分派器 0x46540003
+ *     —— 只有"载入的 zip 镜像"自己会轮询 idx32 然后发布 idx30/31；分派器会发布，
+ *     但**只在收到 task 1 之后**（v1.4.1 起，见 rv_img_zip_mode 的 2 号模式）。
+ *   所以"要不要 arm tap"必须**同时**要求 idx55 是这两份之一。
  *   三态而不是二态的理由：`none`（这颗位流根本没 W7）与 `skip`（位流有、镜像不在）
  *   在现场是两件完全不同的事，STAT 必须能分开说；判据也按这两种语义各钉一条。 */
 enum {
     RVZ_FEAT_UNKNOWN = 0xFF,   /* 缓存值：还没读过 */
     RVZ_FEAT_NONE    = 0,      /* idx33 != MAGIC：这颗位流没有 W7 窗口 */
-    RVZ_FEAT_NOIMG   = 1,      /* 有 W7 窗口，但 idx55 != 0x46540001：zip 镜像不在 */
+    RVZ_FEAT_NOIMG   = 1,      /* 有 W7 窗口，但没有能压的镜像（见 rv_img_zip_mode） */
     RVZ_FEAT_READY   = 2       /* 窗口 + 镜像都在：可以 arm tap、可以等发布 */
 };
 
 static u8  g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;   /* 1 B  上 enum 的三态 + UNKNOWN */
 
-/* ★ v1.4.0（B1）：**哪份镜像能压 RVZ** —— 目前仍然只有内置常规镜像。
- * ★ 为什么**不**把常驻分派器（0x46540003）也算进来（第一版我这么写了，是错的）：
- *   分派器里确实有 zip 体，但它的入口是"收到 task 0x0001"，而固件的 `rvz_fetch()`
- *   今天**不会**发这个任务字（它还是"arm tap → 等 res_done"那条路）。
- *   如果把分派器算成"能压"，`rvz_feature()` 会返回 READY ⇒ 每帧 arm tap 起来白等
- *   `RVZ_SPIN`（≈222 ms/帧），最后还是 skip —— 那正是 v1.2.0 那个"看着像死机"的病。
- *   所以这里维持 NOIMG（立即 skip，不白等），把"RVZ 走任务字"留给下一轮：
- *   顺序必须是 **先写 idx32 arm tap，再写 idx79 = task 1**（zip 体一进来就消费
- *   tap_ready，而 `rv_zip.sv:292` 的 idx30 发布被 `tap_busy` 门控）。 */
-static u32 rv_img_can_zip(void)
+/* v1.4.1（B1）：READY 时"怎么让软核压"——1 = 它自己轮询 idx32 再发布（内置 zip
+ * 镜像），2 = PS 投任务字（常驻分派器）。0 = 还没判 / 不可用（rvz_feat_forget 清）。 */
+static u8  g_rvz_mode;
+
+/* ★ v1.4.1（B.1/B2）：**哪份镜像能压 RVZ** —— 现在是两份，模式不同：
+ *   0 = 不能压（没有 zip 体）；
+ *   1 = 内置 zip 镜像（featver 0x46540001）：软核自己轮询 idx32.bit0，
+ *       等到 tap 冻结就压、就发布（v1.3.x 起的老路，一行不改）；
+ *   2 = 常驻分派器（featver 0x46540003）：软核**不轮询**，它以"收到 task 1"
+ *       为入口 ⇒ PS 必须 arm tap → 等这一帧录满（drain 完）→ 写 idx79 → 等 ACK done。
+ * ★ 为什么 v1.4.0 曾把分派器**排除**在外（那是对的，别删这段教训）：
+ *   当时 `rvz_fetch()` 还只会"arm 完等 res_done"，而分派器的 zip 体永远等不到
+ *   任务字 ⇒ READY 会让每帧白等 `RVZ_SPIN`（≈222 ms/帧）再 skip —— v1.2.0 那个
+ *   "看着像死机"的病。v1.4.1 把"投任务字"这一步补上了（见 frame_grab 里的顺序），
+ *   所以现在**两条路都必须真的能走通**，而且顺序是硬的：
+ *     arm(idx32) → 这一帧被弹完（tap_ready=1）→ post(task 1) → wait(done) → 拉结果。
+ *   ★ 顺序错一步的后果（写在这里，免得下次"优化"回去）：
+ *     · 先 post 再 drain：体里的 idx28=0 写下去时 tap_ready 还是 0 ⇒ 不受理
+ *       （tap_busy 不置位）⇒ 体跑完时 idx30 发布被 `rv_zip.sv:292` 的 tap_busy
+ *       门控挡掉 ⇒ res_done 永远 0；
+ *     · 只 post 不 arm：tap 根本不会录。
+ * ★ 分派器还要一道 bit4（邮箱软核可达）：core_v13/v14 的寄存器在、够不着，
+ *   那种位流下写 idx79 只会换来"等一个永不为真的 ACK"。 */
+static u32 rv_img_zip_mode(void)
 {
-    return (mmio_rd(IDX_FEATVER) == RV_FEATVER_LOADED) ? 1U : 0U;
+    u32 feat = mmio_rd(IDX_FEATVER);
+
+    if (feat == RV_FEATVER_LOADED) { return 1U; }
+    if ((feat == RV_DISPATCH_FEATVER)
+        && ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) != 0U)) { return 2U; }
+    return 0U;
 }
 
 /* 判"这一帧能不能走 W7"。读一次 idx33（+ 必要时一次 idx55），结果缓存。
@@ -3977,10 +4102,13 @@ static u32 rv_img_can_zip(void)
 static int rvz_feature(void)
 {
     if (g_rvz_feat == (u8)RVZ_FEAT_UNKNOWN) {
+        u32 mode;
+
         if (mmio_rd(IDX_RV_ZIP_VER) != RV_ZIP_VER_MAGIC) {
             g_rvz_feat = (u8)RVZ_FEAT_NONE;      /* 老位流：连 idx55 都不碰 */
-        } else if (rv_img_can_zip() != 0U) {
+        } else if ((mode = rv_img_zip_mode()) != 0U) {
             g_rvz_feat = (u8)RVZ_FEAT_READY;
+            g_rvz_mode = (u8)mode;               /* 1 = 轮询发布 / 2 = 任务字 */
         } else {
             g_rvz_feat = (u8)RVZ_FEAT_NOIMG;     /* 有窗口、没 zip 镜像 */
         }
@@ -3990,11 +4118,15 @@ static int rvz_feature(void)
 
 /* 让判定失效（下一次取帧重读 idx33/idx55）。
  * ★ 唯一的调用者语义是"IROM 里的程序被换掉了"：`RVLOAD` 的四个词源（builtin/hex/
- *   zip/deep）都会改 idx55 发布的值，所以**只要 IROM 被重写就必须清缓存**，否则
- *   "先 RVLOAD deep、再 RVLOAD zip"会一直拿着旧结论：前者白白慢 222 ms/帧，后者
+ *   deep/dispatch）都会改 idx55 发布的值，所以**只要 IROM 被重写就必须清缓存**，否则
+ *   "先 RVLOAD deep、再 RVLOAD 别的"会一直拿着旧结论：前者白白慢 222 ms/帧，后者
  *   则永远 arm 不上 tap（rvz 永远是 skip）—— 两种都是"缓存没失效"的病。
- * ★ 不是 HOST_TEST 专用：host 自测与真固件走同一条路径，测试才有意义。 */
-static void rvz_feat_forget(void) { g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN; }
+ * ★ 模式（g_rvz_mode）必须一起清：它和 g_rvz_feat 是同一份判定。 */
+static void rvz_feat_forget(void)
+{
+    g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;
+    g_rvz_mode = 0U;
+}
 
 /* 应答上一帧 + 解锁 tap：写 idx30 = 0（规格 §3.2 的第一步）。
  * ★ 必须在**取帧之前**：不 ack 则 res_done 还挂着 ⇒ 采样器按 §2.1 只置 tap_drop，
@@ -4011,18 +4143,24 @@ static void rvz_ack(void)
  *     ARM 读到的第 a 个样本（与 2026-12-01 真板 rvz=badcmp 同一个病，只是换了个来源）；
  *   · 晚了（drain 之后）：整帧已经弹完，tap 一个点也没录到 ⇒ 永远不冻结，软核只能压
  *     到下一窗数据（= 旧版"抓写入 + 等 full"的死法）。
- * ★ 条件与 rvz_try 完全一致：只有"这颗位流有 W7（idx33 == MAGIC）**且** zip 镜像
- *   已经载入（idx55 == 0x46540001，见 rvz_feature 的三态）"且"这一帧正好
+ * ★ 条件与 rvz_try 完全一致：只有"这颗位流有 W7（idx33 == MAGIC）**且** 能压的镜像
+ *   在里面（见 rvz_feature 的三态 / rv_img_zip_mode）"且"这一帧正好
  *   RV_ZIP_NS_REQUIRED=1024 点"才写这一笔；老位流 / 镜像不在 / NS != 1024 时连写
- *   都不发生 —— 镜像不在时写这一笔的唯一后果，是白等 200000 次 AXI 读（222 ms）。 */
+ *   都不发生 —— 镜像不在时写这一笔的唯一后果，是白等 200000 次 AXI 读（222 ms）。
+ * ★ v1.4.1：分派器模式下这一笔是**任务字的先决条件**（体一进去就消费 tap_ready），
+ *   所以 arm 与 post 之间的先后不能换。 */
 static void rvz_arm(void)
 {
     mmio_wr(IDX_RV_RES_ST, 1U);          /* 值任意：RTL 只看"PS 写了这个 idx" */
 }
 
 /* 拉结果 + 校验 + 解压 + 逐点比对。返回 0 = rvz=ok，<0 = 已经写进 g_rvz_state 的失败。
- * st_out（可 NULL）拿回 idx32 的最后一个读值（含 pub_cnt/tap_seq，诊断用）。 */
-static int rvz_fetch(u32 *st_out)
+ * st_out（可 NULL）拿回 idx32 的最后一个读值（含 pub_cnt/tap_seq，诊断用）。
+ * ★ v1.4.1（B.1）：多一个 spin_max —— "等发布"的上界由调用者给：
+ *     · 轮询模式（内置 zip 镜像，软核自己开工）：RVZ_SPIN（≈200 ms，够它跑完）；
+ *     · 任务字模式（分派器）：**1** —— 我们已经等过 ACK done，发布必然已经发生；
+ *       再等 200 ms 只会把一个真故障伪装成"慢"（每帧白烧 222 ms 就是 v1.2.0 的病）。 */
+static int rvz_fetch(u32 *st_out, u32 spin_max)
 {
     u32 spin, st = 0U, len, crc, calc, i, v;
     int rc;
@@ -4034,7 +4172,7 @@ static int rvz_fetch(u32 *st_out)
     g_rvz_st       = 0U;
 
     /* 1) 等软核发布（规格 §3.2：轮询 idx32[1]，超时 ~200 ms） */
-    for (spin = 0U; spin < RVZ_SPIN; spin++) {
+    for (spin = 0U; spin < spin_max; spin++) {
         st = mmio_rd(IDX_RV_RES_ST);
         if ((st & RV_RES_ST_RES_DONE) != 0U) { break; }
     }
@@ -4095,6 +4233,12 @@ static int rvz_fetch(u32 *st_out)
     return 0;
 }
 #endif /* SCOPE_RVZIP_EN */
+
+/* ---- v1.4.1（B.1）：任务字投递/等完（定义在 §11.14，frame_grab 在它之前用）----
+ * 这里是**唯一**的 Early 声明：frame_grab() 里 RVZ 的"投递 → 等完"夹着 fifo_drain，
+ * 所以这两个函数必须能被 §11.7 之前的代码看见。 */
+static int rv_task_post(u32 task, u32 k_frames, u32 quiet, u32 *epoch_out);
+static int rv_task_wait(u32 task, u32 epoch, u32 timeout_ms, u32 quiet);
 
 /* ---- 取一帧：CAP/PRE/PROD/MEAS/FFT **唯一**的取数入口 -------------------
  * 除了 adc_prepare + 排空陈旧样本 + fifo_drain，还顺手做完 v2.0 的三件观察
@@ -4210,7 +4354,7 @@ static u32 frame_grab(u32 want)
      *     个病，真板上正是这样：FIFO 满时排空正好弹 1024 个）；
      *   · 晚了（放在 fifo_drain() 之后）：这一帧已经从 FIFO 弹完，tap 一个点都没录到，
      *     永远等不到冻结 ⇒ 软核去压下一窗数据（第一版 RTL/假模型的 old bug）。
-     * 条件与 rvz_try 逐位相同：只有"这颗位流有 W7 **且** zip 镜像已载入（idx55）"
+     * 条件与 rvz_try 逐位相同：只有"这颗位流有 W7 **且** 能压的镜像在里面（idx55）"
      * 且"want == 1024"才写这一笔；老位流 / 镜像不在 / NS != 1024 时连武装都不做
      * （判据 ⑤：一个字节都不多碰；镜像不在时那一笔只会换来 222 ms 白等）。 */
     if (rvz_try != 0U) { rvz_arm(); }
@@ -4229,9 +4373,46 @@ static u32 frame_grab(u32 want)
      *   短帧（n != want）= 这一帧没意义 ⇒ skip，不当成失败。 */
     if (rvz_try != 0U) {
         if (n == want) {
-            u32 st = 0U;
+            u32 spin = RVZ_SPIN;
+            int  go   = 1;
 
-            (void)rvz_fetch(&st);
+            /* ★★ v1.4.1（B.1）：常驻分派器模式 —— 任务字**必须在这里**投 ----
+             * 位置是硬的（三种放法各有一个坑，见 rv_img_zip_mode 的注释）：
+             *   · 必须在 `fifo_drain()` **之后**：分派器的 zip 体一进去就写 idx28
+             *     取帧（`rv_zip.sv:269-277` 只在 tap_ready 时才受理），而 tap_ready
+             *     要等第 1024 个样本被弹出（`rv_zip.sv:232-240`）；早投 ⇒ 取不到帧
+             *     ⇒ 发布被 tap_busy 挡（`rv_zip.sv:292`）⇒ res_done 永远 0；
+             *   · 必须在 `rvz_arm()` **之后**：不 arm 则 tap 根本不录；
+             *   · quiet=1：此刻正在发二进制帧流（CAP/PRE 已经开工），
+             *     一个 ASCII 字节都不能插进去，否则 PC 侧 CRC 当场崩。 */
+            if (g_rvz_mode == 2U) {
+                u32 epoch = 0U;
+                int rc = rv_task_post(RV_TASK_RVZ, 0U, 1U, &epoch);
+
+                if (rc == 0) {
+                    rc = rv_task_wait(RV_TASK_RVZ, epoch, RVZ_TASK_DONE_MS, 1U);
+                }
+                if (rc != 0) {
+                    /* 失败判据落在 STAT 上，不在 UART 上：
+                     *   rvz=skip + rvzs 最高位 = 负的错误码（正常值 bit31 恒 0）。
+                     * ★ 三个"长度/CRC/压缩率"必须**清掉**：这一刻说的是"这一帧没有
+                     *   压缩流"，留着上一帧的 rvzn/rvzc 就是自相矛盾的自述
+                     *   （rvz_fetch 正常路径会自己清，这里绕过了它）。 */
+                    g_rvz_state    = (u8)RVZ_ST_SKIP;
+                    g_rvz_st       = 0x80000000U | (u32)rc;
+                    g_rvz_words_n  = 0U;
+                    g_rvz_crc      = 0U;
+                    g_rvz_frac1000 = 0U;
+                    g_rvz_drc      = 0U;
+                    go = 0;
+                }
+                spin = 1U;      /* 已经等过 done：发布要么在、要么永远不来 */
+            }
+            if (go != 0) {
+                u32 st = 0U;
+
+                (void)rvz_fetch(&st, spin);
+            }
         } else {
             g_rvz_state = (u8)RVZ_ST_SKIP;
         }
@@ -5092,6 +5273,9 @@ static void rv_irom_word(u32 addr, u32 w);
 static int  rv_hold_enter(void);
 static void rv_hold_exit(void);
 static int  rv_task_run(u32 task, u32 k_frames, u32 timeout_ms);
+/* v1.4.1（A.2）：STAT 的 `denv=` 头（none / img / dispatch）—— 定义在 §11.14
+ * （rv_task_run 旁边），STAT 在 §11.7 之前就要用，所以先声明。 */
+static const char *deep_env_hdr(void);
 static int fn_pre(int argc, char **argv);
 static int fn_prod(int argc, char **argv);
 
@@ -5452,15 +5636,20 @@ static int fn_stat(int argc, char **argv)
     p = fmt_num(p, (g_period != 0U) ? g_period : SCOPE_PERIOD_DEF);
     /* ★ v3.11（J1）尾字段（**整行最后**，前面所有字段名/顺序一个都不动）：
      *   denv=  全深度包络（FMT 6）的现状，**一个 token**（`<hdr>/<buckets>`）：
-     *     none/0    = IROM 里没有深包络镜像（idx55 != 0x46540002）
-     *     img/0     = 镜像在位，但还没扫过一次
+     *     none/0    = IROM 里没有能跑深包络的镜像（idx55 既不是 0x46540002，
+     *                 也不是带 bit4 的 0x46540003）
+     *     img/0     = 深包络专用镜像在位，但还没扫过一次
      *     img/1024  = 上一次成功的扫描真的发布了 1024 个桶
+     *     dispatch/1024 = 常驻分派器在位（task 2 就是深包络），同样报桶数
      *   为什么用 `/` 而不是两个字段：这一行已经有 30 个 k=v，PC 侧按名字取；
      *   一个 token 就够了，而且"镜像/桶数"天然是同一件事的两个面。
      *   ★ 它必须排在 `period=` **之后**：`period` 从来是最后一个字段这条契约
-     *   只在 v3.10 及以前成立，v3.11 起"最后一个字段"= `denv=`（协议 §2.5-3 已改）。 */
+     *   只在 v3.10 及以前成立，v3.11 起"最后一个字段"= `denv=`（协议 §2.5-3 已改）。
+     * ★ v1.4.1（A.2）：头从两态改成三态 —— 只认 RV_DEEP_FEATVER 会把**常驻分派器**
+     *   说成 `none`，而分派器明明能跑 FMT 6（task 2）：现场就会看到"denv=none 却
+     *   真出了 1024 个桶"这种自相矛盾的自述。见 deep_env_hdr()。 */
     p = fmt_str(p, " denv=");
-    p = fmt_str(p, (mmio_rd(IDX_FEATVER) == RV_DEEP_FEATVER) ? "img" : "none");
+    p = fmt_str(p, deep_env_hdr());
     p = fmt_str(p, "/");
     p = fmt_num(p, g_denv_buckets);
     /* ★ J2-B 尾字段（**整行最后**，前面 30 来个字段的名字/顺序一个都不动）：
@@ -8801,6 +8990,27 @@ static void rv_hold_exit(void)
     mmio_wr(IDX_IROM_W2, 0U);
 }
 
+/* v1.4.1（A.2）：STAT 的 `denv=` 三态头（**唯一**一处判"深包络镜像在不在"）。
+ * · "img"      = 深包络专用镜像（idx55 == 0x46540002）：v3.11 的老路径
+ *                （HOLD + IROM 描述字）；
+ * · "dispatch" = 常驻分派器（idx55 == 0x46540003）**且**邮箱真的够得着
+ *                （RTL_CAPS.bit4）：深包络是 task 2；
+ * · "none"     = 其余（老位流 / 内置镜像 / 分派器但 bit4=0）。
+ * 为什么 bit4 也算进判据：core_v13/v14 的 idx79/80 寄存器在、软核却够不着，
+ * 那时 FMT 6 必然回 501 —— 报 dispatch 会让人以为"能跑只是没跑"。
+ * ★ 这就是 v1.4.0 留下来的那句谎（只认 0x46540002 ⇒ 分派器报 none）的修法。 */
+static const char *deep_env_hdr(void)
+{
+    u32 feat = mmio_rd(IDX_FEATVER);
+
+    if (feat == RV_DEEP_FEATVER) { return "img"; }
+    if ((feat == RV_DISPATCH_FEATVER)
+        && ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) != 0U)) {
+        return "dispatch";
+    }
+    return "none";
+}
+
 /* =============================================================================
  * ★ v1.4.0（B1）：向**常驻分派器**投一个任务并等它跑完 —— 不再停核、不再写 IROM
  * -----------------------------------------------------------------------------
@@ -8815,33 +9025,52 @@ static void rv_hold_exit(void)
  *     [31:24] n 的帧数 = n/1024（深包络必填 1..128；别的任务填 0）
  * ACK（软核写 `idx80`，PS 读）：
  *     [15:0] task / [23:16] epoch 回显 / [24] busy / [25] done / [26] err
- *     ★ "切换完成"的判据 = **task 与 epoch 都对上且 busy=0**（不是"done=1"）：
- *       分派器认下任务的**那一刻**就满足它，所以这段的延迟就是"软核转一圈"，μs 级。
+ *     ★ "认下"的判据 = **task 与 epoch 都对上，且 busy=1 或 done=1**：
+ *       分派器认下任务的**那一刻**就置 busy，所以这段的延迟就是"软核转一圈"（μs 级）。
+ *       **不是**"busy=0" —— busy 落下与 done 立起是同一拍，那样等于在等"跑完"。
  *     ★ "结果就绪"的判据 = done=1。
  *
  * 三条纪律（每一条都对应一种静默失败）：
  *   ① **必须先查 `RTL_CAPS.bit1`**：老位流没译码 idx79/80，写下去被丢弃、读回 0，
  *      于是"等一个永远不来的 ACK" —— 那是超时而不是 501，现场会误判成"软核挂了"。
+ *      注：core_v14 及以前**寄存器在、软核够不着**，所以真实闸门是 bit4
+ *      （`RTL_CAP_RV_TASK_OK`），下面判的就是它。
  *   ② **epoch 每次都变**：否则同 task 的第二次请求被分派器当成重复跳过，
  *      PS 会拿到上一轮的旧结果，而长度/格式全对。
  *   ③ **等待有上限**（`SCOPE_RV_ACK_TIMEOUT_MS`）：分派器没在跑就一定回 503，
  *      不搞无限等；循环里喂狗（与 deep_capture 同一个规矩）。
  * ========================================================================== */
-static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
+
+/* ---- 投递与等完**分开**（v1.4.1 / B.1 的必要条件）-------------------------
+ * 为什么不能再是一个函数：RVZ 的一次取帧里，"投递"和"等完"之间**必须**夹着
+ * `fifo_drain()`（分派器的 zip 体一进去就写 idx28 消费 tap_ready，而 tap_ready
+ * 要等第 1024 个样本被弹出才立起来）。合成一个函数就只能"投完立刻等 done"，
+ * 而那时 tap 还是空的 ⇒ 体里的 idx28 写不生效 ⇒ idx30 发布被 tap_busy 挡住
+ * ⇒ 等满超时。所以：frame_grab 里 arm → drain → post → wait → rvz_fetch。
+ *
+ * quiet 的两档（同一套判据，只差"要不要说话"）：
+ *   quiet=0：失败走 err_reply（命令路径，如 deep_capture）；
+ *   quiet=1：**一个字节都不写 UART** —— frame_grab 内部调它，那时正在发二进制
+ *            帧流，插一行 ASCII 会让 PC 侧 CRC 当场崩（这是 v1.4.0 没有的路径）。
+ * ========================================================================== */
+static int rv_task_post(u32 task, u32 k_frames, u32 quiet, u32 *epoch_out)
 {
     u32 epoch, word, t0;
 
     if ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) == 0U) {
-        err_reply(ERR_NOT_IMPL, "not_impl (RV_TASK not CPU-reachable: needs core_v15)");
+        if (quiet == 0U) {
+            err_reply(ERR_NOT_IMPL, "not_impl (RV_TASK not CPU-reachable: needs core_v15)");
+        }
         return ERR_NOT_IMPL;
     }
     if ((k_frames > 128U)) {
-        err_reply(ERR_BAD_ARG, "bad_arg (RV_TASK n frames 0..128)");
+        if (quiet == 0U) { err_reply(ERR_BAD_ARG, "bad_arg (RV_TASK n frames 0..128)"); }
         return ERR_BAD_ARG;
     }
     g_rv_epoch = (g_rv_epoch + 1U) & 0xFFU;
     if (g_rv_epoch == 0U) { g_rv_epoch = 1U; }
     epoch = g_rv_epoch;
+    if (epoch_out != NULL) { *epoch_out = epoch; }
     word  = ((k_frames & 0xFFU) << 24) | ((epoch & 0xFFU) << RV_ACK_EPOCH_SHIFT)
           | (task & RV_ACK_TASK_MASK);
     mmio_wr(IDX_RV_TASK, word);
@@ -8860,37 +9089,45 @@ static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
         u32 ack = mmio_rd(IDX_RV_ACK);
 
         if ((ack & RV_ACK_ERR) != 0U) {
-            err_reply(ERR_HW, "hw_fail (RV_ACK err: task not implemented)");
+            if (quiet == 0U) {
+                err_reply(ERR_HW, "hw_fail (RV_ACK err: task not implemented)");
+            }
             return ERR_HW;
         }
         if (((ack & RV_ACK_TASK_MASK) == (task & RV_ACK_TASK_MASK))
             && (((ack >> RV_ACK_EPOCH_SHIFT) & RV_ACK_EPOCH_MASK) == (epoch & RV_ACK_EPOCH_MASK))
             && (((ack & RV_ACK_BUSY) != 0U) || ((ack & RV_ACK_DONE) != 0U))) {
-            if ((ack & RV_ACK_DONE) != 0U) { return 0; }   /* 已经跑完了，直接收工 */
-            break;
+            return 0;                      /* 认下了（快任务可能连 done 都立好了） */
         }
         if (elapsed_ms(t0) > SCOPE_RV_ACK_TIMEOUT_MS) {
             char mbuf[64];
             char *mp = mbuf;
 
-            mp = fmt_str(mp, "rv_timeout (no ACK in ");
-            mp = fmt_num(mp, elapsed_ms(t0));
-            mp = fmt_str(mp, " ms)");
-            *mp = '\0';
-            err_reply(ERR_TIMEOUT, mbuf);
+            if (quiet == 0U) {
+                mp = fmt_str(mp, "rv_timeout (no ACK in ");
+                mp = fmt_num(mp, elapsed_ms(t0));
+                mp = fmt_str(mp, " ms)");
+                *mp = '\0';
+                err_reply(ERR_TIMEOUT, mbuf);
+            }
             return ERR_TIMEOUT;
         }
         wdt_feed();
         tick_poll();
     }
+}
 
-    /* ---- 等"跑完"（done）---- */
-    t0 = g_ms;
+/* 等 done（task/epoch 都要对上）。epoch 由 rv_task_post 给出 —— 分开之后
+ * 不能再靠 g_rv_epoch 猜：中间可能有别的路径改了它（RVZ 的每帧投递）。 */
+static int rv_task_wait(u32 task, u32 epoch, u32 timeout_ms, u32 quiet)
+{
+    u32 t0 = g_ms;
+
     for (;;) {
         u32 ack = mmio_rd(IDX_RV_ACK);
 
         if ((ack & RV_ACK_ERR) != 0U) {
-            err_reply(ERR_HW, "hw_fail (RV_ACK err during run)");
+            if (quiet == 0U) { err_reply(ERR_HW, "hw_fail (RV_ACK err during run)"); }
             return ERR_HW;
         }
         if (((ack & RV_ACK_TASK_MASK) == (task & RV_ACK_TASK_MASK))
@@ -8902,16 +9139,28 @@ static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
             char mbuf[72];
             char *mp = mbuf;
 
-            mp = fmt_str(mp, "rv_timeout (no done in ");
-            mp = fmt_num(mp, elapsed_ms(t0));
-            mp = fmt_str(mp, " ms)");
-            *mp = '\0';
-            err_reply(ERR_TIMEOUT, mbuf);
+            if (quiet == 0U) {
+                mp = fmt_str(mp, "rv_timeout (no done in ");
+                mp = fmt_num(mp, elapsed_ms(t0));
+                mp = fmt_str(mp, " ms)");
+                *mp = '\0';
+                err_reply(ERR_TIMEOUT, mbuf);
+            }
             return ERR_TIMEOUT;
         }
         wdt_feed();
         tick_poll();
     }
+}
+
+/* 命令路径的入口（deep_capture 用它）：投递 + 等完，失败自己说话。 */
+static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
+{
+    u32 epoch = 0U;
+    int rc = rv_task_post(task, k_frames, 0U, &epoch);
+
+    if (rc != 0) { return rc; }
+    return rv_task_wait(task, epoch, timeout_ms, 0U);
 }
 
 /* ★ v1.3.0（P0-1）：放行软核 **+ 让 W7 的"镜像在不在"判定失效**。
@@ -8933,7 +9182,6 @@ static int fn_rvload(int argc, char **argv)
 {
     u32 n, i, v, first, last, hdr, st, cnt = 0U, featver = 0U, magic = 0U;
     u32 spin;
-    u32 zip;                      /* 1 = 词源是内置 RVZ 压缩镜像（RVLOAD zip） */
     u32 deep;                     /* 1 = 词源是内置**深包络**镜像（RVLOAD deep） */
     u32 disp;                     /* 1 = 词源是内置**常驻分派器**镜像（RVLOAD dispatch） */
     u32 want;                     /* 这一份镜像**应该**发布的 featver（自证用） */
@@ -8946,33 +9194,26 @@ static int fn_rvload(int argc, char **argv)
         err_reply(ERR_HW, "hw_fail (mmio magic)");
         return ERR_HW;
     }
-    /* 词源（四选一，**后面的流程完全一样**，只换"第 i 个字从哪儿来"）：
-     *   空参        = 内置载入镜像 rv_prog.h（145 字，FEATVER 载入版）
-     *   `zip`       = 内置 RVZ 压缩镜像 rv_zip_prog.h（sim/gen_rv_zip.py 生成）
+    /* 词源（**后面的流程完全一样**，只换"第 i 个字从哪儿来"）：
+     *   空参        = 内置载入镜像 rv_prog.h（145 字，FEATVER 载入版；FEATX 用它）
      *   `deep`      = 内置**深包络**镜像 rv_deep_prog.h（sim/gen_rv_deep.py 生成；
      *                 ★ v3.11/J1：它发布 featver=0x46540002，所以最后那条
      *                 "载入的镜像有没有发布 featver" 必须按**这一份的**期望值判，
      *                 否则 RVLOAD deep 会永远回 500 —— 那不是"没载入"，是判据写死了）
-     *   <hex...>    = 命令行上的 8 位十六进制字（自测/调试） */
-    zip  = 0U;
+     *   `dispatch`  = 内置**常驻分派器**镜像（v3.12/B1；featver=0x46540003）
+     *   <hex...>    = 命令行上的 8 位十六进制字（自测/调试）
+     *   ★ v1.4.1（C.1）：`zip` 这个词源**退役**了 —— 回 501 并指路，不再静默兼容。
+     *     退役的账：那份镜像是 5,120 B const，占的是 OCM 里最后一点余量；而它
+     *     能做的事分派器全会（RVZ = task 1），所以留着它只是"少写一个词"的便利。
+     *     判据不许因此松：`RVLOAD zip` 必须**明确**回 501，而不是"我没载入"的 500。 */
     deep = 0U;
     disp = 0U;
     hex  = 0U;
     want = RV_FEATVER_LOADED;
     if ((argc >= 2) && str_eq(argv[1], "zip")) {
-        if (argc > 2) {                       /* `zip` 后面不许再跟字：语义会含糊 */
-            err_reply(ERR_ARITY, "bad_arity (RVLOAD zip takes no words)");
-            return ERR_ARITY;
-        }
-        zip = 1U;
-        n = RV_ZIP_WORDS;
-        if (n > RV_CODE_MAX_WORDS) {
-            err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD zip image too long)");
-            return ERR_BAD_ARG;
-        }
-        first = rv_zip_words[0];
-        last  = rv_zip_words[n - 1U];
-        img   = "zip";
+        err_reply(ERR_NOT_IMPL,
+                  "not_impl (RVLOAD zip retired in v1.4.1: use RVLOAD dispatch)");
+        return ERR_NOT_IMPL;
     } else if ((argc >= 2) && str_eq(argv[1], "deep")) {
         if (argc > 2) {                       /* 同上：多写字会让"灌的是哪份镜像"含糊 */
             err_reply(ERR_ARITY, "bad_arity (RVLOAD deep takes no words)");
@@ -9040,8 +9281,6 @@ static int fn_rvload(int argc, char **argv)
     for (i = 0U; i < n; i++) {
         if (hex != 0U) {
             (void)parse_hex32(argv[i + 1U], &v);
-        } else if (zip != 0U) {
-            v = rv_zip_words[i];
         } else if (deep != 0U) {
             v = rv_deep_words[i];
         } else if (disp != 0U) {
@@ -9122,9 +9361,10 @@ static int fn_rvload(int argc, char **argv)
     p = fmt_hex8(p, magic);
     p = fmt_str(p, " hann=");
     p = fmt_num(p, (RV_HANN_N != 0U) ? 1U : 0U);
-    /* W7：追加 ` img=<builtin|zip|hex>`（说明这次灌的是哪一份词源；
+    /* W7：追加 ` img=<builtin|deep|dispatch|hex>`（说明这次灌的是哪一份词源；
      * 老字段一个不动，判据 #22 仍按 words=/cnt=/featver=/magic= 取）。
-     * ★ v3.11（J1）：多一个词源 `deep`（深包络镜像，featver 0x46540002）。 */
+     * ★ v3.11（J1）：多一个词源 `deep`（深包络镜像，featver 0x46540002）。
+     * ★ v1.4.1（C.1）：`zip` 退役；`dispatch` 是 v1.4.0 加的常驻分派器。 */
     p = fmt_str(p, " img=");
     p = fmt_str(p, img);
     *p = '\0';
@@ -9154,6 +9394,20 @@ static int fn_featx(int argc, char **argv)
     if (mmio_rd(IDX_RV_MAGIC) != RV_MAGIC) {
         err_reply(ERR_HW, "pl_not_ready (rv magic != 0x53434f50)");
         return ERR_HW;
+    }
+    /* ★ v1.4.1（A.3）：FEATX 的 IROM 信箱协议**只有内置载入镜像实现**。
+     * 为什么要显式判（v1.4.0 及以前是"撞上去再说"）：
+     *   · 深包络镜像（0x46540002）与常驻分派器（0x46540003）都**不认** 0xF00D0000
+     *     请求字 ⇒ 写完 IROM、放行软核之后，那个回执永远不会来 ⇒ 白等满
+     *     RV_SPIN（200000 次 AXI 读 ≈ 200 ms）再回 503；
+     *   · 更糟的是：这条命令**已经把 IROM 改掉了**（帧缓冲 1024 字 + 十项 + 请求字），
+     *     常驻分派器被这么写一遍就**死了**（镜像的头部/代码区被帧数据覆盖），
+     *     而现场只会看到"FEATX 超时"。
+     *   所以在这里就要说清楚：要么先 `RVLOAD`（内置镜像），要么别用 FEATX。
+     *   诚实优先：明确 501 + 该怎么做，比"超时 503"好一万倍。 */
+    if (mmio_rd(IDX_FEATVER) != RV_FEATVER_LOADED) {
+        err_reply(ERR_NOT_IMPL, "not_impl (FEATX needs RVLOAD builtin image)");
+        return ERR_NOT_IMPL;
     }
     blk_off();                       /* 一次性命令：退出块模式 */
 
@@ -11970,6 +12224,39 @@ int main(void)
             bad += hcheck("FEATX rejects an extra arg (arity 405)",
                           g_last_rc == (u32)ERR_ARITY);
 
+            /* ★★ v1.4.1（A.3）：FEATX 只在**内置载入镜像**下成立 ★★
+             * 深包络镜像 / 常驻分派器都**不认** 0xF00D 请求字。老固件的做法是
+             * "先写 IROM、再等回执" ⇒ 白等 200 ms 回 503，而且那一帧 1024 个字
+             * 已经把镜像改成垃圾（分派器当场死掉）。
+             * 判据两条，缺一不可：① 501（不是 503）；② IROM **一个词都不写**。 */
+            {
+                u32 iw0;
+
+                hsend("RVLOAD deep");
+                iw0 = g_host_irom_writes;
+                hsend("FEATX");
+                bad += hcheck("A3 FEATX under the deep image -> 501 not_impl",
+                              (g_last_rc == (u32)ERR_NOT_IMPL)
+                              && (hout_has("builtin image") != 0));
+                bad += hcheck("A3 the refusal writes no IROM word (deep image intact)",
+                              g_host_irom_writes == iw0);
+
+                g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                                | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+                hsend("RVLOAD dispatch");
+                iw0 = g_host_irom_writes;
+                hsend("FEATX");
+                bad += hcheck("A3 FEATX under the dispatcher -> 501 not_impl",
+                              (g_last_rc == (u32)ERR_NOT_IMPL));
+                bad += hcheck("A3 the dispatcher is NOT clobbered by FEATX (0 IROM writes)",
+                              g_host_irom_writes == iw0);
+                g_host_rtl_caps = 0U;
+                hsend("RVLOAD");         /* 还原内置镜像，别把深包络镜像留给后面 */
+                bad += hcheck("A3 restore builtin image after the A3 checks",
+                              (g_last_rc == 0U)
+                              && (strstr(g_out, "# RVLOAD words=145 cnt=145") != NULL));
+            }
+
             /* 还原内置镜像，别让后面的 housekeeping 看到 2 字垃圾镜像 */
             hsend("RVLOAD");
             bad += hcheck("RVLOAD restores the built-in image",
@@ -12573,24 +12860,31 @@ int main(void)
         g_host_zip_ver = RV_ZIP_VER_MAGIC;
         rvz_feat_forget();
 
-        /* ---- (7) RVLOAD 的词源标签 img=<builtin|hex|zip>（只追加字段）---- */
+        /* ---- (7) RVLOAD 的词源标签 img=<builtin|hex|dispatch>（只追加字段）----
+         * ★ v1.4.1（C.1）：`zip` 这个词源退役了 —— 它那条判据改成"必须明确 501"。 */
         hsend("RVLOAD");
         bad += hcheck("RVLOAD img= tag: builtin", strstr(g_out, " img=builtin") != NULL);
         hsend("RVLOAD 00000013 00100093");
         bad += hcheck("RVLOAD img= tag: hex", strstr(g_out, " img=hex") != NULL);
-        hsend("RVLOAD zip");
+        hsend("RVLOAD dispatch");
         {
-            /* 用 RV_ZIP_WORDS 拼期望值：现在头文件是**占位版 1 字**，lead 之后
-             * 重新生成成 1280 字的真镜像时这条判据不该失效。 */
             char zneedle[48];
 
             (void)snprintf(zneedle, sizeof zneedle, " words=%u cnt=%u",
-                           (unsigned)RV_ZIP_WORDS, (unsigned)RV_ZIP_WORDS);
-            bad += hcheck("RVLOAD zip loads the built-in RVZ image (img=zip)",
+                           (unsigned)RV_DISPATCH_WORDS, (unsigned)RV_DISPATCH_WORDS);
+            bad += hcheck("RVLOAD dispatch loads the resident dispatcher (img=dispatch)",
                           (g_last_rc == 0U)
-                          && (strstr(g_out, " img=zip") != NULL)
+                          && (strstr(g_out, " img=dispatch") != NULL)
+                          && (strstr(g_out, "featver=0x46540003") != NULL)
                           && (strstr(g_out, zneedle) != NULL));
         }
+        /* ★ v1.4.1（C.1）：退役不是"删掉词源"就完事 —— 老脚本还在打 `RVLOAD zip`，
+         * 它必须收到**明确的 501 + 该用哪个**，而不是 500（"我没载入"）或 400。 */
+        hsend("RVLOAD zip");
+        bad += hcheck("C1 RVLOAD zip is retired -> 501 not_impl with a pointer",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("retired") != 0)
+                      && (hout_has("RVLOAD dispatch") != 0));
         hsend("RVLOAD");                 /* 还原内置载入镜像（留给 housekeeping） */
 
         /* ---- (8) ★ v1.3.0（P0-1）：**"位流有能力" ≠ "镜像在"** ------------------
@@ -12602,10 +12896,9 @@ int main(void)
          *   ② 再 `RVLOAD zip` ⇒ 同一条 CAP 立刻回到 rvz=ok ⇒ 缓存失效真的生效
          *      （不清缓存的话这里会永远停在 skip —— 正是 P0-1 要防的第二种回归）。 */
         {
-            u32 arms0, arms1, ops1, w2 = 0U;
+            u32 arms0, arms1, ops1, w2 = 0U, tasks0;
 
-            hsend("RVLOAD deep");        /* featver 变成 0x46540002 = 深包络镜像 */
-            bad += hcheck("P0-1 RVLOAD deep publishes featver=0x46540002",
+            hsend("RVLOAD deep");        /* featver 变成 0x46540002 = 深包络镜像 */            bad += hcheck("P0-1 RVLOAD deep publishes featver=0x46540002",
                           (g_last_rc == 0U)
                           && (strstr(g_out, "featver=0x46540002") != NULL));
             arms0 = g_host_tap_arms;
@@ -12630,19 +12923,47 @@ int main(void)
             bad += hcheck("P0-1 deep image: after the probe idx26..33 is not touched again",
                           g_host_zip_ops == ops1);
 
-            hsend("RVLOAD zip");         /* 换镜像 ⇒ 旧判定必须失效 */
-            bad += hcheck("P0-1 RVLOAD zip publishes featver=0x46540001 (img=zip)",
-                          (g_last_rc == 0U) && (strstr(g_out, " img=zip") != NULL));
-            arms1 = g_host_tap_arms;
+            /* ★★ v1.4.1（B.1/B2）：换成**常驻分派器 + bit4** ⇒ 同一条 CAP 必须回到
+             * rvz=ok，而且必须是**任务字那条路**跑出来的。这一步同时钉三件事：
+             *   ① P0-1 的缓存失效（deep 那份 NOIMG 判定必须被忘掉）；
+             *   ② B.1 的顺序（arm → 帧冻结（drain 完）→ 写 idx79 → 等 ACK）——
+             *      假分派器只在"有冻结帧且任务字到达"时才压，顺序错就压不出来；
+             *   ③ 帧流里**不许**多一个 ASCII 字节（quiet 路径；多一行就会把
+             *      2061 B 的帧算成 2061+ 而 CRC 崩）。
+             * ★ caps.bit4 是硬条件：core_v13/v14 的邮箱寄存器在、软核够不着，
+             *   那时 rv_img_zip_mode 必须回 0（走 NOIMG/skip，而不是等 ACK 超时）。 */
+            g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                            | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+            hsend("RVLOAD dispatch");    /* 换镜像 ⇒ 旧判定必须失效 */
+            bad += hcheck("B1 RVLOAD dispatch publishes featver=0x46540003 (img=dispatch)",
+                          (g_last_rc == 0U)
+                          && (strstr(g_out, "featver=0x46540003") != NULL)
+                          && (strstr(g_out, " img=dispatch") != NULL));
+            arms1  = g_host_tap_arms;
+            tasks0 = g_host_task_runs;
+            hsend("FMT 1");              /* 二进制 LE16 = 2061 B/帧：好数，能当尺子 */
             host_fifo_fill(1024U);
             hsend("CAP");
+            w2 = g_tx_bytes;             /* 这一条命令发了多少字节（下一句 STAT 会重算） */
             hsend("STAT");
-            bad += hcheck("P0-1 RVLOAD zip: same CAP is back to rvz=ok (cache invalidated)",
+            bad += hcheck("B2 dispatcher + bit4: same CAP is back to rvz=ok (cache invalidated)",
                           strstr(g_out, " rvz=ok") != NULL);
-            bad += hcheck("P0-1 RVLOAD zip: the tap is armed exactly once again",
+            bad += hcheck("B1 exactly ONE RVZ task posted for one frame",
+                          g_host_task_runs == (tasks0 + 1U));
+            bad += hcheck("B1 the tap is armed exactly once again",
                           g_host_tap_arms == (arms1 + 1U));
+            bad += hcheck("B1 the task-word path writes NOTHING into the frame stream",
+                          w2 == (SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U)));
+            bad += hcheck("B1 one task word per frame (no duplicate for the same frame)",
+                          g_host_rv_task_writes != 0U);
+            /* A.2：`STAT denv=` 必须说"分派器在位"，而不是 `none`。
+             * （桶数要是 0：这一段还没跑过 FMT 6。） */
+            bad += hcheck("A2 STAT denv= says dispatch (not none) under the dispatcher",
+                          strstr(g_out, " denv=dispatch/") != NULL);
 
             hsend("RVLOAD");             /* 还原内置载入镜像（featver 0x46540001） */
+            g_host_rtl_caps = 0U;
+            hsend("FMT 0");              /* 还原这一段开头的格式（文本） */
         }
     }
 #endif /* SCOPE_RVZIP_EN */
@@ -12792,6 +13113,28 @@ int main(void)
                       && (hout_has("CPU-reachable") != 0));
         bad += hcheck("B1 the refusal happens BEFORE writing idx79 (0 writes)",
                       g_host_rv_task_writes == 0U);
+
+        /* ---- ②c ★ v1.4.1（B.1/A.2）：同一颗位流、把 bit4 补上 ⇒ 任务字那条路
+         * 必须**真的跑完**，而且 STAT 必须说 `dispatch/1024`。
+         * 这两条正是 v1.4.0 交出去的两个缺口：
+         *   · 分派器下 FMT 6 走邮箱（这里由假分派器的 task 2 服务）；
+         *   · `denv=` 只会说 none（A.2 的三态头修的就是它）。
+         * ★ 记录还冻结着（上一个 501 没有动它），所以直接再跑一次 FMT 6。 */
+        g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                        | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+        host_fifo_fill(1024U);
+        hsend("FMT 6");
+        hsend("CAP");
+        bad += hcheck("B1 dispatcher + bit4: FMT6 CAP rc=0 (task 2 really ran)",
+                      g_last_rc == 0U);
+        bad += hcheck("B1 dispatcher + bit4: FMT6 CAP -> 1024 buckets via task 2",
+                      hout_has("# DEEP_ENV buckets=1024") != 0);
+        hsend("STAT");
+        bad += hcheck("A2 STAT denv=dispatch/1024 after a real envelope run",
+                      strstr(g_out, " denv=dispatch/1024") != NULL);
+        bad += hcheck("A2 STAT denv= no longer claims img under the dispatcher",
+                      strstr(g_out, " denv=img/") == NULL);
+
         g_host_rv_img = 1U;                 /* 还原内置镜像：紧接的 ② 要靠它回 501 */
         host_rv_serve();                    /* 同上：让 idx55 立刻回到 FEATVER_LOADED */
         g_host_rtl_caps = 0U;

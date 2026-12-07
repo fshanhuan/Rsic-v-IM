@@ -79,8 +79,17 @@ def main(argv=None):
         return 2
 
     raw = pick(frames, env=False)
+    # ★ v1.4.1：参照帧只认 **LE16 普通帧**（flags == 0）—— `FMT 2/3/5` 也是"非包络帧"，
+    #   但它们不是"把记录区按顺序吐出来"的那一档：`FMT 3`（RVZ）解出来是**另一批**
+    #   1024 个样本，混进来会让"记录总点数"多出 1024 的整数倍，`--expect-n` 直接判错
+    #   （段 G 末尾加了一条 `FMT 3 CAP` 就踩到了）。
+    skipped = len(raw)
+    raw = [(off, f) for off, f in raw
+           if not (int(f.get("flags", 0)) & (P.FLAG_PACK12 | P.FLAG_RVZ | P.FLAG_ETS))]
+    skipped -= len(raw)
     env = pick(frames, env=True)
-    print("帧统计: 非包络 %d 帧, 包络 %d 帧（共扫到 %d 帧）" % (len(raw), len(env), len(frames)))
+    print("帧统计: 非包络 %d 帧（其中 %d 帧不是 LE16 记录档，已排除）, 包络 %d 帧（共扫到 %d 帧）"
+          % (len(raw), skipped, len(env), len(frames)))
     for off, f in frames:
         print("  off=%-6d seq=%-5d ns=%-4d ch=%d flags=0x%02X %s"
               % (off, f.get("seq", -1), f.get("ns", 0), f.get("ch", 0),

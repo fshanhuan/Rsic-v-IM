@@ -19,13 +19,16 @@
       D. 深存储真触发：CAP t -> 接缝上必须真跨阈值 + force 反面对照（tools/verify_deep_trig.py）
       E. 跨模式一致性：同一份抓包里 BODE 256（ARM）与 256 auto（PL）的 a= 对得上（verify_bode 的 C6）
       F. 整环真触发（**opt-in**，-Only F）：PRE 127 => CAP t => FMT 6，约 2.5 min 纯 UART
-      G. 常驻分派器（**opt-in**，-Only G）：RVLOAD dispatch 一次 => 三轮 FMT 4/6，**plseq 必须单调涨**
+      G. 常驻分派器（**默认就跑**，6 条）：RVLOAD dispatch 一次 => 三轮 FMT 4/6
+         + 末尾一条 FMT 3（RVZ 走 task 1，判 STAT rvz=ok 与 tools/verify_rvz.py 独立解码）；
+         **plseq 必须单调涨**
 
 .PARAMETER Bit / Elf / Ps7
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
+    缺省是**当前发行态**（v1.4.1 = `core_v15`）。
 
 .PARAMETER Only
-    A / B / C / D / E / F / G 里只跑一个（调试时用）；F = 整环真触发、G = 常驻分派器（都默认**不**跑）。
+    A / B / C / D / E / F / G 里只跑一个（调试时用）；**只有 F 是 opt-in**（G 参与默认 24 条）。
 
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
@@ -37,11 +40,11 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Bit = 'artifacts\core_v13\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
+    [string] $Bit = 'artifacts\core_v15\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
-    [string] $Ps7 = 'artifacts\core_v13\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
+    [string] $Ps7 = 'artifacts\core_v15\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
     [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G')][string] $Only = '',
-    [string] $BitTag = 'core_v13',
+    [string] $BitTag = 'core_v15',
     [switch] $KeepGoing
 )
 
@@ -495,7 +498,8 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
     try {
         $c = Invoke-Capture -Tag 'rv-dispatch' -CapSec 70 `
             -Cmds ('AWG 200 200 128 tri,RVLOAD dispatch,PRE 2,STAT,' +
-                   'FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT')
+                   'FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,' +
+                   'STAT,FMT 3,CAP,STAT')
         $text = Get-CapText $c.Txt
 
         $rvl = Get-ReplyLine $text 'RVLOAD\s'
@@ -533,6 +537,27 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
             Pass 'G.4 三轮切换之后结果仍逐桶正确（1024/1024）' 'verify_deep_env'
         } else {
             Fail 'G.4 切换后结果' (($vio | Select-Object -Last 3) -join ' | ')
+        }
+
+        # ★ v1.4.1（B.1/B2）：整轮功能切换之后，最后再来一条 `FMT 3` + `CAP` ——
+        #   RVZ 也必须走**任务字**（task 1），不再靠"软核自己轮询 idx32"。
+        #   两条判据各管一半：
+        #     G.5 `STAT rvz=ok`：软核发布的流解出来与同一帧 ARM 样本**逐点相等**
+        #         （固件 rvz_fetch 的判据；失败会是 badcmp/skip，绝不含糊）；
+        #     G.6 独立解码：串口上那帧 payload 用 protocol.py 自己的解码器也能解成
+        #         1024 点 12 位码（两份独立实现互证 —— 只信固件的 rvz=ok 是自证）。
+        $stat3 = [regex]::Matches($text, '#\s?STAT[^\r\n]*')
+        $lastStat = if ($stat3.Count -gt 0) { $stat3[$stat3.Count - 1].Value } else { '' }
+        if ($lastStat -match '\brvz=ok\b') {
+            Pass 'G.5 分派器下 FMT 3 的 RVZ 走任务字（STAT rvz=ok）'
+        } else {
+            Fail 'G.5 分派器下 rvz=ok' ("最后一条 STAT: " + $lastStat)
+        }
+        $vrvz = & $py 'tools\verify_rvz.py' $c.Bin 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($vrvz -join "`n") -match 'RESULT: PASS') {
+            Pass 'G.6 抓包里那帧 FMT 3 独立解码成 1024 点（protocol.py）' 'verify_rvz'
+        } else {
+            Fail 'G.6 FMT 3 独立解码' (($vrvz | Select-Object -Last 3) -join ' | ')
         }
     } catch {
         Fail 'G 常驻分派器' $_.Exception.Message

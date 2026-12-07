@@ -56,7 +56,7 @@ verify_bode.py — 校验一次抓包里 `BODE` 回包的**数值自洽**（不�
 
 实现：纯标准库（argparse / math / re / os / sys），不 import 任何本地模块。
 BODE 回包是纯文本，不需要 tools/protocol.py 的帧解析。本脚本**故意不并进
-scripts/offline_gate.ps1**：门禁是"每次改动都要跑"的固定 35 项，本脚本要喂一份
+scripts/offline_gate.ps1**：门禁是"每次改动都要跑"的固定 43 项，本脚本要喂一份
 真抓包，属于按需诊断。
 """
 

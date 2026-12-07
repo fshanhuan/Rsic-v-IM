@@ -8,12 +8,13 @@
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the thirteen testbenches;
+#   * compile + run of the sixteen testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC);
 #   * the committed generated files (prog.hex, sw/ps/rv_prog.h,
-#     sw/ps/rv_zip_prog.h, sw/ps/rv_deep_prog.h, sim/prog_zip.hex,
-#     sim/prog_deep.hex, sim/zip_ref.hex) still match what their generators
-#     produce today -- "generated AND committed, but no drift".
+#     sw/ps/rv_zip_prog.h, sw/ps/rv_deep_prog.h, sw/ps/rv_dispatch_prog.h,
+#     sim/prog_zip.hex, sim/prog_deep.hex, sim/prog_dispatch.hex,
+#     sim/zip_ref.hex) still match what their generators produce today --
+#     "generated AND committed, but no drift".
 #
 # Every check prints one row:   <name>  rc=<n>  <last line>
 # The last line is the real last non-empty line of that tool, so a failure keeps
@@ -276,6 +277,15 @@ Invoke-Check -Name 'chk_timing --selftest' -Exe $python.Path -SkipReason $python
 Invoke-Check -Name 'verify_deep_trig --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('tools\verify_deep_trig.py', '--selftest') `
     -Expect '== selftest: PASS ==' -ExpectWhat 'T3/T4/T5 + the force negative control all behave'
+# --- v1.4.1: the RVZ frame judge must be self-tested too -----------------------
+# `verify_rvz.py` is the *independent* decoder for a `FMT 3` frame (board_regress
+# G.6).  Its own self-test builds a real RVZ frame, flips one bit (must be caught
+# by CRC16) and feeds a raw frame (must be rejected by the flags rules) -- if that
+# logic drifted the gate would happily green a wrong stream.
+Invoke-Check -Name 'verify_rvz --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\verify_rvz.py', '--selftest') `
+    -Expect '== SELFTEST: PASS' -ExpectWhat 'a real RVZ frame / a flipped bit / a raw frame'
+
 Invoke-Check -Name 'verify_bode --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('tools\verify_bode.py', '--selftest') `
     -Expect '6/6 ok' -ExpectWhat 'C6 cross-mode: PASS/FAIL/SKIP/unpaired fixtures'
