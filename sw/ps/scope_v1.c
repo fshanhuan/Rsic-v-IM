@@ -308,6 +308,11 @@ static u32 g_denv_buckets;   /* 4 B */
 static u32 g_denv_flags;     /* 4 B */
 /* J1：描述字 seq（每扫一次 +1，软核只认新值；回绕到 0 时跳过 0）。 */
 static u32 g_denv_seq;       /* 4 B */
+/* ★ v1.4.0（B1）：发给常驻分派器的 **epoch**（每次请求 +1，8 位、回绕跳过 0）。
+ * 为什么需要它：分派器只在"任务字整个 32 位变了"时才动作。没有 epoch 的话，
+ * 连着两次相同 task 的请求，第二次会被当成重复跳过 ⇒ PS 拿到**上一轮的旧结果**，
+ * 而且长度/格式全对（静默错帧，本项目最怕的那一类）。 */
+static u32 g_rv_epoch;       /* 4 B */
 static u32 g_ets_busy;  /* 4 B  1 = ETS 相位扫描进行中（见 frame_grab 的 W7 段）
                          *      ★ W5A：这一个标志**只**干一件事 —— 让 frame_grab 在
                          *      扫描期间不武装 W7 的 tap（不写 idx32、不做 rvz 校验），
@@ -1278,6 +1283,11 @@ static u32 g_host_deep_present = 1U;
 static u32 g_host_rtl_caps;
 static u32 g_host_deep_trigopen;
 static u32 g_host_deep_force_writes;
+/* ★ v1.4.0（B1）：任务字邮箱的**记账**（本版不建假分派器 —— 真的那一个在 core_v15 上板验）。
+ * 唯一的用处是把"固件有没有在 bit4=0 的情况下**还是写了** idx79"变成可判的事：
+ * 写了就是 bug（它该在写之前就 501）。 */
+static u32 g_host_rv_task;
+static u32 g_host_rv_task_writes;
 
 /* --- v3.11（J1）：假 DP 读口（idx16..20）+ 假"深包络软核"---------------------
  * 真硬件：软核写 idx16 = 一次记录区读，下一拍 idx17 给数据；本模型按同一形状建模：
@@ -1958,9 +1968,14 @@ static inline u32 mmio_rd(u32 idx)
              | (g_host_deep_armed   ? DEEP_RD_ARMED  : 0U)
              | (g_host_deep_cfg_err ? DEEP_RD_CFGERR : 0U);
     }
-    /* ★ v1.3.2（A1）：idx81 RTL_CAPS（只读）。缺省 0 = core_v12（没有 bit3 闸门），
+    /* ★ v1.4.0（B1）：idx81 RTL_CAPS（只读）。缺省 0 = core_v12（没有 bit3 闸门），
      * 夹具把 g_host_rtl_caps 设成 0x00000D01 就模拟 core_v13。 */
     if (idx == IDX_RTL_CAPS) { return g_host_rtl_caps; }
+    /* ★ v1.4.0（B1）：idx79 任务字（PS 回读自己写的那个字）/ idx80 ACK。
+     * 本版**不建假分派器**（真的那个在 core_v15 上板验），ACK 恒 0 ⇒ 任何"真的去等 ACK"
+     * 的路径都会超时。所以判据只看"有没有在没有 bit4 的情况下乱写 idx79"。 */
+    if (idx == IDX_RV_TASK) { return g_host_rv_task; }
+    if (idx == IDX_RV_ACK)  { return 0U; }
     if (idx == IDX_DEEP_ST) {
         return ((g_host_deep_trig & 0xFFFFU) << 16) | (g_host_deep_depth & 0xFFFFU);
     }
@@ -1975,6 +1990,8 @@ static inline void mmio_wr(u32 idx, u32 v)
      * fired 清 0（真 RTL：trigger_unit 的 clear 与 fired 是同一条）。
      * 只建模这一条，因为 A1 的判据要用它（"CAP t 收尾必须把 fired 收回"）。 */
     if ((idx == IDX_TRIG_CTL) && ((v & TRIG_CLR) != 0U)) { g_mm[IDX_TRIG_ST] = 0U; }
+    /* ★ v1.4.0（B1）：任务字写入只记账（见 g_host_rv_task_writes 的注释）。 */
+    if (idx == IDX_RV_TASK) { g_host_rv_task_writes++; g_host_rv_task = v; }
     /* ★ J2-B：PS 专页 idx72..78 = 假 bode_eng（见上面 §3a 的那一段）。 */
     if ((idx >= IDX_BODE_CFG) && (idx <= IDX_BODE_TBL)) { host_bode_wr(idx, v); return; }
     /* ★ A1 判据：g_host_no_w3=1 模拟"老位流没有 idx64 的译码" —— 写被丢弃、
@@ -2345,9 +2362,13 @@ static void host_rv_serve(void)
     u32 arm[RV_ITEM_COUNT], rv[RV_ITEM_COUNT];
 
     g_mm[IDX_RV_MAGIC] = RV_MAGIC;
+    /* ★ v1.4.0（B1）：`g_host_rv_img = 3` = 常驻分派器镜像 ⇒ 发布 RV_DISPATCH_FEATVER。
+     * 有了它才能测"镜像在、但位流的 bit4=0 ⇒ 必须回 501 而不是等 ACK 超时"
+     * —— 那正是 core_v13/v14 的真实状态（邮箱寄存器在、软核够不着）。 */
     g_mm[IDX_FEATVER]  = (g_host_rv_img == 2U) ? RV_DEEP_FEATVER
+                       : ((g_host_rv_img == 3U) ? RV_DISPATCH_FEATVER
                        : ((g_host_irom_loaded != 0U) ? RV_FEATVER_LOADED
-                                                     : RV_FEATVER_BOOT);
+                                                     : RV_FEATVER_BOOT));
     hdr   = g_host_irom[RV_HDR_WORD & 0x3FFFU];
     words = hdr & 0xFFFFU;
     g_mm[IDX_RV_WORDS] = words;
@@ -5045,6 +5066,7 @@ static int fn_cap(int argc, char **argv);
 static void rv_irom_word(u32 addr, u32 w);
 static int  rv_hold_enter(void);
 static void rv_hold_exit(void);
+static int  rv_task_run(u32 task, u32 k_frames, u32 timeout_ms);
 static int fn_pre(int argc, char **argv);
 static int fn_prod(int argc, char **argv);
 
@@ -6405,6 +6427,8 @@ static int deep_env_capture(void)
 {
     u32 buckets = SCOPE_DENV_BUCKETS;
     u32 n, g, depth, flags, st, t0, bkt, f, i, w, mn, mx;
+    u32 feat, disp = 0U;         /* v1.4.0：featver 与"走邮箱还是走 IROM" */
+    int rc;                      /* v1.4.0：rv_task_run 的返回 */
     u32 gmin = 0xFFFFU, gmax = 0U;
     char msg[96];
     char *mp;
@@ -6414,8 +6438,16 @@ static int deep_env_capture(void)
         err_reply(ERR_NOT_IMPL, "not_impl (DP_ID idx20 not decoded)");
         return ERR_NOT_IMPL;
     }
-    /* ---- 2. IROM 里是不是深包络镜像（featver 是**镜像自己**写的）---- */
-    if (mmio_rd(IDX_FEATVER) != RV_DEEP_FEATVER) {
+    /* ---- 2. IROM 里是哪个镜像（featver 是**镜像自己**写的）----
+     * ★ v1.4.0（B1）：两个合法值，选两条路 ——
+     *   `RV_DISPATCH_FEATVER`（0x46540003）= **常驻分派器** ⇒ 写任务字 + 等 ACK，
+     *      **不停核、不写 IROM**（这才是"无复位切换"）；
+     *   `RV_DEEP_FEATVER`（0x46540002）= 老的深包络专用镜像 ⇒ HOLD + IROM 描述字，
+     *      保留兼容（老位流/老脚本仍可用）。 */
+    feat = mmio_rd(IDX_FEATVER);
+    if (feat == RV_DISPATCH_FEATVER) {
+        disp = 1U;
+    } else if (feat != RV_DEEP_FEATVER) {
         err_reply(ERR_NOT_IMPL, "not_impl (deep image not loaded: RVLOAD deep)");
         return ERR_NOT_IMPL;
     }
@@ -6462,6 +6494,16 @@ static int deep_env_capture(void)
     mmio_wr(IDX_RV_DP_CTL, RV_DP_CTL_CLR_DONE);
     mmio_wr(IDX_RV_RES_LEN, 0U);
     g_denv_seq = (g_denv_seq % 0xFFFFU) + 1U;
+    if (disp != 0U) {
+        /* ★ v1.4.0（B1）：写 1 个字 + 等 ACK。**没有** rv_hold_enter/exit ⇒
+         * 软核从装载那一刻起就没被复位过（`STAT plseq` 连续增长就是证据）。
+         * `n` 走任务字的 [31:24]（= n/1024），所以描述字一个都不用写。 */
+        rc = rv_task_run(RV_TASK_DEEPENV, n / SCOPE_NS_MAX,
+                         (u32)SCOPE_DENV_TIMEOUT_MS);
+        if (rc != 0) {
+            return rc;               /* rv_task_run 已经 err_reply 过 */
+        }
+    } else {
     if (rv_hold_enter() != 0) {
         err_reply(ERR_HW, "hw_fail (IROM hold timeout)");
         return ERR_HW;
@@ -6477,6 +6519,7 @@ static int deep_env_capture(void)
         return ERR_HW;
     }
     rv_hold_exit();              /* 放行 = 软核从复位向量跑一遍、认下这次请求 */
+    }
 
     /* ---- 7. 等 **DP 口的 done**（idx18.bit1）----
      * ★★ v3.11 上板修正（2026-12-02，core_v11 实测）★★
@@ -8731,6 +8774,110 @@ static int rv_hold_enter(void)
 static void rv_hold_exit(void)
 {
     mmio_wr(IDX_IROM_W2, 0U);
+}
+
+/* =============================================================================
+ * ★ v1.4.0（B1）：向**常驻分派器**投一个任务并等它跑完 —— 不再停核、不再写 IROM
+ * -----------------------------------------------------------------------------
+ * 为什么这一段存在：到 v1.3.2 为止，PS 跟软核说话只有 IROM 一条通道，而 IROM 绑在
+ * HOLD 上（`rv_hold_enter()` 把 CPU 按在复位里并交出 IROM，`rv_hold_exit()` 放行后
+ * **CPU 从 0x0 重跑**）⇒ 每次"换个功能"都是"停核 + 重写 + 重启"，连 J1 只改 4 个
+ * 描述字也一样。`core_v13` 的 `idx79/80` 邮箱把这件事故意改成"写 1 个字 + 等 ACK"。
+ *
+ * 任务字（PS 写 `idx79`，软核读**第二读视图**）：
+ *     [15:0]  task id（0x0001 RVZ / 0x0002 深包络 / 0x0000 空闲）
+ *     [23:16] epoch（本例 +1，回绕跳过 0）
+ *     [31:24] n 的帧数 = n/1024（深包络必填 1..128；别的任务填 0）
+ * ACK（软核写 `idx80`，PS 读）：
+ *     [15:0] task / [23:16] epoch 回显 / [24] busy / [25] done / [26] err
+ *     ★ "切换完成"的判据 = **task 与 epoch 都对上且 busy=0**（不是"done=1"）：
+ *       分派器认下任务的**那一刻**就满足它，所以这段的延迟就是"软核转一圈"，μs 级。
+ *     ★ "结果就绪"的判据 = done=1。
+ *
+ * 三条纪律（每一条都对应一种静默失败）：
+ *   ① **必须先查 `RTL_CAPS.bit1`**：老位流没译码 idx79/80，写下去被丢弃、读回 0，
+ *      于是"等一个永远不来的 ACK" —— 那是超时而不是 501，现场会误判成"软核挂了"。
+ *   ② **epoch 每次都变**：否则同 task 的第二次请求被分派器当成重复跳过，
+ *      PS 会拿到上一轮的旧结果，而长度/格式全对。
+ *   ③ **等待有上限**（`SCOPE_RV_ACK_TIMEOUT_MS`）：分派器没在跑就一定回 503，
+ *      不搞无限等；循环里喂狗（与 deep_capture 同一个规矩）。
+ * ========================================================================== */
+static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
+{
+    u32 epoch, word, t0;
+
+    if ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) == 0U) {
+        err_reply(ERR_NOT_IMPL, "not_impl (RV_TASK not CPU-reachable: needs core_v15)");
+        return ERR_NOT_IMPL;
+    }
+    if ((k_frames > 128U)) {
+        err_reply(ERR_BAD_ARG, "bad_arg (RV_TASK n frames 0..128)");
+        return ERR_BAD_ARG;
+    }
+    g_rv_epoch = (g_rv_epoch + 1U) & 0xFFU;
+    if (g_rv_epoch == 0U) { g_rv_epoch = 1U; }
+    epoch = g_rv_epoch;
+    word  = ((k_frames & 0xFFU) << 24) | ((epoch & 0xFFU) << RV_ACK_EPOCH_SHIFT)
+          | (task & RV_ACK_TASK_MASK);
+    mmio_wr(IDX_RV_TASK, word);
+
+    /* ---- 等"认下"（busy 落、task/epoch 对上）---- */
+    t0 = g_ms;
+    for (;;) {
+        u32 ack = mmio_rd(IDX_RV_ACK);
+
+        if ((ack & RV_ACK_ERR) != 0U) {
+            err_reply(ERR_HW, "hw_fail (RV_ACK err: task not implemented)");
+            return ERR_HW;
+        }
+        if (((ack & RV_ACK_TASK_MASK) == (task & RV_ACK_TASK_MASK))
+            && (((ack >> RV_ACK_EPOCH_SHIFT) & RV_ACK_EPOCH_MASK) == (epoch & RV_ACK_EPOCH_MASK))
+            && ((ack & RV_ACK_BUSY) == 0U)) {
+            break;
+        }
+        if (elapsed_ms(t0) > SCOPE_RV_ACK_TIMEOUT_MS) {
+            char mbuf[64];
+            char *mp = mbuf;
+
+            mp = fmt_str(mp, "rv_timeout (no ACK in ");
+            mp = fmt_num(mp, elapsed_ms(t0));
+            mp = fmt_str(mp, " ms)");
+            *mp = '\0';
+            err_reply(ERR_TIMEOUT, mbuf);
+            return ERR_TIMEOUT;
+        }
+        wdt_feed();
+        tick_poll();
+    }
+
+    /* ---- 等"跑完"（done）---- */
+    t0 = g_ms;
+    for (;;) {
+        u32 ack = mmio_rd(IDX_RV_ACK);
+
+        if ((ack & RV_ACK_ERR) != 0U) {
+            err_reply(ERR_HW, "hw_fail (RV_ACK err during run)");
+            return ERR_HW;
+        }
+        if (((ack & RV_ACK_TASK_MASK) == (task & RV_ACK_TASK_MASK))
+            && (((ack >> RV_ACK_EPOCH_SHIFT) & RV_ACK_EPOCH_MASK) == (epoch & RV_ACK_EPOCH_MASK))
+            && ((ack & RV_ACK_DONE) != 0U)) {
+            return 0;
+        }
+        if (elapsed_ms(t0) > timeout_ms) {
+            char mbuf[72];
+            char *mp = mbuf;
+
+            mp = fmt_str(mp, "rv_timeout (no done in ");
+            mp = fmt_num(mp, elapsed_ms(t0));
+            mp = fmt_str(mp, " ms)");
+            *mp = '\0';
+            err_reply(ERR_TIMEOUT, mbuf);
+            return ERR_TIMEOUT;
+        }
+        wdt_feed();
+        tick_poll();
+    }
 }
 
 /* ★ v1.3.0（P0-1）：放行软核 **+ 让 W7 的"镜像在不在"判定失效**。
@@ -12558,6 +12705,41 @@ int main(void)
         hsend("FMT 6");
         bad += hcheck("J1 FMT 6 accepted (full-depth envelope)",
                       (g_last_rc == 0U) && (strstr(g_out, "# OK FMT 6") != NULL));
+
+        /* ---- ②b ★ v1.4.0（B1）最难的那条：镜像在、但位流的 **bit4=0** ----
+         * 这就是 core_v13/v14 的真实状态：`idx79/80` 的**寄存器**在（PS 侧读写都好），
+         * 但 `board/soc_bus.sv` 的 `mmio_idx = addr[7:2]` 只有 6 位 ⇒ 软核永远
+         * 产生不了 79/80 ⇒ 写任务字下去没有软核会认。
+         * 固件必须在**写之前**就判出来并回 501；否则它写下去、等 20 ms、回 503，
+         * 现场会把 503 当成"软核挂了"去查一个不存在的问题。
+         * 判据：featver=分派器 + caps.bit4=0 ⇒ 501，且**一个字节都不许写进 idx79**。 */
+        g_host_rv_img = 3U;                 /* 常驻分派器镜像 */
+        g_host_rtl_caps = (14U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                        | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT;   /* 有 bit1，没 bit4 */
+        /* ★ 假硬件的 `idx55 featver` 只在 host_rv_serve() 里刷新（真硬件是镜像自己写），
+         * 所以改完 g_host_rv_img **必须** serve 一次，否则读到的是上一台的 featver。 */
+        host_rv_serve();
+        /* 先造一份**冻结记录**：`deep_env_capture()` 的顺序是
+         *   ①idx20 魔术 → ②featver → ③**记录必须已冻结** → ④n → ⑤描述字/邮箱，
+         * 不先冻结就会先撞 500（那样测不到 bit4 这道门）。 */
+        host_fifo_fill(1024U);
+        hsend("FMT 4");
+        host_fifo_fill(2048U);
+        hsend("CAP");
+        host_fifo_fill(1024U);
+        g_host_rv_task_writes = 0U;
+        hsend("FMT 6");
+        hsend("CAP");
+        bad += hcheck("B1 dispatcher image + caps.bit4=0 -> 501 not_impl (no silent 503)",
+                      (g_last_rc == (u32)ERR_NOT_IMPL)
+                      && (hout_has("CPU-reachable") != 0));
+        bad += hcheck("B1 the refusal happens BEFORE writing idx79 (0 writes)",
+                      g_host_rv_task_writes == 0U);
+        g_host_rv_img = 1U;                 /* 还原内置镜像：紧接的 ② 要靠它回 501 */
+        host_rv_serve();                    /* 同上：让 idx55 立刻回到 FEATVER_LOADED */
+        g_host_rtl_caps = 0U;
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);   /* 收尾：不留冻结记录 */
+        hsend("FMT 6");
 
         /* ---- ② 镜像没载入（现在是内置 FEATX 镜像）⇒ 501 ---- */
         host_fifo_fill(1024U);

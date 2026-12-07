@@ -266,8 +266,64 @@ typedef signed long long   s64;
 #define RTL_CAP_RV_TASK     0x2U
 #define RTL_CAP_IROM_ARST   0x4U
 #define RTL_CAP_CPU_RD_EXT  0x8U
+/* ★ v1.4.0（B1）：`bit4 = 邮箱**在 CPU 侧真的可达**`。
+ * 为什么 bit1 不够（这是本项目自己踩的坑，写在这里免得再犯）：core_v13/v14 的
+ *   `rv_bridge` 里**寄存器**是做了的（PS 写 79、读 80 都正常），但**软核的地址通路
+ *   没打通** —— `board/soc_bus.sv` 的 `mmio_idx = addr[7:2]` 只有 6 位，
+ *   ⇒ 软核永远产生不了 79/80，`cpu_rd_idx==79` 是**死条件**。
+ *   于是 `bit1=1` 只说明"寄存器存在"，不说明"软核够得着"；
+ *   拿 bit1 当"可用"判据的固件会写下去然后等一个永远不来的 ACK（超时，而不是 501）。
+ * ⇒ 从此：**bit1 = 寄存器存在，bit4 = 软核可达**。固件只认 bit4。
+ *   core_v15 起 bit4=1（`RTL_CAPS = 0x0000_0F1B`）。 */
+#define RTL_CAP_RV_TASK_OK  0x10U
 #define RTL_CAPS_CORE_SHIFT 8
 #define RTL_CAPS_CORE_MASK  0xFFU
+
+/* ---- v1.4.0（B1）：软核**任务字邮箱**（idx79 / idx80，core_v13 起在位）----
+ * 为什么需要它：在这个版本之前，PS 跟软核说话只有 **IROM 一条通道**，而 IROM 绑在
+ *   `HOLD` 上（`rv_hold_enter()` 把 CPU 按在复位里、交出 IROM；`rv_hold_exit()` 放行后
+ *   **CPU 从 0x0 重新跑**）。所以每次"换个功能"都是"停核 + 重写 + 重启"，
+ *   连 J1 只改 4 个描述字也一样。邮箱把这条路改成"写 1 个字 + 等 ACK"。
+ *
+ * idx79 `RV_TASK`（PS 写 / 软核读**第二读视图**）：
+ *   [15:0]  task id：0x0000 空闲 / 0x0001 RVZ 压缩 / 0x0002 深包络
+ *   [31:16] **epoch**：PS 每次请求自增（写满回绕；0 只给"空闲"用）
+ *   ★ 为什么必须有 epoch：常驻分派器只在"任务字**整个 32 位**变了"时才动作。
+ *     没有 epoch 的话，连着两次相同 task 的请求，第二次会被当成重复跳过 ⇒
+ *     PS 拿到**上一轮的旧桶**，而长度/格式全对（静默错帧）。
+ *
+ * idx80 `RV_ACK`（软核写 / PS 读）：
+ *   [15:0]  认下的 task id
+ *   [23:16] 认下的 epoch 低 8 位（回显 idx79[23:16]）
+ *   [24]    busy（正在跑）
+ *   [25]    done（跑完）
+ *   [26]    err（不认识的 task id）
+ *   ★ PS 的判据：`[15:0]==task && [23:16]==(epoch&0xFF) && [24]==0` ⇒ 切换完成；
+ *     `[25]==1` ⇒ 结果就绪。 */
+#define IDX_RV_TASK       79
+#define IDX_RV_ACK        80
+
+#define RV_TASK_IDLE      0x0000U
+#define RV_TASK_RVZ       0x0001U
+#define RV_TASK_DEEPENV   0x0002U
+
+#define RV_ACK_TASK_MASK  0x0000FFFFU
+#define RV_ACK_EPOCH_SHIFT 16
+#define RV_ACK_EPOCH_MASK 0x000000FFU
+#define RV_ACK_BUSY       0x01000000U
+#define RV_ACK_DONE       0x02000000U
+#define RV_ACK_ERR        0x04000000U
+
+/* 等 ACK 的上限（ms）。切换本身是"分派器转一圈"，μs 级；给 20 ms 是三个数量级的余量，
+ * 同时也是**有限**的：分派器没在跑（镜像没载 / 核被按住）就一定超时并回 503。 */
+#define SCOPE_RV_ACK_TIMEOUT_MS 20U
+
+/* 常驻分派器镜像的 featver（`idx55`，由**镜像自己**在装载时发布）。
+ * 号段约定：0x46540000 = boot、0x46540001 = 内置常规镜像、0x46540002 = 深包络镜像、
+ * **0x46540003 = 常驻分派器**。`deep_env_capture()` 靠它选路径：
+ *   0x46540003 ⇒ 写任务字（不再停核、不再写 IROM）；
+ *   0x46540002 ⇒ 老路径（HOLD + IROM 描述字），保留兼容。 */
+#define RV_DISPATCH_FEATVER  0x46540003UL
 
 /* ---- W5A（2026-12-01）：第二页 idx71 ETS_PHASE（docs/寄存器表_v1.md §13）-----
  *   71 ETS_PHASE  RW  [31:0] 相位偏置，**原样存、原样读回**（不钳位、无动作位）
