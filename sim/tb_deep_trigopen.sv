@@ -641,9 +641,12 @@ module tb_deep_trigopen;
          *   整字会变成 0x0D03/0x0D07/0x0D0F。能力字是"逐位叠加"的，本台钉的是
          *   T1 位（bit0）+ core 序号 + 保留位，这样 T2..T4 提交后本台仍然绿。 */
         chk("T7 bit0 = deep_trigopen supported", (v >> 0) & 1, 1);
-        chk("T7 core number [15:8] = 14",        (v >> 8) & 32'hFF, 14);
+        chk("T7 core number [15:8] = 15",        (v >> 8) & 32'hFF, 15);
         chk("T7 [31:16] reserved = 0",           (v >> 16) & 32'hFFFF, 0);
-        chk("T7 [7:4] reserved = 0",             (v >> 4) & 32'hF, 0);
+        chk("T7 [7:5] reserved = 0",             (v >> 5) & 32'h7, 0);
+        /* ★ core_v15：bit4 = 邮箱在 CPU 侧可达（不是"寄存器存在"，那是 bit1 的事）。
+         *   这一位就是那个 6 位 MMIO 索引缺陷的产物：core_v13/v14 的 bit1=1 但够不着。 */
+        chk("T7 bit4 = RV_TASK CPU-reachable",   (v >> 4) & 1, 1);
 
         /* 只读：写任意值都不许改它（写 idx81 在 rec_mmio 的两个写 case 里都没有
          * 译码项 ⇒ 落在 default 上，什么都不做） */

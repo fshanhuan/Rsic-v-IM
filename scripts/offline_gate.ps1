@@ -609,6 +609,32 @@ Invoke-Sim -Name 'tb_rv_zip_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources $zipProgSources
 
+# --- B1 (v1.4.0): the resident dispatcher --------------------------------------
+# One `RVLOAD`, then every function switch is one word written to `idx79`.  The
+# bench runs the real myCPU against the real board_top and pins the three things
+# a board can never show by itself:
+#   * the IROM window is written exactly once (1281 words) and HOLD rises exactly
+#     once -- i.e. no later switch stops the core;
+#   * `idx56 PLSEQ` only ever grows across three switches + a re-request (a CPU
+#     restart would rewind it);
+#   * the same task with a NEW epoch must run again (done events +1), while the
+#     same task with the SAME epoch must not (that is the stale-bucket bug).
+# It also proves `n` is a runtime input (k=1 => 1024 buckets == single-sample ref)
+# and that the PS-steal case cannot corrupt idx79.
+$dispatchSources = @('-I', 'rtl', 'sim\tb_rv_dispatch_prog.sv',
+    'board\board_top.sv', 'board\rv_bridge.sv', 'board\rv_deep.sv',
+    'board\rv_zip.sv', 'board\rec_mmio.sv', 'board\axil_slave.sv',
+    'board\soc_bus.sv', 'board\sync_mem.sv', 'board\sync_mem_dp.sv',
+    'board\dram_shared.sv', 'board\reset_sync.sv', 'board\ps_ctrl.sv',
+    'board\uart_tx.sv', 'board\uart_rx.sv', 'board\trigger_unit.sv',
+    'board\awg_dds.sv', 'board\dac0832.sv', 'board\xadc_sampler.sv',
+    'board\boot_loader.sv')
+$dispatchSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
+                      ForEach-Object { $_.FullName })
+Invoke-Sim -Name 'tb_rv_dispatch_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources $dispatchSources
+
 # --- the trap that has now cost two bitstreams -------------------------------
 # `input logic` inside a file that declares `default_nettype none` is legal for
 # iverilog and 35 x [Synth 8-6735] for Vivado, so it passes this very gate and
@@ -671,6 +697,9 @@ if (-not $python.Path) {
         Copy-Item -LiteralPath 'sim\gen_rv_prog.py' -Destination $driftSim
         Copy-Item -LiteralPath 'sim\gen_rv_zip.py' -Destination $driftSim
         Copy-Item -LiteralPath 'sim\gen_rv_deep.py' -Destination $driftSim
+        # ★ v1.4.0（B1）：常驻分派器镜像的生成器。它 import 上面两个同目录的生成器
+        #   （复用它们的 `build_body()`），所以三个必须一起拷。
+        Copy-Item -LiteralPath 'sim\gen_rv_dispatch.py' -Destination $driftSim
 
         $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_prog.py') 2>&1)
         if ($LASTEXITCODE -ne 0) {
@@ -709,6 +738,23 @@ if (-not $python.Path) {
                                      (Get-LastLine -Output $genOut))
         }
 
+        # ★ v1.4.0（B1）：常驻分派器镜像的两个生成物 + 它自己的解释器自测。
+        #   **必须排在下面 $driftPairs 的比较之前** —— 第一版写在比较之后，
+        #   于是"文件还没生成就拿去比"，门禁直接红（不是文件漂了）。
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_dispatch.py') 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_dispatch.py rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+        $driftDispHdr = Join-Path $driftPs 'rv_dispatch_prog.h'
+        $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_dispatch.py') '--header' $driftDispHdr 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_dispatch.py --header rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $genOut))
+        }
+
         $driftPairs = @(
             @('prog.hex',            (Join-Path $driftRoot 'prog.hex'),          (Join-Path $root 'prog.hex')),
             @('sw/ps/rv_prog.h',     (Join-Path $driftPs 'rv_prog.h'),           (Join-Path $root 'sw\ps\rv_prog.h')),
@@ -716,7 +762,9 @@ if (-not $python.Path) {
             @('sw/ps/rv_deep_prog.h',(Join-Path $driftPs 'rv_deep_prog.h'),      (Join-Path $root 'sw\ps\rv_deep_prog.h')),
             @('sim/prog_zip.hex',    (Join-Path $driftSim 'prog_zip.hex'),       (Join-Path $root 'sim\prog_zip.hex')),
             @('sim/prog_deep.hex',   (Join-Path $driftSim 'prog_deep.hex'),      (Join-Path $root 'sim\prog_deep.hex')),
-            @('sim/zip_ref.hex',     (Join-Path $driftSim 'zip_ref.hex'),        (Join-Path $root 'sim\zip_ref.hex'))
+            @('sim/zip_ref.hex',     (Join-Path $driftSim 'zip_ref.hex'),        (Join-Path $root 'sim\zip_ref.hex')),
+            @('sim/prog_dispatch.hex',     (Join-Path $driftSim 'prog_dispatch.hex'),    (Join-Path $root 'sim\prog_dispatch.hex')),
+            @('sw/ps/rv_dispatch_prog.h',  (Join-Path $driftPs 'rv_dispatch_prog.h'),   (Join-Path $root 'sw\ps\rv_dispatch_prog.h'))
         )
         foreach ($pair in $driftPairs) {
             $cmp = Compare-GeneratedFile -Label $pair[0] -Generated $pair[1] -Committed $pair[2]
@@ -738,12 +786,20 @@ if (-not $python.Path) {
             [void]$driftProblems.Add('gen_rv_deep.py --selftest rc=' + $LASTEXITCODE + ': ' +
                                      (Get-LastLine -Output $selfOut))
         }
+
+        # ★ v1.4.0（B1）：常驻分派器镜像的解释器自测（生成物可信度那一半）。
+        $selfOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_dispatch.py') '--selftest' 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            $driftOk = $false
+            [void]$driftProblems.Add('gen_rv_dispatch.py --selftest rc=' + $LASTEXITCODE + ': ' +
+                                     (Get-LastLine -Output $selfOut))
+        }
     }
     finally {
         Remove-Item -LiteralPath $driftRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ($driftOk) {
-        Add-Pass -Name 'gen_drift' -Last '7 generated files match their generators byte for byte'
+        Add-Pass -Name 'gen_drift' -Last '9 generated files match their generators byte for byte'
     }
     else {
         $last = [string]$driftProblems[0]

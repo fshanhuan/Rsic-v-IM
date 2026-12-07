@@ -187,6 +187,10 @@
                            * 现在是**占位版 1 字**，真镜像由 lead 之后重新生成） */
 #include "rv_deep_prog.h" /* v3.11（J1）：RVLOAD deep 的内置镜像
                            * （sim/gen_rv_deep.py 生成，featver=0x46540002） */
+/* ★ v1.4.0（B1）：**常驻分派器**镜像（`sim/gen_rv_dispatch.py` 生成）。
+ * 装一次之后，换功能只要写 `idx79` 任务字 —— 不再 HOLD、不再重写 IROM、不再复位。
+ * 发布 `featver = 0x46540003`，`deep_env_capture()` 靠它选"邮箱"这条路。 */
+#include "rv_dispatch_prog.h"
 
 #ifdef SCOPE_HOST_TEST
 #include <stdio.h>
@@ -419,8 +423,15 @@ static u32 g_meas_mean;      /* 4 B  最近一次 MEAS 的 mean（整数除法�
 static u32 g_meas_cnt;       /* 4 B  最近一次 MEAS 的样本数 */
 static u32 g_fft_us;         /* 4 B  最近一次 FFT 的纯计算耗时（µs，PLCLK 里打出来） */
 /* FFT 工作区：1024 点 32 位实/虚部。放在 .bss（不占 .text），共 8 KB。 */
-static s32 g_fft_re[SCOPE_FFT_MAX];   /* 4,096 B */
-static s32 g_fft_im[SCOPE_FFT_MAX];   /* 4,096 B */
+/* ★ v1.4.0（B1）：FFT 工作区**不再自己开**，改为指向 `estim.c` 的暂存
+ * （`est_re/est_im`，各 4 KB）。为什么可以共用：`fn_fft`（用 g_fft_*）与
+ * MEAS/BODE 的估计器（用 est_*）**从不同时存在**，而两组各开 8 KB 等于白占 8 KB ——
+ * 这颗固件的 OCM 余量只够几百字节（`.sd_buf` 必须 ≥16 KB，见 link_ps_v1.ld）。
+ * ★ 硬契约：`fn_fft` 里**必须先把 g_fft_re/im 用完（bin/mag/thd 全算完），再调 est_***；
+ *   现在的代码正是这个顺序（`fft_run` → argmax/THD → `est_fft_peak_mhz`）。
+ * ★ 尺寸一致：`EST_N_MAX == SCOPE_FFT_MAX == 1024`（host 判据钉住，见 hcheck）。 */
+#define g_fft_re est_re
+#define g_fft_im est_im
 /* ★ v3.4（W3）：原来这里有一份 g_fft_prev[1024]（2,048 B）存第一帧，因为两帧
  * 要同时在手。现在两帧**一次取进 g_samp**（frame_grab(2n)），第一帧 = g_samp[0..n)，
  * 第二帧 = g_samp[n..2n)，那份副本不再需要 —— 删掉正好抵掉 g_samp 加大的 2 KB。 */
@@ -3943,6 +3954,22 @@ enum {
 
 static u8  g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;   /* 1 B  上 enum 的三态 + UNKNOWN */
 
+/* ★ v1.4.0（B1）：**哪份镜像能压 RVZ** —— 两个答案，不只是一个。
+ *   `0x46540001`（内置常规镜像）= 老答案；
+ *   `0x46540003`（常驻分派器）**也**能：它的任务 0x0001 就是原来那个 zip 体，
+ *   一模一样（`tb_rv_dispatch_prog` 里 RVZ 输出与参考逐位相同）。
+ * ★ 为什么要单独一个函数而不是就地比较：同一个"能不能压"的判断在**三处**用到
+ *   （`rvz_feature()` 的三态、`STAT rvz=` 的回显、FEATX 的判据行），
+ *   写三遍必然有一处忘了加 0x46540003 —— 那种漏法是静默的（rvz 一律 skip，
+ *   看起来像"镜像没载"，实际是判据写死了旧值）。
+ * ★ 注意 `0x46540002`（深包络专用镜像）**不能**：它是老路径的单功能镜像。 */
+static u32 rv_img_can_zip(void)
+{
+    u32 f = mmio_rd(IDX_FEATVER);
+
+    return ((f == RV_FEATVER_LOADED) || (f == RV_DISPATCH_FEATVER)) ? 1U : 0U;
+}
+
 /* 判"这一帧能不能走 W7"。读一次 idx33（+ 必要时一次 idx55），结果缓存。
  * 缓存是契约的一部分：真板每次 MMIO 读都有代价，而且"跳不跳"不该逐帧抖动。
  * ★★ 教训（2026-12-02 真板，v1.2.0 只给 BODE 打了补丁，根因没修）★★
@@ -3954,7 +3981,7 @@ static int rvz_feature(void)
     if (g_rvz_feat == (u8)RVZ_FEAT_UNKNOWN) {
         if (mmio_rd(IDX_RV_ZIP_VER) != RV_ZIP_VER_MAGIC) {
             g_rvz_feat = (u8)RVZ_FEAT_NONE;      /* 老位流：连 idx55 都不碰 */
-        } else if (mmio_rd(IDX_FEATVER) == RV_FEATVER_LOADED) {
+        } else if (rv_img_can_zip() != 0U) {
             g_rvz_feat = (u8)RVZ_FEAT_READY;
         } else {
             g_rvz_feat = (u8)RVZ_FEAT_NOIMG;     /* 有窗口、没 zip 镜像 */
@@ -8821,7 +8848,15 @@ static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
           | (task & RV_ACK_TASK_MASK);
     mmio_wr(IDX_RV_TASK, word);
 
-    /* ---- 等"认下"（busy 落、task/epoch 对上）---- */
+    /* ---- ① 等"认下"：task/epoch 对上，且 **busy=1 或 done=1** ----
+     * ★ 为什么不是"busy=0"（我第一版写错了，上板会 503）：
+     *   分派器的 ACK 顺序是 `{epoch,task,busy=1}`（认下）→ `{...,done=1}`（跑完），
+     *   **busy 落下去和 done 立起来是同一件事**。所以"busy=0"等于"已经跑完"，
+     *   拿它当"切换完成"会把整段函数体算进这 20 ms —— 深包络 n=131072 要 ~103 ms，
+     *   必然假超时。实测（`tb_rv_dispatch_prog`）：认下 37..42 拍、RVZ 跑完 51,020 拍
+     *   （1.405 ms）、深包络 n=1024 跑完 23,722 拍（0.65 ms）。
+     * ★ 为什么要带 `|| done=1`：跑得快的任务可能在两次轮询之间就结束了，
+     *   busy 那一拍我们没看见；把 done 也算"已经认下"就不会误判成超时。 */
     t0 = g_ms;
     for (;;) {
         u32 ack = mmio_rd(IDX_RV_ACK);
@@ -8832,7 +8867,8 @@ static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
         }
         if (((ack & RV_ACK_TASK_MASK) == (task & RV_ACK_TASK_MASK))
             && (((ack >> RV_ACK_EPOCH_SHIFT) & RV_ACK_EPOCH_MASK) == (epoch & RV_ACK_EPOCH_MASK))
-            && ((ack & RV_ACK_BUSY) == 0U)) {
+            && (((ack & RV_ACK_BUSY) != 0U) || ((ack & RV_ACK_DONE) != 0U))) {
+            if ((ack & RV_ACK_DONE) != 0U) { return 0; }   /* 已经跑完了，直接收工 */
             break;
         }
         if (elapsed_ms(t0) > SCOPE_RV_ACK_TIMEOUT_MS) {
@@ -8901,6 +8937,7 @@ static int fn_rvload(int argc, char **argv)
     u32 spin;
     u32 zip;                      /* 1 = 词源是内置 RVZ 压缩镜像（RVLOAD zip） */
     u32 deep;                     /* 1 = 词源是内置**深包络**镜像（RVLOAD deep） */
+    u32 disp;                     /* 1 = 词源是内置**常驻分派器**镜像（RVLOAD dispatch） */
     u32 want;                     /* 这一份镜像**应该**发布的 featver（自证用） */
     u32 hex;                      /* 1 = 词源是命令行上的十六进制字 */
     const char *img;
@@ -8921,6 +8958,7 @@ static int fn_rvload(int argc, char **argv)
      *   <hex...>    = 命令行上的 8 位十六进制字（自测/调试） */
     zip  = 0U;
     deep = 0U;
+    disp = 0U;
     hex  = 0U;
     want = RV_FEATVER_LOADED;
     if ((argc >= 2) && str_eq(argv[1], "zip")) {
@@ -8952,6 +8990,22 @@ static int fn_rvload(int argc, char **argv)
         first = rv_deep_words[0];
         last  = rv_deep_words[n - 1U];
         img   = "deep";
+    } else if ((argc >= 2) && str_eq(argv[1], "dispatch")) {
+        /* ★ v1.4.0（B1）：常驻分派器。装一次之后换功能只写 idx79。 */
+        if (argc > 2) {
+            err_reply(ERR_ARITY, "bad_arity (RVLOAD dispatch takes no words)");
+            return ERR_ARITY;
+        }
+        disp  = 1U;
+        n     = RV_DISPATCH_WORDS;
+        want  = RV_DISPATCH_FEATVER;
+        if (n > RV_CODE_MAX_WORDS) {
+            err_reply(ERR_BAD_ARG, "bad_arg (RVLOAD dispatch image too long)");
+            return ERR_BAD_ARG;
+        }
+        first = rv_dispatch_words[0];
+        last  = rv_dispatch_words[n - 1U];
+        img   = "dispatch";
     } else if (argc >= 2) {
         hex = 1U;
         n = (u32)(argc - 1);
@@ -8992,6 +9046,8 @@ static int fn_rvload(int argc, char **argv)
             v = rv_zip_words[i];
         } else if (deep != 0U) {
             v = rv_deep_words[i];
+        } else if (disp != 0U) {
+            v = rv_dispatch_words[i];
         } else {
             v = rv_prog_words[i];
         }
@@ -9039,7 +9095,7 @@ static int fn_rvload(int argc, char **argv)
 #ifdef SCOPE_HOST_TEST
     /* 假软核要知道 IROM 里现在是哪一份镜像（它按镜像写 idx55）—— 真板上是
      * 程序自己写，host 上没有 CPU，只能由唯一知道身份的 RVLOAD 告诉模型。 */
-    g_host_rv_img = (deep != 0U) ? 2U : 0U;
+    g_host_rv_img = (disp != 0U) ? 3U : ((deep != 0U) ? 2U : 0U);
 #endif
     /* ★ v1.3.0（P0-1）：放行 + **清掉"能不能走 W7"的缓存**。
      * 这一步就是"先 RVLOAD deep、再 RVLOAD zip"能走对分支的原因：不清缓存的话
@@ -12713,12 +12769,15 @@ int main(void)
          * 固件必须在**写之前**就判出来并回 501；否则它写下去、等 20 ms、回 503，
          * 现场会把 503 当成"软核挂了"去查一个不存在的问题。
          * 判据：featver=分派器 + caps.bit4=0 ⇒ 501，且**一个字节都不许写进 idx79**。 */
-        g_host_rv_img = 3U;                 /* 常驻分派器镜像 */
+        /* ① v1.4.0：`RVLOAD dispatch` 能把常驻分派器装进去并发布 featver=0x46540003
+         *    （镜像是**一次装载**的，之后换功能只写 idx79） */
+        hsend("RVLOAD dispatch");
+        bad += hcheck("B1 RVLOAD dispatch publishes featver=0x46540003 (img=dispatch)",
+                      (g_last_rc == 0U)
+                      && (strstr(g_out, "featver=0x46540003") != NULL)
+                      && (strstr(g_out, " img=dispatch") != NULL));
         g_host_rtl_caps = (14U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
                         | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT;   /* 有 bit1，没 bit4 */
-        /* ★ 假硬件的 `idx55 featver` 只在 host_rv_serve() 里刷新（真硬件是镜像自己写），
-         * 所以改完 g_host_rv_img **必须** serve 一次，否则读到的是上一台的 featver。 */
-        host_rv_serve();
         /* 先造一份**冻结记录**：`deep_env_capture()` 的顺序是
          *   ①idx20 魔术 → ②featver → ③**记录必须已冻结** → ④n → ⑤描述字/邮箱，
          * 不先冻结就会先撞 500（那样测不到 bit4 这道门）。 */

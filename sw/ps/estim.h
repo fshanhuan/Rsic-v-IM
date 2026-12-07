@@ -65,6 +65,15 @@ typedef signed long long   s64;
 #define EST_N_MIN      128U
 #define EST_N_MAX      1024U
 
+/* ★ v1.4.0（B1）：本模块的 FFT 暂存**对外可见**，因为 `scope_v1.c` 的
+ * `g_fft_re/g_fft_im` 就指向它（`#define g_fft_re est_re`）—— 两条路径
+ * （`fn_fft` 的老 FFT 与本模块的估计器）**从不同时存在**，共用一块 8 KB。
+ * ★ 硬契约（改 `fn_fft` 的人必须守）：**先把 `g_fft_re/im` 用完，再调 `est_*`**。
+ *   反过来会在自己的数据上写。
+ * ★ 尺寸：`EST_N_MAX == SCOPE_FFT_MAX == 1024`，两边必须一致（有 host 判据钉）。 */
+extern s32 est_re[EST_N_MAX];
+extern s32 est_im[EST_N_MAX];
+
 /* 谱峰最低 bin：k* < 3 时峰落在 DC 主瓣（Hann 主瓣宽 ±2 bin）内，
  * 正/负频镜像与直流泄漏混在一起，插值不可信 ⇒ 报"无主频"。 */
 #define EST_BIN_MIN    3U
