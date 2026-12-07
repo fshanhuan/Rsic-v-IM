@@ -19,12 +19,13 @@
       D. 深存储真触发：CAP t -> 接缝上必须真跨阈值 + force 反面对照（tools/verify_deep_trig.py）
       E. 跨模式一致性：同一份抓包里 BODE 256（ARM）与 256 auto（PL）的 a= 对得上（verify_bode 的 C6）
       F. 整环真触发（**opt-in**，-Only F）：PRE 127 => CAP t => FMT 6，约 2.5 min 纯 UART
+      G. 常驻分派器（**opt-in**，-Only G）：RVLOAD dispatch 一次 => 三轮 FMT 4/6，**plseq 必须单调涨**
 
 .PARAMETER Bit / Elf / Ps7
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
 
 .PARAMETER Only
-    A / B / C / D / E / F 里只跑一个（调试时用）；F = 整环真触发，默认**不**跑。
+    A / B / C / D / E / F / G 里只跑一个（调试时用）；F = 整环真触发、G = 常驻分派器（都默认**不**跑）。
 
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
@@ -39,7 +40,7 @@ param(
     [string] $Bit = 'artifacts\core_v13\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
     [string] $Ps7 = 'artifacts\core_v13\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
-    [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F')][string] $Only = '',
+    [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G')][string] $Only = '',
     [string] $BitTag = 'core_v13',
     [switch] $KeepGoing
 )
@@ -476,6 +477,66 @@ if ($Only -eq 'F') {
         }
     } catch {
         Fail 'F 整环真触发' $_.Exception.Message
+    }
+}
+
+# ==================================================================================
+# G. B1：常驻分派器 —— **装一次，之后换功能不停核、不复位**
+# ==================================================================================
+# 这一节验的是 v1.4.0 的主线："功能切换不再复位软核"。判据只有一条是**硬证据**：
+# `STAT plseq` 必须**连续增长**。plseq 是软核自己每圈轮询写一次的计数器
+# （`rv_bridge` 每收一次写就 +1），**软核一复位它就归零** —— 所以三个来回之后
+# 它还在单调涨，就证明这中间没有一次 `HOLD`/重启。
+# ★ `RVLOAD dispatch` 只跑一次；后面每一轮都是 `FMT 4 CAP` + `FMT 6 CAP`，
+#   走的是"写一个 idx79 任务字 + 等 ACK"，**没有 rv_hold_enter/exit**。
+if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
+    Say ''
+    Say '[G] 常驻分派器（RVLOAD dispatch 一次 => 三轮 FMT 4/6，plseq 必须单调涨）' 'Cyan'
+    try {
+        $c = Invoke-Capture -Tag 'rv-dispatch' -CapSec 70 `
+            -Cmds ('AWG 1 200 128 sq,LVL 2048,RVLOAD dispatch,PRE 2,STAT,' +
+                   'FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT')
+        $text = Get-CapText $c.Txt
+
+        $rvl = Get-ReplyLine $text 'RVLOAD\s'
+        if ($rvl -and $rvl -match 'featver=0x46540003' -and $rvl -match 'img=dispatch') {
+            Pass 'G.1 RVLOAD dispatch 装载（featver=0x46540003）'
+        } else {
+            # 位流没有 bit4（core_v13/v14）时固件会 501 —— 那时这一节应当报 SKIP 而不是 FAIL
+            if ($rvl -and $rvl -match '501') {
+                Say ('  [SKIP] G.1 这颗位流没有 RV_TASK 邮箱可达性（RTL_CAPS.bit4=0）: ' + $rvl) 'Yellow'
+            } else { Fail 'G.1 RVLOAD dispatch' ("实际: " + $rvl) }
+        }
+
+        # 三次 STAT 的 plseq
+        $pl = @()
+        foreach ($m in [regex]::Matches($text, 'plseq=(\d+)')) { $pl += [int]$m.Groups[1].Value }
+        if ($pl.Count -ge 2) {
+            $mono = $true
+            for ($i = 1; $i -lt $pl.Count; $i++) { if ($pl[$i] -le $pl[$i - 1]) { $mono = $false } }
+            if ($mono) {
+                Pass 'G.2 plseq 连续增长（软核没被复位）' (($pl -join ' -> '))
+            } else {
+                Fail 'G.2 plseq 单调' ("实际: " + ($pl -join ' -> ') + "（回落 = 复位过）")
+            }
+        } else { Fail 'G.2 plseq' ("STAT 里的 plseq 少于 2 个: " + ($pl -join ',')) }
+
+        $envl = @([regex]::Matches($text, '#\s?DEEP_ENV[^\r\n]*'))
+        if ($envl.Count -eq 3 -and (($envl | Where-Object { $_.Value -match 'buckets=1024' -and $_.Value -match 'n=3072' }).Count -eq 3)) {
+            Pass 'G.3 三轮 FMT 6 都跑出了 1024 桶（邮箱每次都真的跑了任务）'
+        } else {
+            Fail 'G.3 三轮 DEEP_ENV' ("实际 $(($envl.Count)) 条: " + (($envl | ForEach-Object { $_.Value }) -join ' | '))
+        }
+
+        $vio = & $py 'tools\verify_deep_env.py' $c.Bin --expect-n 3072 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($vio -join "`n") -match '1024/1024') {
+            Pass 'G.4 三轮切换之后结果仍逐桶正确（1024/1024）' 'verify_deep_env'
+        } else {
+            Fail 'G.4 切换后结果' (($vio | Select-Object -Last 3) -join ' | ')
+        }
+    } catch {
+        Fail 'G 常驻分派器' $_.Exception.Message
+        if (-not $KeepGoing) { $stop = $true }
     }
 }
 
