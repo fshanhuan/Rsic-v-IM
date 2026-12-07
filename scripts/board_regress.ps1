@@ -18,12 +18,13 @@
       C. ETS 回归：AWG hz=fshw/4（inc=2^30）+ FMT 5 -> 必须 p=4 / period_bins=1024（AWG 流水线的守护判据）
       D. 深存储真触发：CAP t -> 接缝上必须真跨阈值 + force 反面对照（tools/verify_deep_trig.py）
       E. 跨模式一致性：同一份抓包里 BODE 256（ARM）与 256 auto（PL）的 a= 对得上（verify_bode 的 C6）
+      F. 整环真触发（**opt-in**，-Only F）：PRE 127 => CAP t => FMT 6，约 2.5 min 纯 UART
 
 .PARAMETER Bit / Elf / Ps7
     位流 / 固件 / ps7_init 的路径（仓库相对）。三者**必须同源**，缺一个就报错退出（历史教训）。
 
 .PARAMETER Only
-    A / B / C / D / E 里只跑一个（调试时用）。
+    A / B / C / D / E / F 里只跑一个（调试时用）；F = 整环真触发，默认**不**跑。
 
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
@@ -38,7 +39,7 @@ param(
     [string] $Bit = 'artifacts\core_v13\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
     [string] $Ps7 = 'artifacts\core_v13\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
-    [ValidateSet('', 'A', 'B', 'C', 'D', 'E')][string] $Only = '',
+    [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F')][string] $Only = '',
     [string] $BitTag = 'core_v13',
     [switch] $KeepGoing
 )
@@ -436,6 +437,45 @@ if (($Only -eq '' -or $Only -eq 'E') -and -not $stop) {
     } catch {
         Fail 'E 跨模式一致性' $_.Exception.Message
         if (-not $KeepGoing) { $stop = $true }
+    }
+}
+
+# ==================================================================================
+# F. 整环真触发（opt-in，只有 -Only F 才跑；约 2.5 min 纯 UART 时间）
+# ==================================================================================
+# 为什么单独一节而不是并进 D：`PRE 127` 自己要先吐 128 帧（≈23 s），`CAP t` 再回读
+# 128 帧（≈23 s），一次 50 s 上下。默认跑它会让"改完跑一遍"从 10 min 变成 13 min，
+# 而它验的东西（n=131072 时触发点仍落在 pre 上、`FMT 6` 吃这份触发式记录）风险很低：
+# 段 D 已经在 n=3072 上钉了同一套判据，段 A 已经在 n=131072 上钉了 force 路径。
+# 所以做成 **`-Only F` 显式跑**，并在文档里写明它的存在。
+if ($Only -eq 'F') {
+    Say ''
+    Say '[F] 整环真触发（PRE 127 => n=131072 + FMT 6 交叉验证）' 'Cyan'
+    try {
+        $c = Invoke-Capture -Tag 'deep-trig-full' -CapSec 150 `
+            -Cmds 'AWG 1 200 128 sq,LVL 2048,RVLOAD deep,PRE 127,FMT 4,TRG 1 R,CAP t,FMT 6,CAP,STAT'
+        $text = Get-CapText $c.Txt
+
+        $deep = Get-ReplyLine $text 'DEEP n='
+        if ($deep -and $deep -match 'n=131072' -and $deep -match 'frames=128' -and $deep -match 'mode=t') {
+            Pass 'F.1 整环触发记录 n=131072 / 128 帧 / mode=t' $deep.Trim()
+        } else { Fail 'F.1 整环触发收尾行' ("实际: " + $deep) }
+
+        $vt = & $py 'tools\verify_deep_trig.py' $c.Bin --pre 130048 --mode t --stable 64 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Pass 'F.2 整环接缝上是真跨越（pre=130048 ±2）' 'verify_deep_trig'
+        } else {
+            Fail 'F.2 整环触发判据' (($vt | Where-Object { $_ -match '^(T[0-9]|==)' }) -join ' | ')
+        }
+
+        $vio = & $py 'tools\verify_deep_env.py' $c.Bin --expect-n 131072 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($vio -join "`n") -match '1024/1024') {
+            Pass 'F.3 FMT 6 吃的就是这份触发式记录（逐桶 1024/1024）' 'verify_deep_env'
+        } else {
+            Fail 'F.3 FMT 6 交叉验证' (($vio | Select-Object -Last 3) -join ' | ')
+        }
+    } catch {
+        Fail 'F 整环真触发' $_.Exception.Message
     }
 }
 
