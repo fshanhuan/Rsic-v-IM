@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 # =============================================================================
 # scripts/offline_gate.ps1  --  one offline regression gate for the whole repo.
 #
@@ -741,6 +741,12 @@ if (-not $python.Path) {
         # ★ v1.4.0（B1）：常驻分派器镜像的两个生成物 + 它自己的解释器自测。
         #   **必须排在下面 $driftPairs 的比较之前** —— 第一版写在比较之后，
         #   于是"文件还没生成就拿去比"，门禁直接红（不是文件漂了）。
+        #   ★ 源路径用 $root 锚定、并且在**用之前**再确认一次：上面那批 Copy-Item 用的是
+        #   相对路径，实测在这个脚本里曾经出现"拷贝没落到漂移目录"（门禁报
+        #   `can't open file ...\sim\gen_rv_dispatch.py`，rc=2）。锚定 + 复查后稳定。
+        if (-not (Test-Path -LiteralPath (Join-Path $driftSim 'gen_rv_dispatch.py'))) {
+            Copy-Item -LiteralPath (Join-Path $root 'sim\gen_rv_dispatch.py') -Destination $driftSim
+        }
         $genOut = @(& $python.Path (Join-Path $driftSim 'gen_rv_dispatch.py') 2>&1)
         if ($LASTEXITCODE -ne 0) {
             $driftOk = $false
