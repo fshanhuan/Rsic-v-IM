@@ -37,7 +37,7 @@
  *      ② 有跨阈时虽然会冻，但 trig_ptr 紧贴 arm（trig_off ≤ 2，force 同形）⇒
  *      证明这一位是承重的，不是装饰；
  *   T6 ABORT 清位：写 idx65 = ABORT（只带 bit2）⇒ deep_trigopen 回 0、done 清 0；
- *   T7 idx81 RTL_CAPS = 0x0000_0D01（T1 提交时的完整值；位定义见 rec_mmio 的
+ *   T7 idx81 RTL_CAPS 的 bit0 = 1、core 号 = 14（core_v14 整字 = 0x0000_0E0B；位定义见 rec_mmio 的
  *      localparam），且**写 idx81 不改变它**（只读）。
  *
  * 跑法（工程根目录，.vvp 一定编到 %TEMP%，不要留在仓库里）：
@@ -633,15 +633,15 @@ module tb_deep_trigopen;
     task automatic t7_rtl_caps;
         int v, v2;
         case_err = 0;
-        $display("---- T7: idx81 RTL_CAPS == 0x0000_0D01, write has no effect ----");
+        $display("---- T7: idx81 RTL_CAPS (core_v14 = 0x0000_0E0B), write has no effect ----");
 
         rd32(7'd81, v);
-        $display("       (idx81 read = 0x%08x; T1 提交时的完整值 = 0x0000_0D01)", v);
+        $display("       (idx81 read = 0x%08x; core_v14 整字 = 0x0000_0E0B)", v);
         /* ★ 这里**故意不判整字相等**：T2/T3/T4 会分别把 bit1/bit2/bit3 置 1，
          *   整字会变成 0x0D03/0x0D07/0x0D0F。能力字是"逐位叠加"的，本台钉的是
          *   T1 位（bit0）+ core 序号 + 保留位，这样 T2..T4 提交后本台仍然绿。 */
         chk("T7 bit0 = deep_trigopen supported", (v >> 0) & 1, 1);
-        chk("T7 core number [15:8] = 13",        (v >> 8) & 32'hFF, 13);
+        chk("T7 core number [15:8] = 14",        (v >> 8) & 32'hFF, 14);
         chk("T7 [31:16] reserved = 0",           (v >> 16) & 32'hFFFF, 0);
         chk("T7 [7:4] reserved = 0",             (v >> 4) & 32'hF, 0);
 
