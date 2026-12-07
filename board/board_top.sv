@@ -265,13 +265,14 @@ module board_top #(
      * 全在 soc_bus 里，加外设不用再改这里。 */
     logic        bus_hit_dram, bus_hit_code, bus_hit_mmio;
     /* ★ W3（2026-12-01）：S0 的 6 位 → **7 位**（64 → 128 个 MMIO 寄存器号）。
-     *   `bus_mmio_idx6` 是 soc_bus 的 6 位输出（= addr[7:2]），这里**显式零扩展**
-     *   到 7 位 —— CPU（RISC-V 数据口）的号空间仍然只有 0..63，与改前逐位一致；
-     *   7 位那一页（idx 64..127）是留给 PS/AXI 侧的（board_top_ps_rec 的
-     *   `m_addr[8:2]`）。不直接把 7 位线接到 6 位端口上，是为了让"高位恒 0"
-     *   这件事在源码里看得见（悬空高位会变成 z，仿真里极难查）。 */
-    logic [ 5:0] bus_mmio_idx6;  // soc_bus 的 6 位 MMIO 索引（addr[7:2]）
-    logic [ 6:0] bus_mmio_idx;   // W3：7 位（高 1 位恒 0，见上）
+     * ★★ v1.4.0（B1，2026-12-07）：这 7 位现在是**真的 7 位**（原来是把 soc_bus 的
+     *   6 位输出零扩展，高位恒 0 ⇒ CPU 的号空间只有 0..63）。原因：`core_v13` 的
+     *   RV_TASK/RV_ACK 邮箱在 idx79/80，6 位索引永远产生不了这两个号，软核读
+     *   0x1000_013C 会被别名成 idx15（CLINT MTIMECMPH）⇒ 邮箱在 CPU 侧不可达。
+     *   现在 `bus_mmio_idx` 直接接 soc_bus 的 7 位输出（= `addr[8:2]`），
+     *   0..63 仍是原来那一页（0x000..0x0FC，逐位不变），64..127 是新页。
+     *   `ext_we` 的门限仍是 `>= 16` —— 对新页同样成立，正是邮箱需要的。 */
+    logic [ 6:0] bus_mmio_idx;   // 7 位 MMIO 索引 = addr[8:2]（0..127）
     logic        bus_re_dram, bus_re_code;
     logic        bus_we_dram, bus_we_code, bus_we_mmio;
     logic        bus_unmapped;
@@ -303,7 +304,7 @@ module board_top #(
         .hit_dram   (bus_hit_dram),
         .hit_code   (bus_hit_code),
         .hit_mmio   (bus_hit_mmio),
-        .mmio_idx   (bus_mmio_idx6),
+        .mmio_idx   (bus_mmio_idx),
         .re_dram    (bus_re_dram),
         .re_code    (bus_re_code),
         .we_dram    (bus_we_dram),
@@ -331,8 +332,10 @@ module board_top #(
      * ★ 只在"写真的发生"那一拍给 ext_we（bus_we_mmio 已经含片选），
      *   读走的是地址译码（与其它外设一样，不需要 ren）。
      * ★ W3（2026-12-01）：比较位宽 6 → 7 位（阈值仍是 16，语义不变）；
-     *   `bus_mmio_idx = {1'b0, bus_mmio_idx6}` 见 §2a 上面两行的说明。 */
-    assign bus_mmio_idx = {1'b0, bus_mmio_idx6};
+     * ★ v1.4.0（B1，2026-12-07）：`bus_mmio_idx` 就是 soc_bus 的 7 位输出
+     *   （`addr[8:2]`）—— 原来是 `{1'b0, bus_mmio_idx6}`，高位恒 0，CPU 到不了
+     *   idx64..127。邮箱（idx79/80）就落在那页，所以这里必须真 7 位。
+     *   门限 `>= 16` 不动：对新页（64..127）同样成立。 */
     assign ext_we    = EXT_MMIO && bus_we_mmio && (bus_mmio_idx >= 7'd16);
     assign ext_idx   = bus_mmio_idx;
     assign ext_wdata = perip_wdata;

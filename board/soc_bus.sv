@@ -64,7 +64,7 @@ module soc_bus #(
     output logic        hit_dram,
     output logic        hit_code,
     output logic        hit_mmio,
-    output logic [ 5:0] mmio_idx,
+    output logic [ 6:0] mmio_idx,
 
     /* ---- 已按片选门过的读使能 ---- */
     output logic        re_dram,
@@ -99,12 +99,24 @@ module soc_bus #(
     endgenerate
 
     assign hit_default = 1'b0;
-    // ★ S0：6 位（addr[7:2]）。4 位时 16 个寄存器编号（0x00–0x3C）已全部占满，
-    //   记录仪要加的 I2C / HDMI / XADC / 列缓冲一个都放不进去。
-    //   0x00–0x3C 的旧编号、语义、时序**完全不变**（只是比较位宽变宽）。
-    //   新增空间是 0x40–0xFC；0x100 起会回卷到 0x00（索引只有 6 位）。
-    //   副作用（好的那种）：停机 magic 写 0x1000_00F0 不再误写 MTIME。
-    assign mmio_idx = addr[7:2];
+    /* ★ S0：6 位（addr[7:2]）。4 位时 16 个寄存器编号（0x00–0x3C）已全部占满，
+     *   记录仪要加的 I2C / HDMI / XADC / 列缓冲一个都放不进去。
+     *   0x00–0x3C 的旧编号、语义、时序**完全不变**（只是比较位宽变宽）。
+     *   新增空间是 0x40–0xFC。
+     *
+     * ★★ v1.4.0（B1，2026-12-07）：**6 位 → 7 位**（`addr[8:2]`，寄存器号 0..127）。
+     *   为什么必须改：`core_v13` 的 RV_TASK/RV_ACK 邮箱在 **idx79/80**，而 6 位索引
+     *   永远产生不了 79/80 —— 0x1000_013C（idx79）会被别名成 idx15（CLINT
+     *   MTIMECMPH，读回 0），0x1000_0140（idx80）被别名成 idx16（rv_deep 的
+     *   DP_ADDR）。症状是"邮箱寄存器都在、软核却永远读不到任务字"：真 myCPU 跑
+     *   `sim/prog_dispatch.hex` 时 PLSEQ 一直涨、ACK 恒 0（`sim/tb_rv_dispatch_prog.sv`
+     *   的 BLOCKED 输出就是这件事的现场）。
+     *   ⇒ 现在 0..63 仍是原来那一页（0x000..0x0FC，**逐位不变**），
+     *     64..127 是新页（0x100..0x1FC），**CPU 侧从此可达**。
+     *   行为变化只有一条：`0x1000_0100` 以上**不再别名回 0x00..0xFC**。
+     *   全仓库扫描过：没有任何 CPU 侧程序/TB 用 0x1000_0100 以上的地址
+     *   （见 docs / 提交说明），所以这条变化对既有程序是空集。 */
+    assign mmio_idx = addr[8:2];
 
     /* --------------------------- 使能分发 ---------------------------------
      * 写：`we & hit` —— 这就是老不变量的新家。
