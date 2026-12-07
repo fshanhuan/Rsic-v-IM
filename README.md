@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v1.4.1）
+# EES331 示波器 / 记录仪（v1.4.2）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -33,7 +33,7 @@ Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪�
 
 ## 快速开始（5 条命令）
 
-**当前诚实状态（v1.4.1）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
+**当前诚实状态（v1.4.2）**：第二轮功能集（W3 采样率 / W4 深存储 / W5A ETS / W7 软核压缩 /
 AWG / FFT / BODE / MEAS / RVLOAD / FEATX）已在 EES-331 真板上跑通，v1.1.0 叠加
 **J1 全深度 min/max 包络**（`FMT 6`，软核读口），v1.2.0 把 **`BODE` 点数上限做到 256**
 （纯固件），v1.3.0 换新位流 **`core_v12`**：**P0-1 判据修正**（`rvz` 三态）、
@@ -48,8 +48,13 @@ v1.3.1 是**纯固件补丁**（位流 `core_v12` 一个字节没变）：`BODE 
 同一颗位流还修掉两个"看不见"的缺陷（MMIO 索引 6→7 位、`RTL_CAPS` 位宽截断）。
 **v1.4.1 是纯固件/工具**（位流仍是 `core_v15`）：RVZ 也走任务字、`RVLOAD zip` 退役
 （腾 5,120 B OCM）、`STAT denv=` 三态、`FEATX` 在错的镜像下明确 501。
-下一步（要仪器）：`period_bins` 双稳态定位、R14 硬化 —— 见
-[`docs/交接_v1.4.1_与_后续计划.md`](docs/交接_v1.4.1_与_后续计划.md)。
+**v1.4.2 是"检测加固版"**（位流仍 `core_v15`）：修掉 `RVLOAD` 之后 `CAP` 每帧白等
+≈200 ms 的活病（`0x46540001` 不再等于"会压缩"），并把靠人记的东西变成机器判据
+（`.ps1` 编码检查、`docs/门禁清单.md`、`FMT 3` 的 payload 与结果区对账、CI 与门禁的
+关系、发版前必跑 `-Only F`）；顺带定案 `period_bins`（输入不同 + 1 LSB 敏感，
+**不是**算法双稳）与 `tb_bus`（陈旧台子，已修并进门禁）。
+下一步（要仪器/改固件）：`period_bins` 判据化、`FEATX` 走任务字、门禁减重 —— 见
+[`docs/交接_v1.4.2_与_后续计划.md`](docs/交接_v1.4.2_与_后续计划.md)。
 档案 22 项判据 **19/22 已真板 PASS**；#4/#6 是契约黑名单，#15 在本硬件上物理不成立（环路上没有模拟低通）。
 七份真板夹具重放全部 0 FAIL。**"已验证 / 未达标 / 未做"三张清单在文末「当前状态」**，
 不把 SKIP 当成 PASS。
@@ -89,7 +94,7 @@ powershell -NoProfile -File scripts\offline_gate.ps1
 ```
 
 > 上板回归一条命令：`powershell -NoProfile -File scripts\board_regress.ps1` —— 刷板 +
-> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器**共 **24 条判据**（`PASS (24 checks)`；G 段 6 条里 G.5/G.6 是 v1.4.1 新加的"RVZ 走任务字 + 独立解码"；`-Only F` 另加整环真触发 3 条）。
+> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器**共 **25 条判据**（`PASS (25 checks)`；G 段 6 条里 G.5/G.6 是 v1.4.1 新加的"RVZ 走任务字 + 独立解码"；`-Only F` 另加整环真触发 3 条）。
 > 需要板子与串口，位流/ELF 由脚本自己烧（缺省就是 `core_v15`）；**不进离线门禁**，理由见
 > [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §22.6。
 
@@ -135,7 +140,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `sim/` `msim/` `wave/` | testbench、ModelSim 运行目录、黄金波形 | Apache-2.0 |
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
-| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + **24 条判据**）、`offline_gate.ps1`（离线门禁 **43 项**） | MIT |
+| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + **25 条判据**）、`offline_gate.ps1`（离线门禁 **47 项**） | MIT |
 | `docs/` | 寄存器表、协议、决策记录；**先看 [`docs/README.md`](docs/README.md)（文档索引）与 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)（三条命令）**；`docs/_legacy_11-22/` 是上一版文档（**只读**）。提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
@@ -230,25 +235,25 @@ iverilog -g2012 -o nul board/rec_mmio.sv
 
 ---
 
-## 当前状态 —— **v1.4.1**
+## 当前状态 —— **v1.4.2**
 
-一条能用的示波器产品线（**v1.4.1 = v1.4.0 + 纯固件/工具**；v1.4.0 = v1.3.2 + `core_v15`；
+一条能用的示波器产品线（**v1.4.2 = v1.4.1 + 检测加固/一处修复**；v1.4.1 = v1.4.0 + 纯固件/工具；v1.4.0 = v1.3.2 + `core_v15`；
 v1.3.2 = v1.3.0 + `core_v13`；v1.3.0 = v1.2.0 + P0-1/P2-5/J2-B；v1.2.0 = v1.1.0 + J2 阶段 A；
 v1.1.0 = v1.0.0 + J1）：
 采样/触发/测量/FFT/扫频/波形发生器 + ETS 放大视图 + 深存储 + PL 软核帧压缩 +
 **J1 全深度 min/max 包络（现在真的能整环）** + **BODE 256 点（ARM 逐点扫 / PL 后台扫两种）**
 + **v1.4.0 的软核常驻（不停核换功能）** + 上位机可调参，在三通道与两条串口上都有真板证据。
 **产品报告见 [`docs/产品报告_v1.md`](docs/产品报告_v1.md)**；版本变更见 [`CHANGELOG.md`](CHANGELOG.md)；
-下一轮入口见 [`docs/交接_v1.4.1_与_后续计划.md`](docs/交接_v1.4.1_与_后续计划.md)。
+下一轮入口见 [`docs/交接_v1.4.2_与_后续计划.md`](docs/交接_v1.4.2_与_后续计划.md)。
 
-> ★ 下面这些条目写的是 **v1.3.x 时代的实测数字**（功能一个都没退：v1.4.0/v1.4.1 只加不减），
+> ★ 下面这些条目写的是 **v1.3.x 时代的实测数字**（功能一个都没退：v1.4.x 只加不减），
 > 其中"位流/固件身份、门禁条数、上板条数、`RVLOAD zip`、`rvz` 判据名"这几处已按
-> **v1.4.1** 更新；要看 v1.4.x 到底加了什么，看 [`CHANGELOG.md`](CHANGELOG.md) 的头两节。
+> **v1.4.2** 更新；要看 v1.4.x 到底加了什么，看 [`CHANGELOG.md`](CHANGELOG.md) 的头两节。
 
 - **22 项档案判据 19 项真板 PASS**；`#4 CALFS` / `#6 WIFI` 是 SPEC §3 契约黑名单（永远不做），
   `#15 幅频滚降` 在本硬件上物理不成立（环路里没有模拟低通，实测 100 Hz…20 kHz 全平）。
   额外三条不变量 `#101 cnt64l==cnt`、`#102 触发链路`、`#103 RATE 抽点` 全部 PASS。
-- 位流 `artifacts/core_v15/.../impl_1/soc_min_wrapper.bit`（**v1.4.0 / v1.4.1 当前板上这颗**：
+- 位流 `artifacts/core_v15/.../impl_1/soc_min_wrapper.bit`（**v1.4.0–v1.4.2 当前板上这颗**：
   v1.3.2 的 `core_v13` + **CPU 侧 MMIO 索引 6→7 位** + T4 的 `idx≥64` 软核只读白名单
   + `RTL_CAPS.bit4`，含 W3+W4+W5A+W7），sha256
   `C20EF4CD787E58E4A3C7FC15AD97BE243DD2F6D68818E9EA41D671F795E9DEF6`，
@@ -266,7 +271,7 @@ v1.1.0 = v1.0.0 + J1）：
 - 固件 **v1.4.1 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
   `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.4.1 bit=core_v15 xdc=v1`**
   （ELF sha256 `2A04D56F0C59EFA0D67847DFB03FE9E13C18862F2AAA3282E969B103EC8A7472`，
-  `text 55,840 / data 76 / bss 46,480`），host 自测 **472 ok / 0 FAIL**
+  `text 55,840 / data 76 / bss 46,480`），host 自测 **484 ok / 0 FAIL**
 - **P0-1 判据修正（v1.3.0 最值钱的一处，v1.4.1 又扩了一档）**：`rvz` 判据从"只看位流有没有 W7"
   改成三态 `NONE`/`NOIMG`/`READY`；v1.4.1 起这个函数叫 **`rv_img_zip_mode()`**
   （`0` = 压不了 / `1` = 内置 zip 镜像自轮询 `idx32` / `2` = 常驻分派器投 `task 1`，还要 `RTL_CAPS.bit4`）。
@@ -297,7 +302,8 @@ v1.1.0 = v1.0.0 + J1）：
   与 `MEAS vpp` 同量纲；**没有相位**（第 2 行只有 `a=`，`re=/im=` 仍走 ARM 路径）。
   `ndone` 8 位在 n=256 时饱和到 255：`STAT bauto=2/255/256` 是正常完成，
   **判完成看 `done` + `BODE_N`，不看 `ndone==n`**；与取帧抢 FIFO 时置 `pop_err` 收工
-- 门禁 `scripts\offline_gate.ps1` **43 项**（v1.4.1 加了 `verify_rvz --selftest`；v1.3.2 加了
+- 门禁 `scripts\offline_gate.ps1` **47 项**（v1.4.2 加了 `check_ps1`、`analyze_ets_period --selftest`
+  与 `tb_bus` 三套；v1.4.1 加了 `verify_rvz --selftest`；v1.3.2 加了
   `tb_deep_trigopen`、`tb_rv_task` 与两个判据自检；此前是 `tb_rv_deep_prog` 112 pass、
   `tb_bode_eng` 13 pass）、
   `diag/test_raw_replay.py` 32 项、

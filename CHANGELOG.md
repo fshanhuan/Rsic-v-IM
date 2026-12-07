@@ -3,6 +3,99 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.4.2] - 2026-12-07
+
+**这一版只做"检测加固"，产品行为只有一处真修复**：`0x46540001` 不再等于"会压缩"
+（`RVLOAD` + `CAP` 曾经每帧白等 ≈200 ms），以及把过去靠人记的东西变成机器判据
+（`.ps1` 编码、门禁 TB 登记、CI 与门禁的关系、发版前必跑 F、Release 的 core 表）。
+
+### 修复
+
+- **★ `RVLOAD`（145 字 FEATX 镜像）之后，每个 1024 点取帧都会白等 ≈200 ms**
+  （v1.4.1 的活病，根因是 v1.3.0 留下的判据过时）：`rv_img_zip_mode()` 的模式 1
+  原来只认 `featver == 0x46540001`，而**内置 FEATX 镜像也发布这个值** —— 于是
+  `rvz_feature()` 报 READY、每帧 `rvz_ack()` + `rvz_arm()`、`rvz_fetch()` 空转
+  `RVZ_SPIN`（200,000 次 AXI 读）再判 skip。`RVLOAD zip` 退役后 `0x46540001`
+  已经没有"会压缩"的含义了。
+  修法：模式 1 额外要求 **`idx59 RV_WORDS == 1280`**（zip 镜像字数；builtin 145、
+  deep 72、分派器 1280 但走 `0x46540003` 的模式 2）。
+  host 判据：`J1` 四条（skip / **tap 一次都没武装** / `rvzs=00000000` / `words=145`）。
+- **`NOIMG` / `NONE` 两条路径把 `rvzs` 一并清零**：以前 `rvz=skip` 会带着上一帧的
+  `rvzs`（"没有压缩流"却报着一个 tap 现场）。现在 `rvzs=00000000` 就是
+  **"tap 一次都没武装"** 的签名，板级判据直接读它。
+
+### 检测加固（每条都对着一次真实事故）
+
+- **`tools/check_ps1.py`（新，门禁项）**：含中文的 `.ps1` 必须 UTF-8 BOM，
+  且每个 `.ps1`（递归 `scripts/`、`tools/`、仓库根）必须过 `PSParser`。
+  同一天两次事故都能被它抓住：① `board_regress.ps1` 的 BOM 被 `edit` 吃掉 ⇒
+  `powershell -File` 报"Try 缺少 Catch"；② `build_fw.ps1` **从来没 BOM** ⇒ PS 5.1
+  按 ANSI 读时汉字的字节对把**换行吃掉**，下一行 `$BitTag = 'core_v15'` 被并进注释，
+  构建"成功"但固件印 `bit=`（空）。顺手补了 `tools/ps/sd_session.ps1`、
+  `tools/ps/host/build_and_run.ps1` 的 BOM。
+- **`tools/analyze_ets_period.py`（新，门禁项，9 条自测）**：把固件 `period_bins` /
+  `rms` / `zero` 的算术在 python 里**逐行复算**。它定案了那个悬了两周的 512/341：
+  **不是算法双稳** —— 同一会话两条 `FMT 5 CAP` 的 1024 个 bin **逐点不同**
+  （`max|Δ|=1729`、**1021/1024** 个 bin、`zero 4→6`），而 **5/5** 条记录离线复算与
+  固件上报**逐位全等**；全量 38 份抓包 / 53 条 `# ETS` 满足
+  `period == (2048 + zero/2)/zero`（**53/53**）。根因是这套视图的**过零裕量只有
+  1 LSB**（某帧 801/802/803 三个 bin `|bin−mid|=1`，同一处抖出 3 次过零把 `zc` 从 4
+  抬到 6 ⇒ 512 变 341），而 `period_bins` 是 `2048/zc` 的**整档跳变**。
+  报告：`docs/分析_period_bins_双稳.md`（含"要真判它得先改成弱过零报 0"的建议）。
+- **`verify_rvz.py` 的 `--expect-len/--expect-crc` 从"只打印"改成硬判**，板上
+  `G.6` 因此升级成 **`G.7`**：拿 `STAT` 的 `rvzn/rvzc` 去硬判**线上 payload** 的
+  字节数与 `crc32`。依据是 `frame_bin_rvz()` 把结果区 `g_rvz_words[0..4*len)`
+  **逐字节原样**发出去 ⇒ 结果区快照 == 串口字节流 == 协议解码器，三方对齐。
+  上板实测 `rvzn=224 / rvzc=918ec493` 与线上 payload 完全一致。
+- **`tb_bus` 收尸，并进第 1 类门禁**：4 项失败只有 1 个根因 —— 台子停在 v1.0.0 骨架
+  （`2d2cc35` 之后没动过），没有 commit **`2c306f1`** 给 `board_top` 新加的
+  `cpu_hold` / `irom_win_*` 端口；`cpu_rst_eff = ... | cpu_hold` 于是变成 **x**，
+  CPU 一条指令都没跑（`pc=0`、`mcycle` 却到 300088）。
+  按"这颗台子里没有 `rv_bridge`"的语义把输入接死（**四条判据一个字符没改**）：
+  4/4 PASS、8,200 拍、连跑三次逐字节相同。**修好就跑** —— 它烂了三周就是因为没人跑。
+- **`tb_rv_dispatch_prog` 新增 `# LAT` 统计**：切换延迟从"37..42 拍"这种单点变成
+  `n=5 min=37 mean=41 max=49` 拍 ⇒ **1.02 / 1.13 / 1.35 µs** @36.326 MHz。最后那个
+  49 拍是"紧跟上一个 body"的样本（旧口径只报 4 个切换点，看不到这条尾巴）。
+- **`docs/门禁清单.md`（新）**：门禁里 **17 套** TB（附 pass 数）+ 其余 **45 套**
+  为什么不在 + 进门禁的四个条件 + 加新 TB 的五步 + `tb_bus` 的完整根因。
+- **CI 与门禁对齐**（`.github/workflows/ci.yml`）：补 4 个自测（`verify_deep_trig` /
+  `verify_bode` / `verify_rvz --selftest`、`check_ps1`）与 2 套 TB（`tb_rv_task`
+  0.23 s、`tb_rv_dispatch_prog` **85.5 s**），并在顶部写清"CI 是快子集、完整 47 项用
+  `offline_gate.ps1`"——顺带记下"CI 末尾那步就是完整门禁，本机 ≈12 min，`timeout` 20 min
+  在 2 核 runner 上不宽裕"（要不要砍那一步是行为决定，留给下一轮）。
+- **`release.ps1` 的 core 表补全**：`-PrintRow -Core core_v15` 不再打
+  `purpose=? / evidence=?`；"当前板上这颗"从 `core_w5ai` 移到 `core_v15`。
+- **"发版前必须跑一次 `-Only F`"写进 `board_regress.ps1` 的 `-Only` 说明**：
+  v1.4.1 就漏跑过（`docs/上板记录_v1.md` §25.6 记着），代价只有 2.5 min，没理由靠记性。
+
+### 文档
+
+- `docs/协议_v1.md`：§3.2 与 §9 新增 **两条已知行为** —— ① `PRE` 在 CSV 档下发的是
+  **文本帧**（`PRE 127` = 587 KB / 128 行，不是"丢了 128 帧"）；② `period_bins` 的
+  512/341 是"输入不同 + 1 LSB 敏感"，不是算法双稳。
+- `docs/分析_period_bins_双稳.md`（新，K.1 报告）；`docs/门禁清单.md`（新，M.2）。
+- `docs/README.md` 索引补 `门禁清单.md`。
+
+### 未做（明确写）
+
+- **`period_bins` 仍不进判据带之外**：要做成可判的量得先让固件在"弱过零"时报 0
+  （报告 §7 有方案），那是行为变更，留给下一版。
+- **R14（IROM 异步复位）仍然不做**（`RTL_CAPS.bit2` 恒 0），理由见 `docs/寄存器表_v1.md` §16.6。
+- **板级切换延迟**仍只有台子数字（1.02/1.13/1.35 µs）；示波器/GPO 测量没做。
+- CI 的 `timeout-minutes: 20` 没动（见上）。
+
+### 身份
+
+- 位流 **`core_v15`（未变）**：sha256
+  `C20EF4CD787E58E4A3C7FC15AD97BE243DD2F6D68818E9EA41D671F795E9DEF6`（4,045,691 B），
+  WNS 1.388 / WHS 0.020、DRC 73 全 Warning 0 Error。
+- 固件 **`fw=1.4.2 bit=core_v15 xdc=v1`**：ELF sha256
+  `C225826170C68BC367038683A45D0FE8C165B06A20AA71E041FCAB131F151040`
+  （`text 55,864 / data 76 / bss 46,456`；v1.4.1 是 55,840 / 76 / 46,480）。
+- host 自测 **484 ok / 0 fail**（v1.4.1 是 472；+12：J1×4、M4a×4、M4b×1、M4c×2、M5×1）。
+- 离线门禁 **47 项**（17 套 TB + 30 项 python/其它；v1.4.1 是 43 项）。
+- 上板默认 25 条（A5+B4+C3+D5+E1+**G7**）、`-Only F` 3 条。
+
 ## [v1.4.1] - 2026-12-07
 
 **把 v1.4.0 交出去的四件事一起收口**：RVZ 也走任务字（B1 的另一半）、退役
