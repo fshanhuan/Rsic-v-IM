@@ -8319,13 +8319,28 @@ static int bode_auto_arm(u32 npts)
     return 0;
 }
 
+/* ★ v1.3.3（OCM）：`BODE` 的**唯一**一块单行缓冲 —— `BODE <n>`（ARM 四条表那套）
+ * 与 `BODE auto`（PL 扫频器那套）共用。两块原本各是一块 static（6,176 B + 2,560 B），
+ * 而它们从不同时使用（auto 两条分支都是 `fn_bode` 的 tail `return`），合起来后
+ * .bss 直接省 **2,560 B** —— 这颗固件的 OCM 余量当时只剩 **24 B**（见
+ * `sw/ps/link_ps_v1.ld` 的 SD 缓冲 ASSERT，涨一个 4 KB 对齐块就链不上）。
+ * 尺寸按**较宽**的那一套算（ARM 的 `re=/im=` 行，理由见 scope_v1.h 的算式）；
+ * auto 的两行（≤1,804 B / ≤1,545 B）自然装得下。 */
+static char g_bode_line[SCOPE_BODE_LINE_MAX];
+
 /* `BODE auto`：读状态 → 错误分类 → done 时逐点读 78 号组表 → 三行 → abort 应答。
  * 全程**不等待**（没有 while/自旋；最多 256 次 AXI 读 ≈ 几十 µs）。 */
 static int bode_auto_fetch(void)
 {
     u32 st, n, ndone, i, k, f0, ratio;
     u64 prod;
-    static char b[SCOPE_BODE_AUTO_LINE_MAX];
+    /* ★ v1.3.3（OCM）：这条缓冲**与 `fn_bode` 共用**一块（`g_bode_line`）。
+     * 为什么可以共用：`fn_bode` 的两个 auto 分支都是 **tail `return`**
+     * （`:8488` 与 `:8491`），进这两条分支时 `fn_bode` 自己的缓冲一个字节都没用；
+     * 而且两边都是"从 b[0] 重写整行 → uart_puts → 丢掉"，从不读残留。
+     * 代价：两块 static 共 8,736 B → 一块 6,176 B，.bss 直接省 2,560 B
+     * （这颗固件的 OCM 余量当时只剩 **24 B**，见 link_ps_v1.ld 的 SD 缓冲 ASSERT）。 */
+    char *const b = g_bode_line;
     char msg[64];
     char *p;
 
@@ -8469,7 +8484,8 @@ static int fn_bode(int argc, char **argv)
     static s32 res[SCOPE_BODE_PTS_MAX];
     static s32 ims[SCOPE_BODE_PTS_MAX];
     static u16 f[SCOPE_BODE_PTS_MAX];
-    static char b[SCOPE_BODE_LINE_MAX];  /* 单行缓冲（不是帧！）—— 见 scope_v1.h 的算式 */
+    /* ★ v1.3.3（OCM）：与 `bode_auto_fetch` 共用同一块单行缓冲（理由见那边的注释）。 */
+    char *const b = g_bode_line;
     char *p;
 
     /* ★★ J2-B：两个 `auto` 子模式（见 §11.13b）。**必须排在原参数校验之前**，
