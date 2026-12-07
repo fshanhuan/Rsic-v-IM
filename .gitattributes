@@ -18,6 +18,13 @@ Makefile text eol=lf
 *.sv   text eol=lf
 *.svh  text eol=lf
 *.v    text eol=lf
+
+# --- waveform dumps are NOT text: never normalise them ----------------------
+# 为什么单独列：`* text=auto` 会把 `wave/*.vcd` 当文本做行尾归一化，于是
+#   `git add --renormalize .` 会**改写 20+ 个波形文件**（2026-12-07 踩过：
+#   一次 renormalize 把 wave/ 全部标成 modified，差点混进提交）。
+#   VCD 是机器产物、按字节比对，任何"归一化"都是纯损失。
+*.vcd -text
 *.vh   text eol=lf
 *.c    text eol=lf
 *.h    text eol=lf
