@@ -20,6 +20,42 @@
 #     capture and is offline by design. `--transport serial` / `jtag` must
 #     never appear in this file.
 
+# ---------------------------------------------------------------------------
+# CI 与门禁的关系（2026-12-07 起，写清楚免得下次又对不上）
+#
+#   * CI 的**显式步骤**是快子集，目标 5 分钟内：协议/判据自测 + 板级 fixture
+#     回放 + 7 套最便宜的 iverilog TB。它回答"这次提交的代码还能跑吗"，
+#     不回答"全部证据还在吗"。
+#   * 完整门禁是 `scripts\offline_gate.ps1`（本机一条命令，**44 项**：
+#     python 自测 / 16 套 TB / nettype / ARM 固件语法 / 生成物漂移 /
+#     .ps1 的 BOM+解析 check_ps1）。**发版前跑它，CI 不替代它。**
+#   * ⚠ 本文件末尾还有一步 `gate: scripts/offline_gate.ps1`，跑的就是那份完整
+#     门禁（SKIP 允许、FAIL 不允许）。所以"CI 只跑子集"说的是上面这些
+#     **显式步骤**；那一步是兜底（Icarus 装好之后它能跑全 16 套 TB）。
+#     两者互补：显式步骤让"哪一项红了"一眼可见，兜底那步保证"一项都别漏"。
+#     ★ 代价：它不便宜。本机实测整轮 44 项约 **12 分钟**（2026-12-07
+#     23:29→23:41），其中 tb_rv_deep_prog 一套就占约 8.5 分钟；
+#     windows-latest 只有 2 核，会更慢，20 分钟 timeout 对它并不宽裕。
+#     要真做到"CI < 5 min"，得把这一步去掉或加 `if:` 条件，不是删几个 TB 的事。
+#   * **不在 CI 的 TB（10 套，只在 offline_gate 里跑）**：
+#       - tb_rv_deep_prog / tb_rv_zip_prog：整块 board_top + 真 myCPU，
+#         光编译就要几十秒、tb_rv_deep_prog 要跑 8 分钟以上；
+#       - tb_deep_mem / tb_deep_trigopen / tb_ets_phase / tb_period /
+#         tb_xadc_cfg / tb_bode_eng / tb_rv_deep / tb_rv_zip：
+#         单套都便宜（各 < 5 s），但它们的判据在 board_regress + 上板记录里
+#         另有证据；CI 先只保"板级链路 + 软件协议"这条主线。
+#       没有一套是因为"需要 Vivado"：这 16 套只需要 iverilog。
+#   * 口径（可核对）：全仓进过门禁/CI 的 TB 共 **17** 套 = offline_gate 的
+#     16 套 + 只在 CI 单跑的 tb_rv_prog。CI 现在跑 **7** 套
+#     （tb_axil_slave_ps / tb_acq_engine / tb_trig_gate / tb_rec_mmio_cap /
+#     tb_rv_prog / tb_rv_task / tb_rv_dispatch_prog），其余 10 套见上。
+#   * 实测耗时（本机，2026-12-07，空闲机器）：tb_rv_task 0.23 s（7 pass）；
+#     tb_rv_dispatch_prog 85.5 s（编译 0.38 s + 仿真 85.1 s，75 pass）。
+#     90 s 是"要不要放进 CI"的红线，它压线通过；若哪天想给 CI 减重，
+#     第一个该删的就是 tb_rv_dispatch_prog（它在 offline_gate 里恒跑，
+#     不会因此失去覆盖）。
+# ---------------------------------------------------------------------------
+
 name: ci
 
 on:
@@ -39,9 +75,11 @@ jobs:
   windows:
     name: windows-checks
     runs-on: windows-latest
-    # 20 minutes is kept: measured locally, all new gates together add a few
-    # seconds (fixture replay ~1 s, each iverilog tb < 5 s). The budget is
-    # dominated by the choco Icarus install on a cold windows-latest runner.
+    # 20 分钟是历史值，2026-12-07 起**不再"由 choco 装 Icarus 主导"**：
+    # 末尾那个 `gate: scripts/offline_gate.ps1` 本机实测就要 ~12 分钟
+    # （其中 tb_rv_deep_prog 约 8.5 分钟），加上 tb_rv_dispatch_prog 85 s，
+    # 2 核 runner 上很可能压线。若这里开始超时，要么把 20 调大，要么去掉
+    # 末尾那步 gate（显式步骤已经覆盖了主线）。
     timeout-minutes: 20
 
     steps:
@@ -108,6 +146,49 @@ jobs:
         continue-on-error: false
         shell: pwsh
         run: python diag/reset_state.py --selftest
+
+      # 判据自测：决定"这段波形/这张表算不算对"的工具，自己必须先能自证。
+      #   verify_deep_trig  -> A1 边沿判据（pre/post seam + 力反证）
+      #   verify_bode       -> A2 跨模式 C6 一致性
+      #   verify_rvz        -> FMT 3 的独立解码器 + CRC16
+      # 三个都是 FAIL 时 exit 1 的（自测里带"必须被抓到"的负样本），所以 rc 就
+      # 是判据本身，不需要再匹配文本；与 offline_gate 里的同一项等价。
+      - name: selftest tools/verify_deep_trig.py
+        if: hashFiles('tools/verify_deep_trig.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          python tools/verify_deep_trig.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "tools/verify_deep_trig.py --selftest exited $LASTEXITCODE" }
+
+      - name: selftest tools/verify_bode.py
+        if: hashFiles('tools/verify_bode.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          python tools/verify_bode.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "tools/verify_bode.py --selftest exited $LASTEXITCODE" }
+
+      - name: selftest tools/verify_rvz.py
+        if: hashFiles('tools/verify_rvz.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          python tools/verify_rvz.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "tools/verify_rvz.py --selftest exited $LASTEXITCODE" }
+
+      # 全仓 .ps1 的编码/解析门禁（2026-12-07 的两起事故：BOM 被吃掉、缺 BOM 导致
+      # 换行被吞）。它同时钉住"含中文的 .ps1 必须有 BOM"和"每个 .ps1 都必须能被
+      # PowerShell 解析"。CI 跑在 windows-latest 上，`powershell` 一定在。
+      - name: check tools/check_ps1.py
+        if: hashFiles('tools/check_ps1.py') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          python tools/check_ps1.py --selftest
+          if ($LASTEXITCODE -ne 0) { throw "tools/check_ps1.py --selftest failed (the selftest itself is broken)" }
+          python tools/check_ps1.py
+          if ($LASTEXITCODE -ne 0) { throw "tools/check_ps1.py exited $LASTEXITCODE -- a .ps1 is missing its BOM or does not parse" }
 
       - name: dry-run tools/board_flash.py
         if: hashFiles('tools/board_flash.py') != ''
@@ -401,6 +482,31 @@ jobs:
           }
           Write-Host "$tb OK: $line"
 
+      # B1 (core_v13)：PS 与软核之间的 mailbox 寄存器面（idx79 RV_TASK /
+      # idx80 RV_ACK）。便宜是重点：实测 0.23 s，就能把两条"板上根本看不见"的
+      # 约束钉住 —— PS 撞拍时软核仍必须读到任务字（第二读视图），以及 CPU 的
+      # 写白名单只有 idx80。sources 与 offline_gate 里的 tb_rv_task 逐字相同。
+      - name: tb_rv_task (expect 7 pass / 0 fail)
+        if: hashFiles('sim/tb_rv_task.sv') != '' && hashFiles('board/rv_bridge.sv') != '' && hashFiles('board/rv_zip.sv') != '' && hashFiles('board/rv_deep.sv') != '' && hashFiles('board/rec_mmio.sv') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_rv_task'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          iverilog -g2012 -o $exe sim\tb_rv_task.sv board\rec_mmio.sv board\rv_bridge.sv board\rv_zip.sv board\rv_deep.sv
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 7 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 7 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
       # v2.3 Tier2: the soft-core bridge end to end -- a real RISC-V CPU runs
       # prog.hex out of the IROM, publishes idx55/56/57/59 over MMIO, the PS
       # window writes a frame and reads it back (and is refused while the CPU
@@ -441,12 +547,54 @@ jobs:
           }
           Write-Host "$tb OK: $line"
 
+      # D1 (core_v15)：常驻分派器 —— 一次 RVLOAD 之后，每次功能切换只是往 idx79
+      # 写一个任务字。真 myCPU + 整块 board_top，是"1 字换功能"唯一的硬证据。
+      # 实测 **85.5 s**（编译 0.38 s + 仿真 85.1 s，75 pass，2026-12-07 本机），
+      # 卡在 90 s 红线下；CI runner 更慢，所以它单独成步、放在最后，任何一步先红
+      # 都不会白等它。若要给 CI 减重，第一个删它（offline_gate 里恒跑）。
+      - name: tb_rv_dispatch_prog (expect 75 pass / 0 fail)
+        if: hashFiles('sim/tb_rv_dispatch_prog.sv') != '' && hashFiles('board/board_top.sv') != '' && hashFiles('board/rv_bridge.sv') != '' && hashFiles('sim/prog_dispatch.hex') != ''
+        continue-on-error: false
+        shell: pwsh
+        run: |
+          $tb = 'tb_rv_dispatch_prog'
+          $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          $srcs = @(
+            'sim\tb_rv_dispatch_prog.sv',
+            'board\board_top.sv', 'board\rv_bridge.sv', 'board\rv_deep.sv',
+            'board\rv_zip.sv', 'board\rec_mmio.sv', 'board\axil_slave.sv',
+            'board\soc_bus.sv', 'board\sync_mem.sv', 'board\sync_mem_dp.sv',
+            'board\dram_shared.sv', 'board\reset_sync.sv', 'board\ps_ctrl.sv',
+            'board\uart_tx.sv', 'board\uart_rx.sv', 'board\trigger_unit.sv',
+            'board\awg_dds.sv', 'board\dac0832.sv', 'board\xadc_sampler.sv',
+            'board\boot_loader.sv')
+          # ★ `-I rtl` 必需：board_top.sv 里 `include "para.sv"`。
+          $srcs += @(Get-ChildItem rtl -Filter '*.sv' | ForEach-Object { $_.FullName })
+          iverilog -g2012 -I rtl -o $exe @srcs
+          if ($LASTEXITCODE -ne 0) { throw "$tb : iverilog failed to compile" }
+          $log = & vvp $exe 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "$tb : vvp exited $rc" }
+          $hit = @($log | Where-Object { "$_" -match '^== RESULT: ' })
+          if ($hit.Count -eq 0) { throw "$tb : no '== RESULT:' line in simulator output (crash or timeout)" }
+          $line = ("$($hit[-1])").Trim()
+          if ($line -ne '== RESULT: 75 pass / 0 fail ==') {
+            throw "$tb : expected '== RESULT: 75 pass / 0 fail ==', got '$line'"
+          }
+          Write-Host "$tb OK: $line"
+
       # One gate for the whole offline surface: it re-runs the python selftests,
       # every committed accept.py replay, the testbenches, the nettype check and
       # the generated-file drift check in ONE process.  SKIP is allowed (no Qt /
       # pyqtgraph, no arm-none-eabi-gcc on the runner); FAIL is not.  The pass
       # judgement is the summary line -- never the check count, which legitimately
-      # grew from 33 to 34 when the P6 gen_drift item was added.
+      # grew from 33 to 34 when the P6 gen_drift item was added, and is 44 now
+      # (check_ps1 for .ps1 BOM + parse is the newest item).
+      #
+      # ★ 这一步不便宜：本机约 12 分钟（tb_rv_deep_prog 独占 ~8.5 min）。
+      #   它跑的是 `pwsh`，所以拿到的是 16 套 TB 的完整结果；显式步骤里
+      #   只放最便宜的那 7 套。两者不重复也不冲突。
       - name: "gate: scripts/offline_gate.ps1"
         if: hashFiles('scripts/offline_gate.ps1') != ''
         continue-on-error: false
@@ -482,15 +630,23 @@ jobs:
             'selftest diag/accept.py'                     = @('diag/accept.py')
             'selftest diag/chk_timing.py'                 = @('diag/chk_timing.py')
             'selftest diag/reset_state.py'                = @('diag/reset_state.py')
+            'selftest tools/verify_deep_trig.py'          = @('tools/verify_deep_trig.py')
+            'selftest tools/verify_bode.py'               = @('tools/verify_bode.py')
+            'selftest tools/verify_rvz.py'                = @('tools/verify_rvz.py')
+            'check tools/check_ps1.py'                    = @('tools/check_ps1.py')
             'dry-run tools/board_flash.py'                = @('tools/board_flash.py')
             'test_raw_replay.py (cwd = repo root)'        = @('diag/test_raw_replay.py', 'diag/accept.py')
             'test_raw_replay.py (cwd = RUNNER_TEMP)'      = @('diag/test_raw_replay.py', 'diag/accept.py')
             'fixture gate (accept.py --transport raw)'    = @('diag/accept.py', 'diag/fixtures/real_20261129_150312.txt', 'diag/fixtures/real_20261129_150312.bin')
+            'fixture gate (P1 capture)'                   = @('diag/accept.py', 'diag/fixtures/real_20261129_153907.txt', 'diag/fixtures/real_20261129_153907.bin')
+            'fixture gate (v2.0 capture)'                 = @('diag/accept.py', 'diag/fixtures/real_20261129_181716.txt', 'diag/fixtures/real_20261129_181716.bin')
             'tb_axil_slave_ps'                            = @('sim/tb_axil_slave_ps.sv', 'board/axil_slave.sv')
             'tb_acq_engine'                               = @('sim/tb_acq_engine.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv')
             'tb_trig_gate'                                = @('sim/tb_trig_gate.sv', 'board/rec_mmio.sv', 'board/xadc_sampler.sv', 'board/trigger_unit.sv')
             'tb_rec_mmio_cap'                             = @('sim/tb_rec_mmio_cap.sv', 'sim/acq_stub.sv', 'board/rec_mmio.sv', 'board/axil_slave.sv')
+            'tb_rv_task'                                  = @('sim/tb_rv_task.sv', 'board/rv_bridge.sv', 'board/rv_zip.sv', 'board/rv_deep.sv', 'board/rec_mmio.sv')
             'tb_rv_prog'                                  = @('sim/tb_rv_prog.sv', 'board/rv_bridge.sv', 'prog.hex')
+            'tb_rv_dispatch_prog'                         = @('sim/tb_rv_dispatch_prog.sv', 'board/board_top.sv', 'sim/prog_dispatch.hex')
             'scripts/offline_gate.ps1'                    = @('scripts/offline_gate.ps1')
           }
 

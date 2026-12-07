@@ -12,8 +12,11 @@
       · 帧必须 CRC16 自洽（`decode_frame` 已校）；
       · flags 必须 bit4(RVZ)=1 且 bit3(PACK12)=0（协议 §3.5 的互斥规则）；
       · 解出来必须正好 `--ns`（缺省 1024）个 12 位样本；
-      · 给了 `--expect-len/--expect-crc` 就必须与 STAT 的 `rvzn=/rvzc=` 对上
-        （这两个数来自 idx30/idx31，是软核**发布**的长度与 CRC32）。
+      · 给了 `--expect-len N` / `--expect-crc CRC` 就**硬判**（v1.4.2 起，以前只打印）：
+        `len(payload) == 4*N` 且 `crc32(payload) == CRC`。
+        这两个数来自 STAT 的 `rvzn=/rvzc=`（idx30/idx31，软核**发布**的长度与 CRC32）⇒
+        这一条把三方钉在一起：**结果区快照（软核发布） == 线上 payload == 协议解码器**。
+        因为 `frame_bin_rvz()` 就是把 `g_rvz_words[0..4*len)` 逐字节原样发出去的。
 
 用法：
     python tools/verify_rvz.py artifacts\\logs\\cap_XXXX.bin
@@ -34,7 +37,12 @@ import protocol as P  # noqa: E402
 
 
 def scan_frames(buf):
-    """在混合了文本与二进制的抓包里找帧：扫 SOF(A5 5A)，能解就收，解不了就往后挪一个字节。"""
+    """在混合了文本与二进制的抓包里找帧：扫 SOF(A5 5A)，能解就收，解不了就往后挪一个字节。
+
+    返回 `(offset, frame, payload)`：payload 是**帧体里的 payload 原始字节**
+    （SOF 之后 11 字节头 + payload + 2 字节 CRC16）。`--expect-len/--expect-crc`
+    判的就是它 —— 与固件 `frame_bin_rvz()` 发出去的那串字节完全同一段。
+    """
     frames = []
     i = 0
     n = len(buf)
@@ -51,7 +59,8 @@ def scan_frames(buf):
             if not total or total <= 0:
                 i += 1
                 continue
-            frames.append((i, f))
+            payload = bytes(buf[i + P.HDR_LEN:i + total - 2])
+            frames.append((i, f, payload))
             i += total
         else:
             i += 1
@@ -77,6 +86,25 @@ def check_frame(f, ns_want):
         if not (0 <= v <= 0x0FFF):
             errs.append("第 %d 点 %d 不是 12 位码" % (k, v))
             break
+    return errs
+
+
+def check_payload(pay, expect_len, expect_crc):
+    """`--expect-len/--expect-crc` 的硬判（v1.4.2）：线上 payload 与 STAT 的 rvzn/rvzc 对账。
+
+    依据：`frame_bin_rvz()` 把 `g_rvz_words[0..4*len)` **逐字节原样**当 payload 发出去，
+    而 idx30/idx31 发布的 len/crc 覆盖的正是这 4*len 字节 ⇒ 两者必须一致。
+    空 payload 单独报（那是"固件没压出东西还发了 FMT 3"，比长度不符更严重）。
+    """
+    errs = []
+    if expect_len and len(pay) != 4 * expect_len:
+        errs.append("payload %d B != 4*rvzn %d B（线上流与结果区字数不符）"
+                    % (len(pay), 4 * expect_len))
+    if expect_crc is not None:
+        got = P.crc32_ieee(pay)
+        if got != (expect_crc & 0xFFFFFFFF):
+            errs.append("payload crc32=0x%08X != rvzc 0x%08X（线上流与结果区内容不符）"
+                        % (got, expect_crc & 0xFFFFFFFF))
     return errs
 
 
@@ -113,6 +141,25 @@ def selftest():
         bad += 1
         print("  selftest 3 FAIL: raw 帧被当成合格 FMT 3 收下了")
 
+    # ---- 4/5：`--expect-len/--expect-crc` 的硬判（v1.4.2 / J.2）----
+    # 4：拿真帧自己的 payload 值与 CRC 去对 ⇒ 必须通过（证明这条判据不是恒红）
+    pay = good[P.HDR_LEN:len(good) - 2]
+    if len(pay) % 4:
+        bad += 1
+        print("  selftest 4 FAIL: payload %d B 不是 4 的倍数（RVZ 流应当字对齐）" % len(pay))
+    elif check_payload(pay, len(pay) // 4, P.crc32_ieee(pay)):
+        bad += 1
+        print("  selftest 4 FAIL: 自洽的 payload 被判不合格: %s"
+              % check_payload(pay, len(pay) // 4, P.crc32_ieee(pay)))
+    else:
+        ok += 1
+    # 5：把 rvzc 改一位 ⇒ 必须红（证明它是硬判、不是"只打印"）
+    if check_payload(pay, len(pay) // 4, P.crc32_ieee(pay) ^ 1):
+        ok += 1
+    else:
+        bad += 1
+        print("  selftest 5 FAIL: 改了一位 rvzc 还能通过（--expect-crc 没生效？）")
+
     print("== SELFTEST: %s (%d/%d) ==" % ("PASS" if bad == 0 else "FAIL", ok, ok + bad))
     return 0 if bad == 0 else 1
 
@@ -141,32 +188,29 @@ def main(argv=None):
     buf = open(a.path, "rb").read()
     frames = scan_frames(buf)
     print("扫到 %d 帧（%s）" % (len(frames), a.path))
-    rvz = [(off, f) for off, f in frames if int(f.get("flags", 0)) & P.FLAG_RVZ]
+    rvz = [(off, f, pay) for off, f, pay in frames if int(f.get("flags", 0)) & P.FLAG_RVZ]
     if a.verbose:
-        for off, f in frames:
-            print("  off=%-7d seq=%-6d ns=%-4d flags=0x%02X"
-                  % (off, int(f.get("seq", -1)), int(f.get("ns", 0)), int(f.get("flags", 0))))
+        for off, f, pay in frames:
+            print("  off=%-7d seq=%-6d ns=%-4d flags=0x%02X payload=%d B"
+                  % (off, int(f.get("seq", -1)), int(f.get("ns", 0)),
+                     int(f.get("flags", 0)), len(pay)))
     if not rvz:
         print("FAIL: 没有 FMT 3（RVZ）帧 —— 固件没走压缩档，或这一抓包里没跑 `FMT 3`+`CAP`")
         return 2
 
     fails = 0
-    for off, f in rvz:
+    for off, f, pay in rvz:
         errs = check_frame(f, a.ns)
-        print("  off=%-7d seq=%-6d ns=%-4d flags=0x%02X 解码 %d 点  %s"
+        errs += check_payload(pay, a.expect_len, a.expect_crc)
+        note = ""
+        if a.expect_len or (a.expect_crc is not None):
+            note = "  [payload=%d B crc=0x%08X]" % (len(pay), P.crc32_ieee(pay))
+        print("  off=%-7d seq=%-6d ns=%-4d flags=0x%02X 解码 %d 点  %s%s"
               % (off, int(f.get("seq", -1)), int(f.get("ns", 0)), int(f.get("flags", 0)),
-                 len(f.get("values", [])), "OK" if not errs else "FAIL"))
+                 len(f.get("values", [])), "OK" if not errs else "FAIL", note))
         for e in errs:
             print("      %s" % e)
         fails += 1 if errs else 0
-
-    if a.expect_len or (a.expect_crc is not None):
-        # 软核发布的 len/crc 是"结果区里那 4*len 字节"，与帧 payload 的字节数**不一定**
-        # 相等（帧按 RVZ 块边界加补零，而 len 是压缩器写出的字数），所以这里只做
-        # 一致性提示：先把两个数打出来，判定交给 STAT（固件的 rvz=ok 已经逐点比过）。
-        print("期望（来自 STAT）: rvzn=%s rvzc=%s"
-              % (a.expect_len or "-",
-                 ("0x%08X" % a.expect_crc) if a.expect_crc is not None else "-"))
 
     if fails:
         print("== RESULT: FAIL —— %d/%d 个 FMT 3 帧不合格" % (fails, len(rvz)))

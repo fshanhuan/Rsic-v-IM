@@ -1,4 +1,4 @@
-# tools/ps/host/build_and_run.ps1 -- build + run the PC-side fat32/sd_wr test
+﻿# tools/ps/host/build_and_run.ps1 -- build + run the PC-side fat32/sd_wr test
 #
 # Why this exists: the board test can only use a 128-sector "small geometry"
 # (OCM is 192 KB), but a real card uses 64 MB / 512 B clusters. This harness

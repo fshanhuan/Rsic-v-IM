@@ -55,6 +55,13 @@
  *     （1 ms @ 36.324 MHz）。★ 同时照实打印"干活耗时"（认下 → done）：RVZ 与
  *     深包络的函数体本身是毫秒量级，所以"id+epoch 对上 && busy=0"对它们**不可能**
  *     在 1 ms 内 —— 那是干活时间，不是切换机制。两个数分开报，不混。
+ *     ★★ K.3（2026-12-07）：单点值（"切换1 认下 40 拍"）说明不了抖动，而板级只能
+ *     到 1 ms 分辨率 —— 这台子的这组统计是**唯一**能给出 µs 级切换延迟的地方。
+ *     所以每次"认下"都记一次拍数（写 idx79 → ACK 首条 busy/done，见下面的
+ *     `tw_armed/lat_*` 记账块），收尾多打一行：
+ *         # LAT ack: n=<k> min=<a> mean=<b> max=<c> (cycles)  @ 36.326 MHz => ...
+ *     均值 = 总和/个数（整数拍），µs 按 1e6/36.326e6 的比例算到 0.01 µs。
+ *     ★ 这行是**统计**，不是判据：判据仍然是上面那条"≤ 1 ms"，75 条一条不少。
  *  7. **n 是运行时值**：深包络 k=3（n=3072）与 k=1（n=1024）各跑一次，分别比对
  *     两套不同的参考桶 ⇒ n 不是被烤进镜像的常量（否则第二次必红）。
  *
@@ -401,6 +408,28 @@ module tb_rv_dispatch_prog;
     logic [31:0] ack_resv_bad;               // ACK[31:27] 非 0 的次数
     logic [31:0] pl_prev, plseq_bad;         // idx56 回落次数（必须 0）
 
+    /* ★★ K.3：每次"认下"的切换延迟统计（写 idx79 → ACK 首条 busy/done）
+     * -------------------------------------------------------------------------
+     * 为什么要有它：原来"认下 40 拍"只是**一个采样点**（文档里记的 4 个切换点是
+     *   37..42 拍），而板级只能到 1 ms 分辨率（差 3 个数量级）。这组统计就是 µs 级
+     *   数字的唯一来源。
+     * 口径（与既有的 cyc_ack 同源，所以每个事件都能跟那 4 条判据里的数逐个对上）：
+     *   · 起点：PS 真的把任务字写进 idx79 的那一拍（`ps_we && ps_idx==79`），
+     *     时间戳取 `cyc`，与 send_task 里 `t0 = cyc` 是**同一个值**；
+     *   · 终点：这次写之后 ACK 的**第一条** busy=1 或 done=1 的 ACK
+     *     （= 分派器"认下来了"；done=1 只在任务瞬间完成时才会是首条）；
+     *   · 去重/非法请求的 err ACK、空闲 task=0 的 ACK=0 都**不是**认下 ⇒ 不采样
+     *     （它们没有 busy/done，分派器没有"接下"任何功能体）；
+     *   · 采样后撤臂，同一个任务后续的 done 事件不会再记一次（那是干活耗时）。
+     * ★ 不新增判据：这里只统计，绿色的还是原来那 75 条（不要为了这行改判据）。 */
+    logic        tw_armed;                   // 已写 idx79、还没看到首条 busy/done
+    logic [31:0] tw_cyc;                     // 那次写的 cyc 时间戳（= send_task 的 t0）
+    integer      lat_n;                      // 采样个数 k
+    integer      lat_min;                    // 最小拍数
+    integer      lat_max;                    // 最大拍数
+    integer      lat_sum;                    // 拍数总和（均值 = 总和/个数，整数）
+    integer      lat_mean;                   // lat_sum / lat_n（收尾时算一次）
+
     always @(posedge clk) begin
         if (!rstn) begin
             cyc          <= 32'd0;
@@ -423,6 +452,15 @@ module tb_rv_dispatch_prog;
             ack_resv_bad <= 32'd0;
             pl_prev      <= 32'd0;
             plseq_bad    <= 32'd0;
+            /* K.3：延迟统计清零。min 用 "比任何拍数都大" 的哨兵起头，
+             * 第一次采样会把它顶掉（lat_n==0 时无条件赋 min/max）。 */
+            tw_armed     <= 1'b0;
+            tw_cyc       <= 32'd0;
+            lat_n        <= 0;
+            lat_min      <= 32'h7FFF_FFFF;
+            lat_max      <= 0;
+            lat_sum      <= 0;
+            lat_mean     <= 0;
             steal_reads  <= 32'd0;
             steal_bad    <= 32'd0;
             steal_captured <= 1'b0;
@@ -485,6 +523,25 @@ module tb_rv_dispatch_prog;
                     ack_resv_bad <= ack_resv_bad + 32'd1;
                     $display("       [mon] ACK[31:27] 不是 0: 0x%08x", u_rv.ack_r);
                 end
+                /* ---- ★ K.3：本次 ACK 是"认下"吗？是就记一拍数 ----
+                 * 只有"刚写过 idx79 且还没等到首条响应" + "ACK 带 busy 或 done"
+                 * 才算；err（去重拒绝/非法任务）与空闲 task=0 的 ACK=0 都不算。
+                 * `cyc - tw_cyc` 与 wait_ack 里的 `cyc - t0` 是同一口径。 */
+                if (tw_armed && (u_rv.ack_r[24] || u_rv.ack_r[25])) begin
+                    lat_n   <= lat_n + 1;
+                    lat_sum <= lat_sum + (cyc - tw_cyc);
+                    if ((lat_n == 0) || ((cyc - tw_cyc) < lat_min))
+                        lat_min <= cyc - tw_cyc;
+                    if ((lat_n == 0) || ((cyc - tw_cyc) > lat_max))
+                        lat_max <= cyc - tw_cyc;
+                    tw_armed <= 1'b0;
+                end
+            end
+
+            /* ---- ★ K.3：PS 写 idx79 → 起一次延迟计时（时间戳与 send_task 的 t0 同源）---- */
+            if (ps_we && (ps_idx == 7'd79)) begin
+                tw_armed <= 1'b1;
+                tw_cyc   <= cyc;
             end
 
             /* ---- idx56 PLSEQ：只许增不许减 ---- */
@@ -1101,6 +1158,22 @@ module tb_rv_dispatch_prog;
                  n_poll79, n_push29, n_w28, n_dp_done, pub_cnt);
         $display("       final ACK=0x%08x (task=0x%04x epoch=0x%02x)",
                  u_rv.ack_r, u_rv.ack_r[15:0], u_rv.ack_r[23:16]);
+
+        /* ---- ★ K.3：切换延迟统计（唯一能给出 µs 级数字的地方）-----------------
+         * 板级只能到 1 ms 分辨率（差 3 个数量级），所以这行就是那组数字的来源。
+         * 口径见上面 `tw_armed/lat_*` 的注释：每个"认下"事件 = 写 idx79 →
+         * ACK 首条 busy/done。均值按整数除（总和/个数，向下取整）。
+         * µs = 拍数 × 1e6 / 36.326e6（= 拍数 / 36.326），保留到 0.01 µs。
+         * ★ 本台子全程 5 次"认下"（RVZ x3 + 重请求 RVZ + 深包络 k=1，都是一次
+         *   PS 写 idx79 后软核的 busy=1 响应）：前 4 个正好就是本文件里 4 条
+         *   "…认下"判据打印的 40/42/41/37 拍（口径同源，可以逐条对上），第 5 个
+         *   （深包络 k=1，紧跟在上一个 body 之后发）实测 49 拍 —— 旧的"只报
+         *   单点"写法看不到这个尾巴，而它才是分派器轮询周期的真实抖动上限。
+         * ★ 这不是判据：原来那 75 条一条没动，这行只是把抖动区间照实报出来。 */
+        lat_mean = (lat_n > 0) ? (lat_sum / lat_n) : 0;
+        $display("# LAT ack: n=%0d min=%0d mean=%0d max=%0d (cycles)  @ 36.326 MHz => min=%0.2f us mean=%0.2f us max=%0.2f us",
+                 lat_n, lat_min, lat_mean, lat_max,
+                 lat_min / 36.326, lat_mean / 36.326, lat_max / 36.326);
 
         check("★ 三次切换 + 重请求全程 IROM 窗口写仍然 1281 次（之后一次都没写）",
               n_irom_we == 32'(IMAGE_WORDS + 1));

@@ -30,6 +30,10 @@
 .PARAMETER Only
     A / B / C / D / E / F / G 里只跑一个（调试时用）；**只有 F 是 opt-in**（G 参与默认 24 条）。
 
+    ★ **发版前必须跑一次 `-Only F`**（v1.4.2 起写进流程）：F 段是唯一验"整环 131072 点
+    真触发"的判据，约 2.5 min 纯 UART，代价小到没理由漏。v1.4.1 就漏跑过一次
+    （见 `docs/上板记录_v1.md` §25.6），所以把它写在这里，而不是靠记性。
+
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
 
@@ -288,8 +292,12 @@ if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
         #   `period_bins`（一屏几个周期）**不是**确定性的：2026-12-07 实测到
         #   `AWG 29107` 与 `AWG 29108` 回包**逐字段相同**（f=29108 div=2
         #   inc=0x40000000 mode=coarse），一次给 1024/zero=2、一次给 512/zero=4，
-        #   rms 都是 25–26；历史 12 份抓包里也是 6 次 1024、6 次 512 —— 这是 ETS
-        #   形状的双稳态（未定位，见 CHANGELOG v1.3.2 的"未做/未解"），不是回归。
+        #   rms 都是 25–26；历史 12 份抓包里也是 6 次 1024、6 次 512。
+        #   ★ v1.4.2（K.1）**定案**：这不是"算法双稳"——同一会话两条 `FMT 5 CAP` 的
+        #     1024 个 bin **逐点不同**（max|Δ|=1729、1021/1024 个 bin），而固件公式
+        #     （纯整数纯函数）离线复算 5/5 条记录**逐位全等**；根因是这套视图的
+        #     **过零裕量只有 1 LSB**，而 `period_bins = 2048/zc` 是整档跳变。
+        #     见 `docs/分析_period_bins_双稳.md`（工具 `tools/analyze_ets_period.py`）。
         #   所以 period_bins 进**判据带**（512/1024 二者之一）并原样回显，
         #   不再拿它当 FAIL 条件 —— 但也不假装它一定是 1024。
         $etsOk = $ets -and ($ets -match 'p=4') -and ($ets -match 'step=4194304') `
@@ -297,7 +305,7 @@ if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
         if ($etsOk -and ($ets -match 'period_bins=1024')) {
             Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000 / 一屏一个周期'
         } elseif ($etsOk -and ($ets -match 'period_bins=512')) {
-            Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000（形状 512 = 已知双稳态）' `
+            Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000（形状 512 = 已知输入敏感）' `
                  'period_bins=512'
         } else {
             Fail 'C.1 AWG 两级流水（p=4 / step / delta）' ("实际: " + $ets + "  (hz=$hz)")
@@ -558,6 +566,26 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
             Pass 'G.6 抓包里那帧 FMT 3 独立解码成 1024 点（protocol.py）' 'verify_rvz'
         } else {
             Fail 'G.6 FMT 3 独立解码' (($vrvz | Select-Object -Last 3) -join ' | ')
+        }
+
+        # ★ v1.4.2（J.2）：G.6 再进一步 —— 拿**软核自己发布的** rvzn/rvzc 去硬判线上 payload。
+        #   `frame_bin_rvz()` 是把结果区 `g_rvz_words[0..4*len)` 逐字节原样发出去的，
+        #   所以"线上 payload 的字节数/crc32"必须与 idx30/idx31 发布的值**完全一致**。
+        #   这一条把三方钉死：结果区快照（软核发布） == 线上字节流 == 协议解码器。
+        $mL = [regex]::Match($lastStat, 'rvzn=(\d+)')
+        $mC = [regex]::Match($lastStat, 'rvzc=([0-9a-fA-F]{8})')
+        if ($mL.Success -and $mC.Success) {
+            $vpay = & $py 'tools\verify_rvz.py' $c.Bin `
+                --expect-len $mL.Groups[1].Value `
+                --expect-crc ('0x' + $mC.Groups[1].Value) 2>&1
+            if ($LASTEXITCODE -eq 0 -and ($vpay -join "`n") -match 'RESULT: PASS') {
+                Pass 'G.7 线上 payload == 结果区快照（payload 字节数与 crc32 对上 rvzn/rvzc）' `
+                    ('rvzn=' + $mL.Groups[1].Value + ' rvzc=' + $mC.Groups[1].Value)
+            } else {
+                Fail 'G.7 payload 对账' (($vpay | Select-Object -Last 3) -join ' | ')
+            }
+        } else {
+            Fail 'G.7 payload 对账' ('最后一条 STAT 里没有 rvzn=/rvzc=: ' + $lastStat)
         }
     } catch {
         Fail 'G 常驻分派器' $_.Exception.Message

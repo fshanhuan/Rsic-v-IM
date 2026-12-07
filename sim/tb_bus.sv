@@ -37,14 +37,62 @@ module tb_bus;
     logic       uart_tx;
     logic [6:0] led;
 
+    /* ★★ 2026-12-07（K.2 收尸）：这里原来只接了 5 个端口 —— 台子停留在 v1 骨架
+     * （git 2d2cc35 导入后再没动过），而 board_top 在 commit 2c306f1
+     * （"rtl: the soft core was held in reset, and now it publishes"，2026-11-29，
+     * 新增 board/rv_bridge.sv）多了 5 个**输入**（cpu_hold / irom_win_{we,addr,
+     * wdata,rd}）+ 1 个输出（irom_win_rdata）；另外 EXT_MMIO 的 ext_rdata 也一直
+     * 悬空（EXT_MMIO=0 时无害）。
+     *
+     * 为什么这是"4 项全红"的唯一根因（实测，不是推断）：
+     *   悬空的输入在 iverilog 里是 z，而 board_top.sv:616
+     *       cpu_rst_eff = cpu_rst | boot_busy | ps_hold | cpu_hold
+     *   ⇒ cpu_rst_eff = 0|0|0|z = **x**：CPU 的复位语义（保持/同步释放）失效，
+     *      一条指令都不退休 —— 探针实测 pc 恒 0、irom_en=x、irom_data=0，
+     *      mcycle 照数 300088 拍却什么都没跑。于是 led / dram / imem / uart
+     *      四条判据一起红（4 failed, 0 passed）。
+     *   RTL 没病：board_top_ps_rec.sv 把 cpu_hold 接在 rv_bridge 上，
+     *   tb_rv_dispatch_prog / tb_rv_deep_prog / tb_rv_zip_prog 都显式驱动了它。
+     *   本台子只是"没有软核桥、也没有 PS"的一个纯 SoC 场景，所以正确的建模是
+     *   **把窗口和 AXI 主机钉成 0**（等价于 board/rv_bridge.sv 的 hold_r 复位值 0，
+     *   见 rv_bridge.sv:148），而不是让它们悬空。
+     *
+     * ★ 依据：board_top.sv:200-205（irom_win_* 端口契约）、board_top.sv:616
+     *   （cpu_rst_eff 的定义点）、board_top.sv:86-90（PS_HOLD_INIT=0 就是"上电
+     *   就该跑"的口径，记录仪板同一个用法）。IROM_BOOT=0（默认）时引导器整支不
+     *   存在，所以本台子不需要发 'G' 帧，复位释放即开始取指。 */
     board_top #(
-        .IROM_INIT ("sim/bus_smoke.hex")
+        .IROM_INIT    ("sim/bus_smoke.hex"),
+        /* AXIL_EN=0（默认）时 ps_hold 被钉成 0（board_top.sv:888），这个参数在本台子
+         * 里其实被常量折叠掉；显式写成 0 只是把"没有 PS 来放行"这件事写在脸上，
+         * 与 tb_rv_dispatch_prog / tb_rv_zip_prog 的用法一致。 */
+        .PS_HOLD_INIT (1'b0)
     ) u_board (
         .sys_clk   (clk),
         .btn_rst_n (rst_n),
         .uart_rx   (1'b1),              // 本测试不需要串口输
-    .uart_tx   (uart_tx),
-        .led       (led)
+        .uart_tx   (uart_tx),
+        .led       (led),
+        .irq_ps    (),
+        /* ---- 没有 AXI 主机（AXIL_EN=0 时这些口本来也被忽略）---- */
+        .axil_aclk     (clk),
+        .axil_aresetn  (rst_n),
+        .s_axil_awaddr (32'b0), .s_axil_awprot (3'b0), .s_axil_awvalid (1'b0),
+        .s_axil_wdata  (32'b0), .s_axil_wstrb  (4'b0), .s_axil_wvalid  (1'b0),
+        .s_axil_bready (1'b0),
+        .s_axil_araddr (32'b0), .s_axil_arprot (3'b0), .s_axil_arvalid (1'b0),
+        .s_axil_rready (1'b0),
+        /* ---- 记录仪 MMIO 扩展口：本台子不用（EXT_MMIO=0）---- */
+        .ext_we    (), .ext_idx (), .ext_wdata (),
+        .ext_rdata (32'b0),
+        /* ---- ★ 软核桥窗口：按"没有 rv_bridge"建模（hold=0，窗口全关）----
+         * 悬空会让 cpu_hold=z 把 CPU 按死在复位里（见上面的根因说明）。 */
+        .cpu_hold        (1'b0),
+        .irom_win_we     (1'b0),
+        .irom_win_addr   (32'b0),
+        .irom_win_wdata  (32'b0),
+        .irom_win_rd     (1'b0),
+        .irom_win_rdata  ()
     );
 
     /* --------------------------- UART 接收模型 -----------------------------

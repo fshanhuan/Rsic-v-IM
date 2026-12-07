@@ -1310,6 +1310,10 @@ static u32 g_host_rv_task_writes;
 static u32 g_host_rv_ack;
 static u32 g_host_zip_pending;
 static u32 g_host_task_runs;
+/* ★ v1.4.2（M.4a）：故障注入 —— 1 = 分派器"装死"（永远不写 ACK）。
+ * 这是 `quiet` 路径唯一的失败面：帧已经取完、正在发帧流时投任务字会超时。
+ * 判据必须证明"帧仍然完整发出、且 UART 上一个 ASCII 字节都没多"。 */
+static u32 g_host_rv_ack_dead;
 
 /* --- v3.11（J1）：假 DP 读口（idx16..20）+ 假"深包络软核"---------------------
  * 真硬件：软核写 idx16 = 一次记录区读，下一拍 idx17 给数据；本模型按同一形状建模：
@@ -1671,6 +1675,7 @@ static void host_rv_task_serve(u32 word)
     u32 k     = (word >> 24) & 0xFFU;
     u32 base  = ((epoch & RV_ACK_EPOCH_MASK) << RV_ACK_EPOCH_SHIFT) | task;
 
+    if (g_host_rv_ack_dead != 0U) { return; }      /* M.4a 故障注入：装死，ACK 一直不写 */
     if (host_zip_defer() == 0U) { return; }        /* 没装分派器：写下去也没人接 */
     if (task == RV_TASK_RVZ) {
         g_host_rv_ack = base | RV_ACK_BUSY;
@@ -4082,12 +4087,25 @@ static u8  g_rvz_mode;
  *       门控挡掉 ⇒ res_done 永远 0；
  *     · 只 post 不 arm：tap 根本不会录。
  * ★ 分派器还要一道 bit4（邮箱软核可达）：core_v13/v14 的寄存器在、够不着，
- *   那种位流下写 idx79 只会换来"等一个永不为真的 ACK"。 */
+ *   那种位流下写 idx79 只会换来"等一个永不为真的 ACK"。
+ * ★★ v1.4.2（J.1）：`0x46540001` **不是**"会压缩"的充分条件 ★★
+ *   内置 FEATX 镜像（145 字）也发布 `0x46540001`，但它没有 zip 体、永远不会发布
+ *   idx30 ⇒ 只认 featver 的话，`RVLOAD`（给 FEATX 用）之后**每一个 1024 点取帧**
+ *   都会 arm tap 再白等 `RVZ_SPIN`（≈200 ms/帧），最后 skip —— 就是 v1.2.0 那个病，
+ *   只是入口换成了 `RVLOAD` + `CAP`。
+ *   修法：模式 1 额外要求 **`idx59 RV_WORDS == RV_ZIP_IMG_WORDS(1280)`**（镜像自己
+ *   报的字数，`rv_zip.sv` 发布的那条）。builtin 是 145、deep 是 72、分派器是 1280
+ *   （但分派器走 featver `0x46540003` 的模式 2，不会撞进来）。
+ *   ⇒ 判据从"哪份程序在跑"升级成"**这份程序真的带着 zip 体**"。 */
+#define RV_ZIP_IMG_WORDS 1280U   /* = sim/gen_rv_zip.py 的镜像字数（RV_ZIP_WORDS 已不编进固件） */
+
 static u32 rv_img_zip_mode(void)
 {
     u32 feat = mmio_rd(IDX_FEATVER);
 
-    if (feat == RV_FEATVER_LOADED) { return 1U; }
+    if (feat == RV_FEATVER_LOADED) {
+        return (mmio_rd(IDX_RV_WORDS) == RV_ZIP_IMG_WORDS) ? 1U : 0U;
+    }
     if ((feat == RV_DISPATCH_FEATVER)
         && ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) != 0U)) { return 2U; }
     return 0U;
@@ -4127,6 +4145,23 @@ static void rvz_feat_forget(void)
     g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;
     g_rvz_mode = 0U;
 }
+
+#ifdef SCOPE_HOST_TEST
+/* ★ v1.4.2（J.1）：host 侧造一份"真 zip 镜像"的读数 —— `featver 0x46540001` **且**
+ * `idx59 RV_WORDS == 1280`（`rv_img_zip_mode()` 的模式 1 现在要两个条件）。
+ * 真板上这份镜像就是 `RVLOAD zip`（v1.4.1 已退役），而 host 的 W7 判据（端到端、
+ * badcrc/badcmp/badlen、5 组向量）仍然要能跑 ⇒ 由这里把两个寄存器摆成那份镜像的样子，
+ * 其余（tap / 结果区 / 发布）继续由 host_zip_freeze 的参考编码器服务。
+ * ★ 它自己清缓存：调用点不必再写 `rvz_feat_forget()`（写了也无害）。 */
+static void host_zip_image_on(void)
+{
+    g_host_rv_img      = 0U;                 /* featver 走"内置/载入"分支 */
+    g_host_irom_loaded = 1U;
+    g_mm[IDX_FEATVER]  = RV_FEATVER_LOADED;
+    g_mm[IDX_RV_WORDS] = RV_ZIP_IMG_WORDS;
+    rvz_feat_forget();
+}
+#endif /* SCOPE_HOST_TEST */
 
 /* 应答上一帧 + 解锁 tap：写 idx30 = 0（规格 §3.2 的第一步）。
  * ★ 必须在**取帧之前**：不 ack 则 res_done 还挂着 ⇒ 采样器按 §2.1 只置 tap_drop，
@@ -4314,6 +4349,11 @@ static u32 frame_grab(u32 want)
             g_rvz_words_n  = 0U;
             g_rvz_crc      = 0U;
             g_rvz_frac1000 = 0U;
+            /* ★ v1.4.2（J.1）：`rvzs` 也要归零。这条路上**从不读 idx32**（不 arm），
+             *   留着上一帧的读值就是"rvz=skip 却报着一个 tap 现场"的自相矛盾；
+             *   归零之后 `rvzs=00000000` 正好是"tap 一次都没武装"的签名（板上判据用它）。 */
+            g_rvz_st       = 0U;
+            g_rvz_drc      = 0U;
         } else if (g_rvz_state != (u8)RVZ_ST_NONE) {
             /* 这颗位流没有 W7（含"位流被换掉"这种 host 才有的情形）：
              * 尾字段必须回到 none/0/0/0，不能留着上一次的 skip/ok。 */
@@ -4321,6 +4361,8 @@ static u32 frame_grab(u32 want)
             g_rvz_words_n  = 0U;
             g_rvz_crc      = 0U;
             g_rvz_frac1000 = 0U;
+            g_rvz_st       = 0U;
+            g_rvz_drc      = 0U;
         }
     }
 #endif
@@ -12497,7 +12539,10 @@ int main(void)
         g_host_zip_badcrc = 0U;
         g_host_zip_badcmp = 0U;
         g_host_zip_badlen = 0U;
-        rvz_feat_forget();               /* 模拟"新位流上电后第一次读 idx33/idx55" */
+        /* ★ v1.4.2（J.1）：把"假的 IROM 里跑着 1280 字的 zip 镜像"摆出来
+         * （featver 0x46540001 + idx59=1280）。只摆 featver 是不够的 ——
+         * 内置 FEATX 镜像也发布 0x46540001，但它是 145 字、没有 zip 体。 */
+        host_zip_image_on();
         hsend("NS 1024");
         hsend("ENV 0");
         hsend("FMT 0");
@@ -12964,6 +13009,110 @@ int main(void)
             hsend("RVLOAD");             /* 还原内置载入镜像（featver 0x46540001） */
             g_host_rtl_caps = 0U;
             hsend("FMT 0");              /* 还原这一段开头的格式（文本） */
+        }
+
+        /* ---- (9) ★ v1.4.2（J.1）：`0x46540001` ≠ "会压缩" ----
+         * 内置 FEATX 镜像（145 字）也发布 0x46540001，但它没有 zip 体、永远不会发布
+         * idx30。老判据只看 featver ⇒ `RVLOAD`（给 FEATX 用）之后每个 1024 点取帧
+         * 都会 arm tap 再白等 RVZ_SPIN（≈200 ms/帧）才 skip —— v1.2.0 那个病的入口
+         * 换成了 `RVLOAD` + `CAP`。
+         * 三条判据各自可观测（顺序就是"越早越便宜"）：
+         *   ① STAT rvz=skip；② tap **一次都没武装**；③ rvzs 全 0（这条路上从不读 idx32）。 */
+        {
+            u32 arms_j;
+
+            hsend("RVLOAD");             /* 145 字，featver 0x46540001 */
+            bad += hcheck("J1 the builtin image really is 145 words",
+                          (g_last_rc == 0U) && (strstr(g_out, "words=145") != NULL));
+            arms_j = g_host_tap_arms;
+            host_fifo_fill(1024U);
+            hsend("CAP");
+            hsend("STAT");
+            bad += hcheck("J1 builtin image (145 words) is NOT a zip image: rvz=skip",
+                          strstr(g_out, " rvz=skip") != NULL);
+            bad += hcheck("J1 builtin image: the RVZ tap is NEVER armed (0 arms)",
+                          g_host_tap_arms == arms_j);
+            bad += hcheck("J1 builtin image: rvzs=00000000 (idx32 was never read)",
+                          strstr(g_out, " rvzs=00000000") != NULL);
+        }
+
+        /* ---- (10) ★ v1.4.2（M.4a）：分派器"装死" —— quiet 路径唯一的失败面 ----
+         * 帧已经取完、正在发帧流；此时投任务字、等 ACK 会超时（20 ms）。
+         * 三条判据：帧**仍完整发出**（2061 B，说明一个 ASCII 都没插进去）、
+         * rvz=skip、`rvzs` 的 bit31 置位（0x8000_0000|错误码，正常 idx32 值 bit31 恒 0）。 */
+        {
+            u32 nb;
+
+            g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                            | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+            hsend("RVLOAD dispatch");
+            g_host_rv_ack_dead = 1U;
+            hsend("FMT 1");
+            host_fifo_fill(1024U);
+            hsend("CAP");
+            nb = g_tx_bytes;
+            hsend("STAT");
+            bad += hcheck("M4a dead dispatcher: the frame still goes out intact (2061 B)",
+                          nb == (SCOPE_PKT_OVERHEAD + (SCOPE_NS_MAX * 2U)));
+            bad += hcheck("M4a dead dispatcher: rvz=skip (not ok / not badcmp)",
+                          strstr(g_out, " rvz=skip") != NULL);
+            bad += hcheck("M4a dead dispatcher: rvzs bit31 set (error code, not idx32)",
+                          strstr(g_out, " rvzs=8000") != NULL);
+            bad += hcheck("M4a dead dispatcher: no stale rvzn/rvzc left behind",
+                          (strstr(g_out, " rvzn=0 ") != NULL)
+                          && (strstr(g_out, " rvzc=00000000") != NULL));
+            g_host_rv_ack_dead = 0U;
+        }
+
+        /* ---- (11) ★ v1.4.2（M.4b/M.4c）：分派器下另外两个前置判据 ----
+         * M.4b：分派器 + **bit4=0**（core_v13/v14 的真实状态）⇒ `denv=none`
+         *       （FMT 6 会 501，所以这里报 dispatch 就是骗人）。
+         * M.4c：分派器 + bit4 + **没有冻结记录** ⇒ FMT 6 回 500（不是 503），且不发帧。 */
+        g_host_rtl_caps = (14U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                        | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT;   /* 没 bit4 */
+        hsend("STAT");
+        bad += hcheck("M4b dispatcher + bit4=0: STAT denv=none (FMT6 would 501)",
+                      strstr(g_out, " denv=none/") != NULL);
+        g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                        | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+        mmio_wr(IDX_DEEP_CTL, DEEP_CTL_ABORT);      /* 收掉任何冻结记录 */
+        {
+            u32 fr1 = g_frames;
+
+            hsend("FMT 6");
+            hsend("CAP");
+            bad += hcheck("M4c dispatcher + bit4 + no frozen record: FMT6 -> 500 hw_fail",
+                          (g_last_rc == (u32)ERR_HW)
+                          && (hout_has("no frozen record") != 0));
+            bad += hcheck("M4c ... and it sends no frame at all", g_frames == fr1);
+        }
+        g_host_rtl_caps = 0U;
+
+        /* ---- (12) ★ v1.4.2（M.5）：`STAT` 自描述一致性 ----
+         * `featver` 与 `denv` 是同一件事的两面（`deep_env_hdr()` 与 `rv_img_zip_mode()`
+         * 各判一半），三份镜像各钉一次：builtin→none / deep→img / dispatch+bit4→dispatch。
+         * 任何一处漂移都会让现场看到"featver 说能跑、denv 说没有"这种自相矛盾。 */
+        {
+            int okb, okd, okx;
+
+            hsend("RVLOAD");
+            hsend("STAT");
+            okb = (strstr(g_out, " featver=0x46540001") != NULL)
+               && (strstr(g_out, " denv=none/") != NULL);
+            hsend("RVLOAD deep");
+            hsend("STAT");
+            okd = (strstr(g_out, " featver=0x46540002") != NULL)
+               && (strstr(g_out, " denv=img/") != NULL);
+            g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                            | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+            hsend("RVLOAD dispatch");
+            hsend("STAT");
+            okx = (strstr(g_out, " featver=0x46540003") != NULL)
+               && (strstr(g_out, " denv=dispatch/") != NULL);
+            g_host_rtl_caps = 0U;
+            bad += hcheck("M5 STAT featver <-> denv agree for all three images",
+                          (okb != 0) && (okd != 0) && (okx != 0));
+            hsend("RVLOAD");             /* 还原内置镜像给后面的 housekeeping */
         }
     }
 #endif /* SCOPE_RVZIP_EN */

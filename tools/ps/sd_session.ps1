@@ -1,4 +1,4 @@
-# tools/ps/sd_session.ps1 -- one command for the whole SD validation session
+﻿# tools/ps/sd_session.ps1 -- one command for the whole SD validation session
 #
 # Why: when the card finally goes in, the sequence has order dependencies and each
 # step prints a big log. This script runs them in the right order, parses the

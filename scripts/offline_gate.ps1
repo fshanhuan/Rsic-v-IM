@@ -165,7 +165,14 @@ function Invoke-Sim {
         [string] $Vvp,
         [string] $IverilogSkip,
         [string] $VvpSkip,
-        [string[]] $Sources
+        [string[]] $Sources,
+        # v1.4.2: not every bench prints a `== RESULT: N pass / 0 fail ==` line.
+        # `tb_bus` ends with `[BUS-SMOKE-SELFCHECK] status=PASS` followed by iverilog's
+        # own `$finish called at ...` message, so the default RESULT probe finds
+        # nothing.  -Expect/-ExpectWhat let such a bench declare its own success
+        # marker (matched against the WHOLE output, like Invoke-Check does).
+        [string] $Expect = '',
+        [string] $ExpectWhat = ''
     )
     if (-not $Iverilog) {
         Add-Skip -Name $Name -Reason $IverilogSkip
@@ -194,6 +201,21 @@ function Invoke-Sim {
         Add-Fail -Name $Name -Rc ([string]$runRc) -Last ('run: ' + $runLast)
         return
     }
+
+    # --- v1.4.2: a bench may declare its own success marker -------------------
+    if ($Expect) {
+        $joined = ($ran | ForEach-Object { [string]$_ }) -join "`n"
+        if ($joined -notmatch $Expect) {
+            Add-Fail -Name $Name -Rc '0' `
+                -Last ('expected ' + $ExpectWhat + '; last output: ' + $runLast)
+            return
+        }
+        $hit = @($ran | ForEach-Object { [string]$_ } |
+                 Where-Object { $_ -match $Expect } | Select-Object -Last 1)
+        Add-Pass -Name $Name -Last ([string]$hit[0])
+        return
+    }
+
     $result = @($ran | ForEach-Object { [string]$_ } |
                 Where-Object { $_ -match 'RESULT:' } | Select-Object -Last 1)
     if ($result.Count -eq 0) {
@@ -285,6 +307,32 @@ Invoke-Check -Name 'verify_deep_trig --selftest' -Exe $python.Path -SkipReason $
 Invoke-Check -Name 'verify_rvz --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('tools\verify_rvz.py', '--selftest') `
     -Expect '== SELFTEST: PASS' -ExpectWhat 'a real RVZ frame / a flipped bit / a raw frame'
+
+# --- 2026-12-07: the .ps1 files themselves (encoding + parse) ------------------
+# Two encoding accidents in ONE day (2026-12-07), both invisible until runtime:
+#   * board_regress.ps1 lost its UTF-8 BOM during an edit => `powershell -File`
+#     reported "Try statement is missing its Catch or Finally block" on a file
+#     that HAS a catch (PS 5.1 read the file as ANSI);
+#   * build_fw.ps1 never had a BOM and contains Chinese => an ANSI-read byte pair
+#     ate a newline, the next line merged into a comment, `$BitTag` defaulted to
+#     empty, the build "succeeded" and the firmware printed `bit=` (blank).
+# check_ps1.py requires BOM-when-Chinese AND a real PowerShell PSParser pass for
+# every .ps1 under the repo root / scripts\ / tools\.  Note it also parses THIS
+# file: if an editor eats offline_gate.ps1's own BOM, this item goes red on the
+# next gate run instead of at `powershell -File` time.
+Invoke-Check -Name 'check_ps1' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\check_ps1.py') `
+    -Expect '== check_ps1: PASS' -ExpectWhat 'BOM + PowerShell parse for every .ps1'
+
+# --- v1.4.2 (K.1): the ETS period estimator itself ------------------------------
+# `analyze_ets_period.py` re-implements the firmware's `period_bins` / `rms` / `zero`
+# arithmetic from the captured `FMT 5` frames.  It is what finally settled the
+# "512 vs 341" question (answer: the inputs differ, the estimator has ONE answer --
+# see docs/分析_period_bins_双稳.md).  Its self-test pins the three formulas against
+# hand-computed expectations, so a silent drift in either side shows up here.
+Invoke-Check -Name 'analyze_ets_period --selftest' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\analyze_ets_period.py', '--selftest') `
+    -Expect '自测全绿' -ExpectWhat 'period_bins / rms / zero match the firmware formulas (9 cases)'
 
 Invoke-Check -Name 'verify_bode --selftest' -Exe $python.Path -SkipReason $pythonSkip `
     -Arguments @('tools\verify_bode.py', '--selftest') `
@@ -645,6 +693,23 @@ Invoke-Sim -Name 'tb_rv_dispatch_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
     -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
     -Sources $dispatchSources
 
+# --- v1.4.2 (K.2): the bus smoke test, now that it is actually green -----------
+# `tb_bus` sat red for weeks OUTSIDE the gate (4 failures).  Root cause: the bench
+# never got the `cpu_hold` / `irom_win_{we,addr,wdata,rd}` ports that commit
+# 2c306f1 added to board_top, so `cpu_rst_eff` became x and the CPU never retired
+# a single instruction (pc=0, mcycle=300088).  Fixed in v1.4.2 (judgments
+# untouched), and it is cheap (8,200 cycles) *and* the only end-to-end
+# "CPU -> bus -> LED / DRAM / IROM window / UART" check we have.  A fixed bench
+# that nobody runs rots again -- that is exactly how it got here, so it enters the
+# gate (see docs\门禁清单.md).
+$busSources = @($dispatchSources)
+$busSources[2] = 'sim\tb_bus.sv'
+Invoke-Sim -Name 'tb_bus' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+    -Sources $busSources `
+    -Expect '\[BUS-SMOKE-SELFCHECK\] status=PASS' `
+    -ExpectWhat 'the 4 bus smoke judgments (LED / DRAM / IROM window / UART)'
+
 # --- the trap that has now cost two bitstreams -------------------------------
 # `input logic` inside a file that declares `default_nettype none` is legal for
 # iverilog and 35 x [Synth 8-6735] for Vivado, so it passes this very gate and
@@ -825,6 +890,17 @@ if (-not $python.Path) {
         Add-Fail -Name 'gen_drift' -Rc '1' -Last $last
     }
 }
+
+# --- v1.4.2 (M.8): the documented counts must match the real ones --------------
+# The gate count has drifted four times (35 -> 37 -> 41 -> 42 -> 43 -> 46), always
+# "the tools grew, the docs did not", and the numbers live in four places
+# (README.md, docs\README.md, docs\门禁清单.md, the newest docs\交接_*.md).
+# This check is **self-inclusive**: $script:total+1 is what the summary line below
+# will print, so the docs have to say that exact number.
+$docGate = $script:total + 1
+Invoke-Check -Name 'check_doc_counts' -Exe $python.Path -SkipReason $pythonSkip `
+    -Arguments @('tools\check_doc_counts.py', '--gate', [string]$docGate) `
+    -Expect 'check_doc_counts: PASS' -ExpectWhat 'docs agree with the real gate count'
 
 # --- cleanup -----------------------------------------------------------------
 foreach ($tempFile in $script:tempFiles) {
