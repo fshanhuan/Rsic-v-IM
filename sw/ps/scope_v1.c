@@ -3954,20 +3954,18 @@ enum {
 
 static u8  g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;   /* 1 B  上 enum 的三态 + UNKNOWN */
 
-/* ★ v1.4.0（B1）：**哪份镜像能压 RVZ** —— 两个答案，不只是一个。
- *   `0x46540001`（内置常规镜像）= 老答案；
- *   `0x46540003`（常驻分派器）**也**能：它的任务 0x0001 就是原来那个 zip 体，
- *   一模一样（`tb_rv_dispatch_prog` 里 RVZ 输出与参考逐位相同）。
- * ★ 为什么要单独一个函数而不是就地比较：同一个"能不能压"的判断在**三处**用到
- *   （`rvz_feature()` 的三态、`STAT rvz=` 的回显、FEATX 的判据行），
- *   写三遍必然有一处忘了加 0x46540003 —— 那种漏法是静默的（rvz 一律 skip，
- *   看起来像"镜像没载"，实际是判据写死了旧值）。
- * ★ 注意 `0x46540002`（深包络专用镜像）**不能**：它是老路径的单功能镜像。 */
+/* ★ v1.4.0（B1）：**哪份镜像能压 RVZ** —— 目前仍然只有内置常规镜像。
+ * ★ 为什么**不**把常驻分派器（0x46540003）也算进来（第一版我这么写了，是错的）：
+ *   分派器里确实有 zip 体，但它的入口是"收到 task 0x0001"，而固件的 `rvz_fetch()`
+ *   今天**不会**发这个任务字（它还是"arm tap → 等 res_done"那条路）。
+ *   如果把分派器算成"能压"，`rvz_feature()` 会返回 READY ⇒ 每帧 arm tap 起来白等
+ *   `RVZ_SPIN`（≈222 ms/帧），最后还是 skip —— 那正是 v1.2.0 那个"看着像死机"的病。
+ *   所以这里维持 NOIMG（立即 skip，不白等），把"RVZ 走任务字"留给下一轮：
+ *   顺序必须是 **先写 idx32 arm tap，再写 idx79 = task 1**（zip 体一进来就消费
+ *   tap_ready，而 `rv_zip.sv:292` 的 idx30 发布被 `tap_busy` 门控）。 */
 static u32 rv_img_can_zip(void)
 {
-    u32 f = mmio_rd(IDX_FEATVER);
-
-    return ((f == RV_FEATVER_LOADED) || (f == RV_DISPATCH_FEATVER)) ? 1U : 0U;
+    return (mmio_rd(IDX_FEATVER) == RV_FEATVER_LOADED) ? 1U : 0U;
 }
 
 /* 判"这一帧能不能走 W7"。读一次 idx33（+ 必要时一次 idx55），结果缓存。

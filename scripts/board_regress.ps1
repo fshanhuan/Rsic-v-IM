@@ -494,7 +494,7 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
     Say '[G] 常驻分派器（RVLOAD dispatch 一次 => 三轮 FMT 4/6，plseq 必须单调涨）' 'Cyan'
     try {
         $c = Invoke-Capture -Tag 'rv-dispatch' -CapSec 70 `
-            -Cmds ('AWG 1 200 128 sq,LVL 2048,RVLOAD dispatch,PRE 2,STAT,' +
+            -Cmds ('AWG 200 200 128 tri,RVLOAD dispatch,PRE 2,STAT,' +
                    'FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT')
         $text = Get-CapText $c.Txt
 
@@ -528,7 +528,7 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
             Fail 'G.3 三轮 DEEP_ENV' ("实际 $(($envl.Count)) 条: " + (($envl | ForEach-Object { $_.Value }) -join ' | '))
         }
 
-        $vio = & $py 'tools\verify_deep_env.py' $c.Bin --expect-n 3072 2>&1
+        $vio = & $py 'tools\verify_deep_env.py' $c.Bin --expect-n 3072 --last 2>&1
         if ($LASTEXITCODE -eq 0 -and ($vio -join "`n") -match '1024/1024') {
             Pass 'G.4 三轮切换之后结果仍逐桶正确（1024/1024）' 'verify_deep_env'
         } else {

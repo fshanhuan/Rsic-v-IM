@@ -67,6 +67,8 @@ def main(argv=None):
     ap.add_argument("--buckets", type=int, default=1024)
     ap.add_argument("--expect-n", type=int, default=0,
                     help="记录区点数；0 = 由 FMT 4 帧的总点数推")
+    ap.add_argument("--last", action="store_true",
+                    help="抓包里有多轮（例如三轮切换各一次 FMT 4/6）时，只取**最后一轮**")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
 
@@ -96,8 +98,14 @@ def main(argv=None):
         pts.extend(f.get("values", []))
     n = a.expect_n or len(pts)
     if a.expect_n and a.expect_n != len(pts):
-        print("FAIL: FMT 4 一共吐了 %d 点，和 --expect-n %d 不符" % (len(pts), a.expect_n))
-        return 1
+        # ★ v1.4.0：`board_regress` 段 G 一份抓包里跑三轮 `FMT 4`+`FMT 6`（换功能），
+        #   这时总点数是 3×n。`--last` 只取最后一轮 —— 默认行为**不变**（老的单轮抓包
+        #   仍然走下面这条"点数不符 ⇒ FAIL"的路，不会静默切到最后一轮）。
+        if a.last and len(pts) >= a.expect_n and (len(pts) % a.expect_n) == 0:
+            pts = pts[-a.expect_n:]
+        else:
+            print("FAIL: FMT 4 一共吐了 %d 点，和 --expect-n %d 不符" % (len(pts), a.expect_n))
+            return 1
 
     pairs = []
     for off, f in env:
@@ -106,6 +114,8 @@ def main(argv=None):
             print("FAIL: 包络帧长度 %d 不是偶数（不是 MIN/MAX 交错？）" % len(v))
             return 1
         pairs.extend((v[i], v[i + 1]) for i in range(0, len(v), 2))
+    if a.last and a.buckets and len(pairs) > a.buckets:
+        pairs = pairs[-a.buckets:]        # 同上：只取最后一轮
 
     buckets = a.buckets
     print("记录点数 n=%d，桶数=%d => G=%s" % (n, buckets, (n / float(buckets)) if buckets else "?"))
