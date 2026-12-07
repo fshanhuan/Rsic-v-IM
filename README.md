@@ -1,4 +1,4 @@
-# EES331 示波器 / 记录仪（v1.3.2）
+# EES331 示波器 / 记录仪（v1.4.0）
 
 Zynq-7020（xc7z020）上的开源示波器/记录仪：**PC 伴随式台架仪器**。
 板上只负责采集、触发、计算；PC 负责显示、导出、历史。启动方式是
@@ -82,7 +82,7 @@ powershell -NoProfile -File scripts\offline_gate.ps1
 ```
 
 > 上板回归一条命令：`powershell -NoProfile -File scripts\board_regress.ps1` —— 刷板 +
-> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式**共 **18 条判据**（`PASS (18 checks)`）。
+> **A 整环包络 / B PL 自主扫频 / C ETS 回归 / D 深存储真触发 / E BODE 跨模式 / G 常驻分派器**共 **22 条判据**（`PASS (22 checks)`；`-Only F` 另加整环真触发 3 条）。
 > 需要板子与串口，位流/ELF 由脚本自己烧；**不进离线门禁**，理由见
 > [`docs/上板记录_v1.md`](docs/上板记录_v1.md) §22.6。
 
@@ -128,7 +128,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 | `sim/` `msim/` `wave/` | testbench、ModelSim 运行目录、黄金波形 | Apache-2.0 |
 | `tools/` | PC 侧工具：`scope_serial.py`（串口客户端）、`board_flash.py`（下载）等 | MIT |
 | `diag/` | 诊断与验收：`accept.py`（22 项判据）、`reset_state.py`、`chk_timing.py` | MIT |
-| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + 18 条判据）、`offline_gate.ps1`（离线门禁 41 项） | MIT |
+| `scripts/` | 运维脚本：`dev_env.ps1`（环境体检）、`backup.ps1`（异地备份）、`board_regress.ps1`（上板回归：刷板 + 22 条判据）、`offline_gate.ps1`（离线门禁 42 项） | MIT |
 | `docs/` | 寄存器表、协议、决策记录；**先看 [`docs/README.md`](docs/README.md)（文档索引）与 [`docs/QUICKSTART.md`](docs/QUICKSTART.md)（三条命令）**；`docs/_legacy_11-22/` 是上一版文档（**只读**）。提频/降延迟/ETS 的方案见 [`docs/计划_提频与降延迟_v2.md`](docs/计划_提频与降延迟_v2.md)（v1 是保守版，`计划_提频与降延迟_v1.md` 里的分频算术仍有效） | CC BY 4.0 |
 | `syn/` `teach/` | 综合/教学材料 | Apache-2.0 |
 | `artifacts/` | 构建产物（位流等），**不入库** | — |
@@ -247,7 +247,7 @@ v1.2.0 = v1.1.0 + J2 阶段 A；v1.1.0 = v1.0.0 + J1）：
 - **v1.3.1 只改了固件（位流一个字节没变）**：`BODE auto` 取完表补 `awg_off()`（`idx22.en=0` +
   `idx51=0`，只摘 DDS、不重装 `dac_d`），与 ARM 路径 `BODE <n>` 的收尾一致 —— 以前扫完 DDS
   仍以 arm 时写下的 sine/100 Hz 驱动 DAC，板上"扫完还有波形"容易被当成上次 `AWG` 没关；
-  另外新增 `scripts\board_regress.ps1`：一条命令刷板 + **18 条判据**
+  另外新增 `scripts\board_regress.ps1`：一条命令刷板 + **22 条判据**
 - 固件 **v1.3.1 / 21 条命令 = 契约上限**（含 `CH`/`MEAS`/`FFT`/`BODE`/`RVLOAD`/`FEATX`；J1 的 `FMT 6`、
   `BODE` 的点数与 `auto` 子模式都只是参数值，不占命令），**`fw=1.3.1 bit=core_v12 xdc=v1`**
   （ELF sha256 `DA3E60DDD6FFB622C7BD2ADD48AE2D0E04FC4C96E3A99F444EE857F59C1B8026`），
@@ -281,7 +281,7 @@ v1.2.0 = v1.1.0 + J2 阶段 A；v1.1.0 = v1.0.0 + J1）：
   与 `MEAS vpp` 同量纲；**没有相位**（第 2 行只有 `a=`，`re=/im=` 仍走 ARM 路径）。
   `ndone` 8 位在 n=256 时饱和到 255：`STAT bauto=2/255/256` 是正常完成，
   **判完成看 `done` + `BODE_N`，不看 `ndone==n`**；与取帧抢 FIFO 时置 `pop_err` 收工
-- 门禁 `scripts\offline_gate.ps1` **41 项**（v1.3.2 加了 `tb_deep_trigopen`、`tb_rv_task`
+- 门禁 `scripts\offline_gate.ps1` **42 项**（v1.3.2 加了 `tb_deep_trigopen`、`tb_rv_task`
   与两个判据自检；此前是 `tb_rv_deep_prog` 112 pass、`tb_bode_eng` 13 pass）、
   `diag/test_raw_replay.py` 32 项、
   `tools/gui_smoke.py` **106** 项、`tools/scope_serial.py --selftest` **39** 项、

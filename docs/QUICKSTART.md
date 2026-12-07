@@ -76,7 +76,7 @@ python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 J
 
 ```powershell
 powershell -NoProfile -File scripts\offline_gate.ps1
-#   期望最后：41 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
+#   期望最后：42 项 PASS（缺 iverilog/ARM gcc 的项标 SKIP；SKIP 不算 PASS）
 ```
 
 单件自测（都无 Qt、无硬件依赖）：
