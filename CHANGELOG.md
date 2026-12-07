@@ -94,7 +94,7 @@
   WNS 1.388 / WHS 0.020、DRC 73 全 Warning 0 Error。
 - 固件 **`fw=1.4.1 bit=core_v15 xdc=v1`**：ELF sha256
   `2A04D56F0C59EFA0D67847DFB03FE9E13C18862F2AAA3282E969B103EC8A7472`
-  （text 55,824 / data 76 / bss 46,496）。
+  （text 55,840 / data 76 / bss 46,480）。
 - host 自测 **472 ok / 0 fail**（v1.4.0 是 457；+15 条新的 B1/B2/A2/A3/C1 判据）。
 - 离线门禁 **43 项**（16 套 TB；本版新增 `verify_rvz --selftest`，TB 未增删）；上板默认 **24 条**（A5+B4+C3+D5+E1+G6）、
   `-Only F` +3。
