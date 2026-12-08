@@ -3,12 +3,16 @@
 # scripts/offline_gate.ps1  --  one offline regression gate for the whole repo.
 #
 #   usage:  powershell -NoProfile -File scripts\offline_gate.ps1
+#           powershell -NoProfile -File scripts\offline_gate.ps1 -SkipSlow
+#             `-SkipSlow` 跳过 `tb_rv_deep_prog`（本机 ~8.5 min / 全套 ~12 min 的大头），
+#             只给"改一行看一眼"的迭代用：它记成 **SKIP（不算 PASS）**，
+#             发版前必须跑不带该开关的完整 47 项。
 #
 # What it checks (nothing here needs the board):
 #   * the python self-tests and the offline accept.py transports;
 #   * one dry jtag_cmd invocation (prints the mailbox sequence, touches nothing);
 #   * iverilog lint of board/rec_mmio.sv;
-#   * compile + run of the sixteen testbenches;
+#   * compile + run of the seventeen testbenches;
 #   * a syntax-only compile of the ARM firmware (ARM_GCC);
 #   * the committed generated files (prog.hex, sw/ps/rv_prog.h,
 #     sw/ps/rv_zip_prog.h, sw/ps/rv_deep_prog.h, sw/ps/rv_dispatch_prog.h,
@@ -38,6 +42,13 @@
 # Pure ASCII on purpose: Windows PowerShell 5.1 parses .ps1 files as ANSI, so a
 # non-ASCII byte in here would break parsing on a non-UTF-8 code page.
 # =============================================================================
+
+param(
+    # v1.4.3：跳过最慢的一套台子（`tb_rv_deep_prog`，本机 ≈8.5 min —— 全套 ≈12 min 的
+    # 大头）。**只给迭代用**：它会被记成 SKIP（SKIP 不算 PASS），门禁的计数照实打印，
+    # 所以发版前必须跑不带 `-SkipSlow` 的完整 47 项（见 docs\发版检查单.md）。
+    [switch] $SkipSlow
+)
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -635,9 +646,16 @@ $deepProgSources = @('-I', 'rtl', 'sim\tb_rv_deep_prog.sv',
     'board\dac0832.sv', 'board\xadc_sampler.sv', 'board\boot_loader.sv')
 $deepProgSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
                       ForEach-Object { $_.FullName })
-Invoke-Sim -Name 'tb_rv_deep_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
-    -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
-    -Sources $deepProgSources
+if ($SkipSlow) {
+    # v1.4.3：只给"改一行看一眼"的迭代用。SKIP **不算 PASS**，门禁照实打印，
+    # 所以发版前必须跑不带 -SkipSlow 的完整 47 项（见 docs\发版检查单.md）。
+    Add-Skip -Name 'tb_rv_deep_prog' -Reason ('-SkipSlow (iteration only; ' +
+        'run the full gate before release -- this TB is ~8.5 min of the ~12 min)')
+} else {
+    Invoke-Sim -Name 'tb_rv_deep_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
+        -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
+        -Sources $deepProgSources
+}
 
 # --- J2: the PL sweep engine (idx72..78) ---------------------------------------
 # Arm once, walk N geometric points, fill a 256x16 table; the firmware only packs

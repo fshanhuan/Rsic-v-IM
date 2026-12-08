@@ -78,9 +78,12 @@ jobs:
     # 20 分钟是历史值，2026-12-07 起**不再"由 choco 装 Icarus 主导"**：
     # 末尾那个 `gate: scripts/offline_gate.ps1` 本机实测就要 ~12 分钟
     # （其中 tb_rv_deep_prog 约 8.5 分钟），加上 tb_rv_dispatch_prog 85 s，
-    # 2 核 runner 上很可能压线。若这里开始超时，要么把 20 调大，要么去掉
-    # 末尾那步 gate（显式步骤已经覆盖了主线）。
-    timeout-minutes: 20
+    # 2 核 runner 上很可能压线。
+    # ★ v1.4.3：压线的处理是**把上限调大**（20 → 40），不是砍那一步 ——
+    #   砍掉就等于"CI 不再跑完整门禁"，而完整门禁正是这些判据的家。
+    #   真要提速，先做门禁减重（`offline_gate.ps1 -SkipSlow` 是给**本地迭代**用的，
+    #   CI 必须跑完整 47 项），别直接删步骤。
+    timeout-minutes: 40
 
     steps:
       - name: Checkout

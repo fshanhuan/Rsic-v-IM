@@ -1742,6 +1742,10 @@ static u32   g_host_ets_run;           /* 1 = 正在 ETS 扫描（波形随相�
 static u32   g_host_ets_wr;            /* idx71 的写次数（判据：探针 + 256 步 + 还原） */
 static u32   g_host_ets_seen_cnt;      /* 见过的相位步个数（判据：必须 256） */
 static u8    g_host_ets_seen[SCOPE_ETS_PHASES];
+/* ★ v1.4.3：故障注入 —— 1 = 让 `step`（写进 idx71 的那个量）与假硬件**实际**重建出来的
+ * 视图不一致。假硬件的视图恒为 1024 bins/周期，所以 step 取 2^21 ⇒ pb_exp=2048 ⇒
+ * 自洽性闸门必须报 `period_bins=0 pb_bad=1`。这是那条新分支唯一的负判据。 */
+static u32   g_host_ets_step_bad;
 
 /* w 的定点余弦：t256 是"1/256 采样间隔"为单位的时刻；周期 = 4×256 刻度。
  * 值域 2048 ± 1900（12 位码，两端各留 148）⇒ 中点 2048。
@@ -4762,6 +4766,10 @@ static u32 ets_step_for_awg(void)
 {
     u32 inc = ets_eff_inc();
 
+#ifdef SCOPE_HOST_TEST
+    /* v1.4.3 故障注入：见 g_host_ets_step_bad 的注释（自洽性闸门的负判据）。 */
+    if (g_host_ets_step_bad != 0U) { return 4194304U / 2U; }
+#endif
     if (inc == 0U) { return (u32)SCOPE_ETS_STEP; }
     return (u32)((((u64)inc) + 128ULL) / 256ULL);   /* 四舍五入；u64 不能省 */
 }
@@ -6958,6 +6966,8 @@ static int ets_capture(void)
 {
     u32 k, i, n, phases, t0, rms, zc, period_bins, mn, mx, mid, ok, step, delta;
     u32 inc, idx0, idxk, dN, drop, align_p;
+    u32 exp_bins = 0U;          /* v1.4.3：命令值推出的"期望 bin 数"（0 = 不可算） */
+    u32 pb_bad   = 0U;          /* v1.4.3：1 = 视图与命令不符（period_bins 已置 0） */
     u64 sum2;
     u8  flags = (u8)SCOPE_FLAG_ETS;
 
@@ -7096,6 +7106,36 @@ static int ets_capture(void)
     rms         = isqrt_u64(sum2 / (u64)(SCOPE_ETS_BINS - 1U));
     period_bins = (zc >= 2U) ? ((2U * SCOPE_ETS_BINS + (zc / 2U)) / zc) : 0U;
 
+    /* ---- 3b. ★ v1.4.3：视图与"命令的相位斜坡"自洽吗？不自洽就报 0 -------------
+     * 为什么需要这道闸门（2026-12-08 定案，见 docs/分析_period_bins_双稳.md）：
+     *   这 1024 个 bin 该怎么排，**完全由我们写进 idx71 的 step 决定**：一个采样
+     *   间隔 = 256 个相位步，一个信号周期 = 2^32/inc 个采样 ⇒
+     *       **期望 bin 数 = 2^32 / step**（step = inc/256 ⇒ 也就是 256×周期采样数）
+     *   step=4194304(=2^22) ⇒ 1024，与 29107 Hz / 116.4 kSa/s 的 4 样点/周期一致。
+     * 现场事实：有些抓包里 step 与所有数字账目都和好抓包**逐位相同**，重建出来却是
+     *   **2 个 / 3 个周期**（zero=4 / 6，period_bins=512 / 341）。这不是估算器的
+     *   双稳（那已被排除：同一份 1024 点用同一公式只有一个解），而是"每个相位步
+     *   真正挪了多少"与命令值不符 —— 视图本身被压缩了 2×/3×。
+     * ⇒ 读数不可信时必须**明确报 0**（既有语义就是"数不出一个完整周期"，这里扩展成
+     *   "数出来的不可信"），并另给 `pb_exp=`（期望值）与 `pb_bad=1` 让人一眼看出
+     *   是"没信号"还是"重建坏了"。装糊涂报 341 才是最坏的选项。
+     * ★ 只在 awg=1 时判：DDS 拥有 DAC ⇒ 频率是我们写的，期望值才成立。
+     *   awg=0 是外部信号，期望周期未知 ⇒ 保持旧行为（原样报测量值、pb_exp=0）。
+     * ★ 5% 容差：step 是 inc/256 的整数商，2^32/step 与真实周期差 ≤1 bin
+     *   （4194340 ⇒ 1023.9999），不该因此判 0。 */
+    if ((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) && (step != 0U)) {
+        exp_bins = (u32)(4294967296ULL / (u64)step);
+        if ((exp_bins != 0U) && (period_bins != 0U)) {
+            u32 diff = (period_bins > exp_bins) ? (period_bins - exp_bins)
+                                                : (exp_bins - period_bins);
+
+            if ((diff * 20U) > exp_bins) {          /* 差 > 5% ⇒ 视图与命令不符 */
+                period_bins = 0U;
+                pb_bad      = 1U;
+            }
+        }
+    }
+
     /* ---- 4. 发帧：FMT 2 的 12 bit 打包（1536 B）+ flags.bit5(ETS) ---- */
     if ((mmio_rd(IDX_ADC_ST) & ADC_ST_OVF) != 0U) { flags |= SCOPE_FLAG_OVF; }
     g_fmt_eff = SCOPE_FMT_ETS;
@@ -7148,6 +7188,14 @@ static int ets_capture(void)
      *   <1024 ⇒ 帧起点相隔 1024±j，ETS 的 bin 映射必错（fifo_drain 空转超时）。 */
     uart_puts(" nlast=");
     uart_put_u32(n);
+    /* ★ v1.4.3（只追加，位置固定在最后两个字段）：
+     *   pb_exp= 2^32/step 推出的**期望** bin 数（awg=0 时是 0 = 不可算）；
+     *   pb_bad=1 表示 period_bins 已被自洽性闸门置 0 —— 视图与命令的相位斜坡不符
+     *           （4096 现象），不是"没信号"：`zero` 仍然 > 0，只是那个读数不可信。 */
+    uart_puts(" pb_exp=");
+    uart_put_u32(exp_bins);
+    uart_puts(" pb_bad=");
+    uart_put_u32(pb_bad);
     uart_nl();
     return 0;
 }
@@ -13685,7 +13733,7 @@ int main(void)
          * ★ A20（v1.0.0）：再 192→**256**（收尾行又追加了几个诊断字段，
          *   留足余量）。"payload 之后只有短短一行"这条语义不变
          *   （256 远小于一帧 1549 B），host 判据的尾部上界同步用 256。 */
-        char ets[256];
+        char ets[384];
         u8  f5 = 0U;
 
         hsend("TRG 0");
@@ -13743,6 +13791,47 @@ int main(void)
         bad += hcheck("W5A trailer fields: period_bins=1024 zero=2 (one whole period)",
                       (hfield_in(ets, " period_bins=", &per) == 0) && (per == 1024U)
                       && (hfield_in(ets, " zero=", &zero) == 0) && (zero == 2U));
+        /* ★ v1.4.3：自洽性闸门的**正判据** —— 这一帧的 step 与视图一致，所以
+         * period_bins 保持 1024、pb_bad=0、pb_exp 落在期望值附近。
+         * ★ pb_exp 不是恒 1024：host 的 inc 是 2^30+0x60d37d（fine 档），
+         *   step = round(inc/256) = 4219091 ⇒ 2^32/step = 1018（整数商）。
+         *   真板 coarse 那档 step=4194304 ⇒ 正好 1024。所以这里判"5% 内 + 没被判坏"，
+         *   而不是钉死 1024 —— 钉死会让判据依赖仿真夹具的具体 inc。 */
+        {
+            u32 e1 = 0U, b1 = 0U, p1 = 1U;
+            int d1;
+
+            d1 = hfield_in(ets, " pb_exp=", &e1);
+            okpay = ((d1 == 0) && (e1 != 0U)
+                  && (e1 > 1024U || (1024U - e1) * 20U <= 1024U)
+                  && (e1 <= 1024U || (e1 - 1024U) * 20U <= 1024U)
+                  && (hfield_in(ets, " pb_bad=", &b1) == 0) && (b1 == 0U)
+                  && (hfield_in(ets, " period_bins=", &p1) == 0) && (p1 == 1024U)) ? okpay : 0U;
+        }
+        bad += hcheck("V1.4.3 trailer: pb_exp within 5% of 1024, pb_bad=0 (view agrees)",
+                      okpay != 0U);
+        /* ★ v1.4.3：自洽性闸门的**负判据** —— 让 step 与视图不符（2^21 ⇒ 期望 2048，
+         * 而假硬件的视图仍是 1024 bins/周期）：必须报 period_bins=0 + pb_bad=1，
+         * 且 pb_exp 如实给 2048。没有这一条，那条新分支就是"只写过没验过"。 */
+        g_host_ets_step_bad = 1U;
+        host_fifo_fill(1024U);
+        hsend("CAP");
+        {
+            char ets2[512];
+
+            if (hline_after("# ETS phases=", ets2, (u32)sizeof ets2) != 0) {
+                u32 e2 = 0U, b2 = 0U, p2 = 1U;
+
+                okpay = ((hfield_in(ets2, " period_bins=", &p2) == 0) && (p2 == 0U)
+                      && (hfield_in(ets2, " pb_exp=", &e2) == 0) && (e2 == 2048U)
+                      && (hfield_in(ets2, " pb_bad=", &b2) == 0) && (b2 == 1U)) ? okpay : 0U;
+            } else {
+                okpay = 0U;
+            }
+        }
+        bad += hcheck("V1.4.3 inconsistent ramp -> period_bins=0 pb_exp=2048 pb_bad=1",
+                      okpay != 0U);
+        g_host_ets_step_bad = 0U;
         /* ★ v3.9：帧起点补偿量从"假设 1024"改成"用 ADC_CNT 量出来"。
          * 假硬件**不丢样本** ⇒ (idxk − idx0) = 1024k ⇒
          *   off_k = k·step − 1024k·inc = k·(step − 1024·inc) = k·delta

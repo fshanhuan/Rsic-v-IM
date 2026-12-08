@@ -300,15 +300,37 @@ if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
         #     见 `docs/分析_period_bins_双稳.md`（工具 `tools/analyze_ets_period.py`）。
         #   所以 period_bins 进**判据带**（512/1024 二者之一）并原样回显，
         #   不再拿它当 FAIL 条件 —— 但也不假装它一定是 1024。
+        #   ★ v1.4.3：**不再靠"带"来兜**。固件现在自己判"视图与命令的相位斜坡一致吗"
+        #     （`pb_exp = 2^32/step`；差 > 5% ⇒ `period_bins=0 pb_bad=1`）。
+        #     所以这一节可以**真判**了：
+        #       ① `pb_exp=1024`（命令值本身对：step=2^22、4 样点/周期）；
+        #       ② `period_bins ∈ {1024, 0}`（要么数对一个整周期，要么**明确**说不可信）；
+        #       ③ `period_bins=0` ⇔ `pb_bad=1`（0 的原因必须是"重建坏了"，不是"没信号"——
+        #          没信号那条路上 `zero<2`，而这里 `zero` 恒为 2/4/6）。
+        #     以前这一节只判 p/step/delta、period_bins 进"带"并回显 —— 那是在**绕过**
+        #     一个未知；现在是拿固件新增的自洽性闸门判它。
         $etsOk = $ets -and ($ets -match 'p=4') -and ($ets -match 'step=4194304') `
                  -and ($ets -match 'delta=4194304')
-        if ($etsOk -and ($ets -match 'period_bins=1024')) {
-            Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000 / 一屏一个周期'
-        } elseif ($etsOk -and ($ets -match 'period_bins=512')) {
-            Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000（形状 512 = 已知输入敏感）' `
-                 'period_bins=512'
+        $mPbExp = [regex]::Match($ets, 'pb_exp=(\d+)')
+        $mPbBad = [regex]::Match($ets, 'pb_bad=(\d+)')
+        $mPb    = [regex]::Match($ets, 'period_bins=(\d+)')
+        $mZero  = [regex]::Match($ets, 'zero=(\d+)')
+        if ($etsOk -and $mPbExp.Success -and $mPb.Success -and $mPbBad.Success) {
+            $pbExp = [int]$mPbExp.Groups[1].Value
+            $pbBad = [int]$mPbBad.Groups[1].Value
+            $pbVal = [int]$mPb.Groups[1].Value
+            $zeroN = if ($mZero.Success) { [int]$mZero.Groups[1].Value } else { -1 }
+            $pbInBand = ($pbVal -eq 1024) -or ($pbVal -eq 0)
+            $pbWhyOk  = ($pbVal -eq 0) -eq ($pbBad -eq 1)
+            if (($pbExp -eq 1024) -and $pbInBand -and $pbWhyOk -and ($zeroN -ge 2)) {
+                Pass 'C.1 AWG 两级流水：p=4 / step=delta=0x400000 / 自洽性闸门' `
+                     ("period_bins=$pbVal pb_exp=$pbExp pb_bad=$pbBad zero=$zeroN")
+            } else {
+                Fail 'C.1 AWG 两级流水（自洽性闸门）' `
+                     ("period_bins=$pbVal pb_exp=$pbExp pb_bad=$pbBad zero=$zeroN  实际: $ets")
+            }
         } else {
-            Fail 'C.1 AWG 两级流水（p=4 / step / delta）' ("实际: " + $ets + "  (hz=$hz)")
+            Fail 'C.1 AWG 两级流水（p=4 / step / delta / pb_exp）' ("实际: " + $ets + "  (hz=$hz)")
         }
 
         if ($ets -and $ets -match 'awg=1') { Pass 'C.2 ETS 用的是 AWG 自产信号（awg=1）' }
