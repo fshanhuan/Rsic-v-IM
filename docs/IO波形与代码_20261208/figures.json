@@ -1,0 +1,983 @@
+[
+  {
+    "id": "01_reset",
+    "title": "复位释放与CPU开始访问",
+    "start": 0,
+    "end": 1400000,
+    "rows": [
+      [
+        "tb_scope_uart.rst_n",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.rst",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.cpu_rst",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        180000,
+        270000,
+        0,
+        2,
+        "A"
+      ],
+      [
+        500000,
+        1000000,
+        3,
+        4,
+        "B"
+      ]
+    ],
+    "code": [
+      "tb_scope_uart.sv:#200;rst_n=1",
+      "board/reset_sync.sv",
+      "sw/crt0.S:_start"
+    ],
+    "read": "A：rst_n在200ns解除，cpu_rst在同步后解除；B：CPU随后发出数据侧访问，说明已离开复位。",
+    "check": "复位解除前无有效软件写；解除后出现确定地址和写选通。本图不包含板级MMCM锁定或SW0同步验证。"
+  },
+  {
+    "id": "02_uart_rx",
+    "title": "串口输入p与接收FIFO",
+    "start": 3393970000,
+    "end": 3406270000,
+    "rows": [
+      [
+        "tb_scope_uart.rx",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.con_rx_valid",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.con_rx_data",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.rx_avail",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.rx_cnt",
+        "uart",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.rx_pop",
+        "uart",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        3394470000,
+        3404470000,
+        0,
+        0,
+        "A"
+      ],
+      [
+        3404370000,
+        3405970000,
+        1,
+        5,
+        "B"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:rx()",
+      "board/uart_rx.sv",
+      "board/board_top.sv:rx_fifo"
+    ],
+    "read": "A：rx承载字符p，ASCII=0x70，8位数据按低位先发；B：接收器给出valid、FIFO非空，CPU读出后写RXPOP。",
+    "check": "接收字节为0x70，rx_cnt从0到1再到0，rx_pop只在有数据时生效。仿真UART为1Mbaud，实板为115200。"
+  },
+  {
+    "id": "03_uart_mmio",
+    "title": "软件读取UART并显式弹出",
+    "start": 3404370000,
+    "end": 3405270000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.u_soc.perip_ren",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.bus_mmio_idx",
+        "bus",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.mmio_rdata",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.rx_avail",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.rx_pop",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.rx_cnt",
+        "uart",
+        "dec"
+      ]
+    ],
+    "boxes": [
+      [
+        3404470000,
+        3405100000,
+        0,
+        7,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:rx():rd(3),rd(2),R(6)=1",
+      "board/soc_bus.sv:mmio_idx",
+      "board/board_top.sv:rx_pop"
+    ],
+    "read": "RXSTAT在0x1000000c、RXDATA在0x10000008；RXPOP写地址0x10000018。读队头只是peek，真正减少rx_cnt的是显式POP。",
+    "check": "地址、读写方向、索引3/2/6对应软件；一个接收字节最终只出队一次。重复MMIO读取不应被误认成重复接收。"
+  },
+  {
+    "id": "04_drp",
+    "title": "DRP请求、返回与FIFO入队",
+    "start": 9000150000,
+    "end": 9000650000,
+    "rows": [
+      [
+        "tb_scope_uart.den",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.addr",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.xadc_drdy",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_xadc.rx",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_xadc.do_wr",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_last",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_stb",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.sample_valid",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_level",
+        "adc",
+        "dec"
+      ]
+    ],
+    "boxes": [
+      [
+        9000200000,
+        9000320000,
+        0,
+        4,
+        "A"
+      ],
+      [
+        9000250000,
+        9000320000,
+        5,
+        8,
+        "B"
+      ]
+    ],
+    "code": [
+      "board/xadc_sampler.sv:den,cap_now,do_wr",
+      "board/recorder_core.sv:sample_valid<=adc_stb",
+      "scope_uart_diag.c:capture():R(38)=3"
+    ],
+    "read": "A：den请求DRP地址0x1b，drdy返回后数据入FIFO；B：adc_last保持0x4000，sample_valid比adc_stb晚一拍，与寄存数据对齐。此处该采样值与前次相同，数据线不跳变属于正常。",
+    "check": "每次成功DRP返回只入队一次，level增加1；控制有效后数据确定。本图DRP来自数字模型，不是物理XADC转换时序。"
+  },
+  {
+    "id": "05_adc_mmio",
+    "title": "ADC队头读取、POP与FIFO水位",
+    "start": 9000210000,
+    "end": 9001360000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.u_soc.perip_ren",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.bus_mmio_idx",
+        "bus",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wdata",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_rd_data",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_rd_en",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_xadc.do_rd",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_level",
+        "adc",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.adc_ovf",
+        "adc",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        9000310000,
+        9001090000,
+        0,
+        8,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:capture():rd(36),rd(37),rd(35),R(38)=5",
+      "board/rec_mmio.sv:idx38",
+      "board/xadc_sampler.sv:do_rd"
+    ],
+    "read": "状态索引36判断非空，索引35读取队头；写索引38、数据5产生adc_rd_en，FIFO在do_rd时真正出队。",
+    "check": "读ADC_DATA时水位不变；成功POP时水位减1且adc_ovf保持0。若同时入队，应按入队减出队检查水位。"
+  },
+  {
+    "id": "06_column",
+    "title": "采样值转换为列摘要并写显示RAM",
+    "start": 9001040000,
+    "end": 9001640000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wdata",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.ext_we",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.ext_idx",
+        "bus",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.col_wr",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.col_col",
+        "display",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.col_min",
+        "display",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.col_max",
+        "display",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.col_wr_bank",
+        "display",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        9001320000,
+        9001470000,
+        0,
+        9,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:capture():y=568-((v*536)>>12);R(32)=...",
+      "board/rec_mmio.sv:idx32",
+      "board/scope_display.sv:mem[{wr_bank,wr_col}]"
+    ],
+    "read": "软件把12位码转换成纵坐标，写0x10000080；rec_mmio在下一拍产生col_wr并拆出列号和min/max，显示RAM随后在写时钟沿接收。",
+    "check": "列号0到799顺序写入；min=max表示单点列。1024码对应y=434，3072码对应y=166；地址必须落在当前写bank。"
+  },
+  {
+    "id": "07_trigger",
+    "title": "对齐样本越过阈值后触发",
+    "start": 15350130000,
+    "end": 15350490000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.adc_last",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_stb",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.sample_valid",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.trig_en",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.trig_th",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.trig_above",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.trig_fired",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.trig_count",
+        "adc",
+        "dec"
+      ]
+    ],
+    "boxes": [
+      [
+        15350190000,
+        15350350000,
+        0,
+        7,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:capture():R(43)=0x8000;R(44)=3;R(44)=1",
+      "board/trigger_unit.sv:rise,cond,sample_valid"
+    ],
+    "read": "adc_last由0x4000变为0xc000，高于0x8000；在sample_valid有效的时钟沿，above和fired置1，trig_count递增。",
+    "check": "只有有效样本触发判断；计数变化与上升沿一致。这里只验证触发检测，采集帧并没有按触发位置重新对齐。"
+  },
+  {
+    "id": "08_commit",
+    "title": "提交请求跨入像素域",
+    "start": 48952010000,
+    "end": 48952410000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.disp_commit",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.commit_count",
+        "display",
+        "dec"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.commit_tgl",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.commit_s1",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.commit_s2",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.commit_s3",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.commit_pend",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.bank_r",
+        "display",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        48952100000,
+        48952330000,
+        0,
+        6,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:capture():R(42)=1",
+      "board/scope_display.sv:commit_tgl,commit_s1/s2/s3,commit_pend"
+    ],
+    "read": "CPU提交单拍变为toggle；像素域分级同步后检测变化并置commit_pend。此时bank_r尚不翻转。",
+    "check": "一次提交仅形成一次待处理事件；不能把同步级延迟误判成丢请求。该协议只支持一个未确认提交，不是请求队列。"
+  },
+  {
+    "id": "09_bank",
+    "title": "帧边界翻转读bank并回传确认",
+    "start": 49737652500,
+    "end": 49738112500,
+    "rows": [
+      [
+        "tb_scope_uart.dut.u_display.commit_pend",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.frame_tick",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.bank_r",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.bank_r_s1",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.bank_r_s2",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.col_wr_bank",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.disp_commit",
+        "display",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        49737762500,
+        49737992500,
+        0,
+        5,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:capture():while((rd(33)&1)==bank)",
+      "board/scope_display.sv:if(frame_tick && commit_pend)",
+      "board/scope_display.sv:wr_bank=~bank_r_s2"
+    ],
+    "read": "frame_tick遇到待提交事件时bank_r翻转；bank_r经两级回到CPU域后，col_wr_bank切换到相反bank，软件轮询得到确认。",
+    "check": "读bank只在帧边界变化；写bank在同步后与读bank相反。单次ack仅证明这次换帧，不是所有CDC场景的证明。"
+  },
+  {
+    "id": "10_video",
+    "title": "内部视频行同步、有效区与像素",
+    "start": 49832012500,
+    "end": 49893012500,
+    "rows": [
+      [
+        "tb_scope_uart.hs",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.vs",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.de",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.pixels",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.de_d",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_display.trace_on",
+        "display",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        49837912500,
+        49841412500,
+        0,
+        2,
+        "A"
+      ],
+      [
+        49843012500,
+        49863012500,
+        2,
+        5,
+        "B"
+      ]
+    ],
+    "code": [
+      "board/hdmi_timing.sv",
+      "board/scope_display.sv:de_o<=de_d,vdata_o",
+      "board/recorder_core.sv:u_video_check"
+    ],
+    "read": "A：低有效hs为行同步脉冲；B：de标识有效像素区，pixels是渲染结果。800x600、40MHz像素时钟，每行1056像素，约26.4us。",
+    "check": "检查行周期、hs脉宽及de有效宽度；仅看计数通过不能保证所有像素/同步相位。当前hs/vs/de/pixels仅内部连接，没有外部HDMI引脚。"
+  },
+  {
+    "id": "11_uart_tx",
+    "title": "CPU发送PONG的串行输出",
+    "start": 3404770000,
+    "end": 3417770000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wdata",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.uart_busy",
+        "uart",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.tx",
+        "uart",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        3404870000,
+        3416870000,
+        0,
+        4,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:tx():while(rd(1)&1);R(0)=c",
+      "scope_uart_diag.c:main():text(\"PONG\\r\\n\")",
+      "board/uart_tx.sv"
+    ],
+    "read": "CPU向TXDATA索引0写字符，uart_busy置1，tx输出起始位、8个数据位和停止位；软件等待busy解除才发下一字节。",
+    "check": "解码得到PONG，停止位为1；busy期间没有丢失软件连续字符。仿真1us/位，实板约8.68us/位。"
+  },
+  {
+    "id": "12_led",
+    "title": "软件状态写入LED寄存器",
+    "start": 49738050000,
+    "end": 49738950000,
+    "rows": [
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wdata",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.led_reg",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.led",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.adc_ovf",
+        "adc",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        49738450000,
+        49738770000,
+        0,
+        4,
+        "A"
+      ]
+    ],
+    "code": [
+      "scope_uart_diag.c:capture():R(4)=ovf?0x40:0x1f",
+      "board/board_top.sv:led_reg",
+      "project_src/board_top_rec.sv:assign led={software_led,clock_counter[24]}"
+    ],
+    "read": "软件写LED索引4、地址0x10000010，数据0x1f；led_reg锁存后传到recorder_core的7位led端口。",
+    "check": "本次ovf=0走0x1f分支。实板这7位映射到LED[7:1]，LED0来自另一个硬件计数器，不能直接按TB位号解释实板LED0。"
+  },
+  {
+    "id": "13_memory",
+    "title": "CPU取指与数据RAM写入",
+    "start": 430000,
+    "end": 830000,
+    "rows": [
+      [
+        "tb_scope_uart.clk",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.cpu_rst",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.irom_en",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.irom_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.irom_data",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wen",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_addr",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.perip_wdata",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.bus_hit_dram",
+        "bus",
+        "hex"
+      ],
+      [
+        "tb_scope_uart.dut.u_soc.bus_we_dram",
+        "bus",
+        "hex"
+      ]
+    ],
+    "boxes": [
+      [
+        450000,
+        640000,
+        2,
+        4,
+        "A"
+      ],
+      [
+        540000,
+        820000,
+        5,
+        9,
+        "B"
+      ]
+    ],
+    "code": [
+      "sw/crt0.S:_start,clear .bss loop",
+      "board/board_top.sv:irom_inst,g_dram_single.dram_inst",
+      "board/soc_bus.sv"
+    ],
+    "read": "A：同步指令RAM按irom_en和地址提供指令；B：启动汇编清零.bss，数据侧store命中RAM并产生bus_we_dram。",
+    "check": "取指与数据侧是两组独立接口；bus_hit_dram与bus_hit_mmio不能同时命中，写使能必须与片选一致。本图只证明所示访问，非完整存储器压力测试。"
+  },
+  {
+    "id": "14_meas",
+    "title": "补充仿真：第1024个样本锁存统计",
+    "start": 82310000,
+    "end": 82670000,
+    "rows": [
+      [
+        "tb_io_blocks.clk",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.sample",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.sample_stb",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.u_meas.cnt",
+        "adc",
+        "dec"
+      ],
+      [
+        "tb_io_blocks.u_meas.acc",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.min_v",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.max_v",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.mean_v",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.vpp",
+        "adc",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.win_cnt",
+        "adc",
+        "dec"
+      ]
+    ],
+    "boxes": [
+      [
+        82510000,
+        82590000,
+        2,
+        9,
+        "A"
+      ]
+    ],
+    "code": [
+      "board/meas_unit.sv:if(cnt == WIN[...] - 1)",
+      "tb_io_blocks.sv:1024-sample stimulus and assertion"
+    ],
+    "read": "计数到1023后接收第1024点，结果寄存器一次性更新，win_cnt加1，窗口内部计数和累加器清零。",
+    "check": "min=0x4000、max=0xc000、mean=0x8000、vpp=0x8000、win_cnt=1。此图是直接模块刺激，样本节拍被加快；当前C单帧800点并未填满这个硬件窗口。"
+  },
+  {
+    "id": "15_text",
+    "title": "补充仿真：文本异步FIFO跨域写入",
+    "start": 200000,
+    "end": 800000,
+    "rows": [
+      [
+        "tb_io_blocks.clk",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.pix_clk",
+        "reset",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.text_we",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.text_addr",
+        "display",
+        "dec"
+      ],
+      [
+        "tb_io_blocks.text_data",
+        "display",
+        "dec"
+      ],
+      [
+        "tb_io_blocks.u_display.fifo_wfull",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.u_display.fifo_rempty",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.u_display.text_pop",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.u_display.fifo_rdata",
+        "display",
+        "hex"
+      ],
+      [
+        "tb_io_blocks.text_cell0",
+        "display",
+        "dec"
+      ]
+    ],
+    "boxes": [
+      [
+        260000,
+        520000,
+        2,
+        9,
+        "A"
+      ]
+    ],
+    "code": [
+      "board/scope_display.sv:u_text_fifo,text_pop,text_mem",
+      "tb_io_blocks.sv:text stimulus"
+    ],
+    "read": "CPU域text_we推入{地址,字形索引}，像素域同步后发现非空，text_pop出队并更新text_mem[0]。text_cell0是测试台对该单元的观察线。",
+    "check": "fifo_wfull=0时一次写入得到一次有效读取，text_cell0最终为1。这里只覆盖单字符非满场景；当前诊断C未写TEXT，不能据此声称软件文本命令已实现。"
+  }
+]

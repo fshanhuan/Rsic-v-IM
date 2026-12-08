@@ -1,0 +1,6 @@
+fsbl: file [0x1700,0x15708), 81928 bytes
+pl_bitstream: file [0x15740,0x3f1240), 4045568 bytes
+arm_handoff: file [0x3f1240,0x3f9248), 32776 bytes
+BOOT_HEADER_AND_PARTITIONS_PASS
+size: 4166216
+sha256: 161fa250a3a14a6c8a5a098d8468a6271e39b84a1ac5451aa8edc8dacb8275b6

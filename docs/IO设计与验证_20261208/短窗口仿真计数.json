@@ -1,0 +1,16 @@
+{
+  "source": "actual XSim short trace, digital self-test, not a board benchmark",
+  "interval_us": [
+    100,
+    300
+  ],
+  "cpu_cycles": 10000,
+  "LSU_retire_wb_high_cycles": 6656,
+  "IFU_stall_high_cycles": 3299,
+  "load_use_stall_high_cycles": 3291,
+  "dcache_hold_high_cycles": 2191,
+  "EXU_mdu_busy_high_cycles": 8,
+  "short_trace_CPI": 1.5024038461538463,
+  "sample_count_at_end": 5,
+  "fifo_level_at_end": 0
+}

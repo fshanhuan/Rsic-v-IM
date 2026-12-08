@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="850" viewBox="0 0 1400 850">
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 Z" fill="white" stroke="black"/></marker></defs>
+<rect width="1400" height="850" fill="white"/>
+<text x="700" y="40" font-family="Arial,Microsoft YaHei,sans-serif" font-size="25" font-weight="700" text-anchor="middle">Figure 2. CPU pipeline and memory-mapped I/O boundary</text>
+<rect x="25" y="75" width="1350" height="740" fill="white" stroke="black" stroke-width="1.6"/>
+<rect x="70" y="170" width="215" height="120" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="177" y="199" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">IFU</text>
+<text x="177" y="236" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">PC / prediction</text>
+<text x="177" y="259" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">sync IMEM response</text>
+<polyline points="285,228 325,228" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="325" y="170" width="215" height="120" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="432" y="199" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">IDU</text>
+<text x="432" y="236" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">decode / register file</text>
+<text x="432" y="259" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">CSR / operands</text>
+<polyline points="540,228 580,228" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="580" y="170" width="215" height="120" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="687" y="199" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">EXU</text>
+<text x="687" y="236" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">ALU / branch</text>
+<text x="687" y="259" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">MDU multicycle</text>
+<polyline points="795,228 835,228" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="835" y="170" width="215" height="120" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="942" y="199" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">LSU</text>
+<text x="942" y="236" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">memory access</text>
+<text x="942" y="259" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">DCache / MMIO</text>
+<polyline points="1050,228 1090,228" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="1090" y="170" width="215" height="120" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="1197" y="199" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">WBU</text>
+<text x="1197" y="236" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">architectural writeback</text>
+<text x="1197" y="259" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">register result</text>
+<polyline points="1190,290 1190,340 430,340 430,290" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+<text x="800" y="333" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">result forwarding / hazards / flush / ready-valid control</text>
+<rect x="70" y="390" width="260" height="90" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="200.0" y="429.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">IMEM 64 KiB: sync BRAM</text>
+<text x="200.0" y="452.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">ICache bypass in current RTL</text>
+<polyline points="175,290 175,390" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<rect x="820" y="390" width="300" height="90" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="970.0" y="429.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">soc_bus: decode + read MUX</text>
+<text x="970.0" y="452.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">MMIO &gt; code window &gt; data RAM</text>
+<polyline points="943,290 943,390" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<rect x="590" y="555" width="220" height="95" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="700.0" y="585.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">data RAM 128 KiB</text>
+<text x="700.0" y="607.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">DRAM is default slave</text>
+<text x="700.0" y="629.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">STRICT_DECODE=0</text>
+<rect x="865" y="555" width="230" height="95" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="980.0" y="585.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">0x1000_0000 MMIO</text>
+<text x="980.0" y="607.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">UART / LED / timer / PLIC</text>
+<text x="980.0" y="629.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">rec_mmio extension</text>
+<rect x="1125" y="555" width="210" height="95" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="1230.0" y="585.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">code window</text>
+<text x="1230.0" y="607.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">0x0002_0000</text>
+<text x="1230.0" y="629.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">IMEM second access</text>
+<polyline points="870,480 700,555" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="975,480 975,555" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="1080,480 1230,555" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<text x="700" y="710" font-family="Arial,Microsoft YaHei,sans-serif" font-size="18" font-weight="400" text-anchor="middle">MMIO is uncached load/store I/O, not an IN/OUT instruction space and not AXI streaming.</text>
+<text x="700" y="734" font-family="Arial,Microsoft YaHei,sans-serif" font-size="18" font-weight="400" text-anchor="middle">Efficiency needs retired-instruction + stall measurements; a moving LED is only a liveness indicator.</text>
+<text x="700" y="758" font-family="Arial,Microsoft YaHei,sans-serif" font-size="18" font-weight="400" text-anchor="middle">AXI-Lite / PS host path disabled; no ADC DMA in the active data path.</text>
+</svg>

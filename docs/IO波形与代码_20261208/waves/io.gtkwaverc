@@ -1,0 +1,9 @@
+hide_sst 1
+hier_max_level 2
+fontname_signals Monospace 14
+fontname_waves Monospace 13
+color_0 e0e0e0
+color_1 e0e0e0
+color_grid 303030
+color_time e0e0e0
+splash_disable 1

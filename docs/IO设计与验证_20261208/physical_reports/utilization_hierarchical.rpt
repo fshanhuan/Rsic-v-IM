@@ -1,0 +1,80 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+----------------------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2022.2 (win64) Build 3671981 Fri Oct 14 05:00:03 MDT 2022
+| Date         : Tue Dec  8 01:02:08 2026
+| Host         : LAPTOP-0S2B83SE running 64-bit major release  (build 9200)
+| Command      : report_utilization -hierarchical -file D:/scope_io_physical/utilization_hierarchical.rpt
+| Design       : board_top_rec
+| Device       : xc7z020clg484-1
+| Speed File   : -1
+| Design State : Routed
+----------------------------------------------------------------------------------------------------------
+
+Utilization Design Information
+
+Table of Contents
+-----------------
+1. Utilization by Hierarchy
+
+1. Utilization by Hierarchy
+---------------------------
+
++-------------------------------+----------------------------------------------------------+------------+------------+---------+------+-------+--------+--------+------------+
+|            Instance           |                          Module                          | Total LUTs | Logic LUTs | LUTRAMs | SRLs |  FFs  | RAMB36 | RAMB18 | DSP Blocks |
++-------------------------------+----------------------------------------------------------+------------+------------+---------+------+-------+--------+--------+------------+
+| board_top_rec                 |                                                    (top) |      36513 |      35851 |     662 |    0 | 32250 |     49 |      1 |          4 |
+|   (board_top_rec)             |                                                    (top) |         10 |         10 |       0 |    0 |    79 |      0 |      0 |          0 |
+|   u_ps                        |                                          ps_init_wrapper |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|     ps_init_i                 |                                                  ps_init |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|       ps7                     |                                            ps_init_ps7_0 |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|         inst                  | ps_init_ps7_0_processing_system7_v5_5_processing_system7 |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|   u_scope                     |                                            recorder_core |      36503 |      35841 |     662 |    0 | 32171 |     49 |      1 |          4 |
+|     (u_scope)                 |                                            recorder_core |         19 |         19 |       0 |    0 |    98 |      0 |      0 |          0 |
+|     u_display                 |                                            scope_display |        339 |        331 |       8 |    0 |   410 |      1 |      1 |          0 |
+|       (u_display)             |                                            scope_display |        220 |        220 |       0 |    0 |   358 |      1 |      1 |          0 |
+|       u_text_fifo             |                                               async_fifo |         87 |         79 |       8 |    0 |    30 |      0 |      0 |          0 |
+|       u_timing                |                                              hdmi_timing |         32 |         32 |       0 |    0 |    22 |      0 |      0 |          0 |
+|     u_meas                    |                                                meas_unit |         63 |         63 |       0 |    0 |   148 |      0 |      0 |          0 |
+|     u_rec                     |                                                 rec_mmio |        147 |        147 |       0 |    0 |   200 |      0 |      0 |          0 |
+|       (u_rec)                 |                                                 rec_mmio |         22 |         22 |       0 |    0 |    98 |      0 |      0 |          0 |
+|       u_i2c_aud               |                                                 i2c_mmio |         62 |         62 |       0 |    0 |    51 |      0 |      0 |          0 |
+|         (u_i2c_aud)           |                                                 i2c_mmio |          0 |          0 |       0 |    0 |     9 |      0 |      0 |          0 |
+|         u_master              |                                             i2c_master_1 |         62 |         62 |       0 |    0 |    42 |      0 |      0 |          0 |
+|       u_i2c_hdmi              |                                               i2c_mmio_0 |         63 |         63 |       0 |    0 |    51 |      0 |      0 |          0 |
+|         (u_i2c_hdmi)          |                                               i2c_mmio_0 |          0 |          0 |       0 |    0 |     9 |      0 |      0 |          0 |
+|         u_master              |                                               i2c_master |         63 |         63 |       0 |    0 |    42 |      0 |      0 |          0 |
+|     u_soc                     |                                                board_top |      35279 |      34977 |     302 |    0 | 30779 |     48 |      0 |          4 |
+|       (u_soc)                 |                                                board_top |          7 |          1 |       6 |    0 |    19 |      0 |      0 |          0 |
+|       g_dram_single.dram_inst |                                                 sync_mem |         13 |         13 |       0 |    0 |     0 |     32 |      0 |          0 |
+|       irom_inst               |                                              sync_mem_dp |          1 |          1 |       0 |    0 |     0 |     16 |      0 |          0 |
+|       plic_inst               |                                                plic_lite |          3 |          3 |       0 |    0 |    11 |      0 |      0 |          0 |
+|       reset_sync_inst         |                                               reset_sync |          5 |          5 |       0 |    0 |     2 |      0 |      0 |          0 |
+|       u_cpu                   |                                                    myCPU |      35187 |      34891 |     296 |    0 | 30678 |      0 |      0 |          4 |
+|         (u_cpu)               |                                                    myCPU |          0 |          0 |       0 |    0 |     1 |      0 |      0 |          0 |
+|         BPU_inst              |                                         Branch_Predictor |       4675 |       4675 |       0 |    0 | 15372 |      0 |      0 |          0 |
+|         Control_inst0         |                                                  Control |        171 |        171 |       0 |    0 |   218 |      0 |      0 |          0 |
+|         DCache_inst           |                                                   DCache |      16150 |      15854 |     296 |    0 |  9097 |      0 |      0 |          0 |
+|         EXU_Inst0             |                                                      EXU |       2806 |       2806 |       0 |    0 |   751 |      0 |      0 |          4 |
+|           (EXU_Inst0)         |                                                      EXU |        895 |        895 |       0 |    0 |   451 |      0 |      0 |          0 |
+|           ALU_i0              |                                                      ALU |       1071 |       1071 |       0 |    0 |     0 |      0 |      0 |          0 |
+|             (ALU_i0)          |                                                      ALU |         21 |         21 |       0 |    0 |     0 |      0 |      0 |          0 |
+|             add_inst0         |                                                      add |       1050 |       1050 |       0 |    0 |     0 |      0 |      0 |          0 |
+|           MDU_i0              |                                            MDU_pipelined |        842 |        842 |       0 |    0 |   300 |      0 |      0 |          4 |
+|         IDU_Inst0             |                                                      IDU |       1128 |       1128 |       0 |    0 |  1605 |      0 |      0 |          0 |
+|           (IDU_Inst0)         |                                                      IDU |        331 |        331 |       0 |    0 |   281 |      0 |      0 |          0 |
+|           Reg_Stack_inst0     |                                                Reg_Stack |        799 |        799 |       0 |    0 |  1324 |      0 |      0 |          0 |
+|             CSR_inst          |                                                      CSR |        223 |        223 |       0 |    0 |   300 |      0 |      0 |          0 |
+|             Reg_inst          |                                             RegisterFile |        576 |        576 |       0 |    0 |  1024 |      0 |      0 |          0 |
+|         IFU_Inst0             |                                                      IFU |        245 |        245 |       0 |    0 |   618 |      0 |      0 |          0 |
+|         LSU_Inst0             |                                                      LSU |       9722 |       9722 |       0 |    0 |  2797 |      0 |      0 |          0 |
+|         WBU_inst0             |                                                      WBU |        267 |        267 |       0 |    0 |   123 |      0 |      0 |          0 |
+|         clint_inst            |                                                    clint |         26 |         26 |       0 |    0 |    96 |      0 |      0 |          0 |
+|       uart_rx_con_inst        |                                                  uart_rx |         40 |         40 |       0 |    0 |    40 |      0 |      0 |          0 |
+|       uart_tx_inst            |                                                  uart_tx |         29 |         29 |       0 |    0 |    29 |      0 |      0 |          0 |
+|     u_trigger                 |                                             trigger_unit |         72 |         72 |       0 |    0 |    66 |      0 |      0 |          0 |
+|     u_video_check             |                                                hdmi_meas |         58 |         58 |       0 |    0 |   322 |      0 |      0 |          0 |
+|     u_xadc                    |                                             xadc_sampler |        562 |        210 |     352 |    0 |   148 |      0 |      0 |          0 |
++-------------------------------+----------------------------------------------------------+------------+------------+---------+------+-------+--------+--------+------------+
+* Note: The sum of lower-level cells may be larger than their parent cells total, due to cross-hierarchy LUT combining
+
+

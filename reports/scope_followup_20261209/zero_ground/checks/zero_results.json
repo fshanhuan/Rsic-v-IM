@@ -1,0 +1,9 @@
+{
+  "5": "ZERO_NEGATIVE_PASS kind=5 error=2 pops=0",
+  "7": "ZERO_NEGATIVE_PASS kind=7 error=6 pops=1",
+  "1": "ZERO_NEGATIVE_PASS kind=1 error=3 pops=512",
+  "2": "ZERO_NEGATIVE_PASS kind=2 error=4 pops=512",
+  "3": "ZERO_NEGATIVE_PASS kind=3 error=5 pops=512",
+  "0": "ZERO_GROUND_PASS kind=0 pops=1280 samples=1280 led=1f",
+  "6": "ZERO_GROUND_PASS kind=6 pops=1280 samples=1280 led=1f"
+}

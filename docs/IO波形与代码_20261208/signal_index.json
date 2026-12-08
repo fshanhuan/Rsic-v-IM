@@ -1,0 +1,547 @@
+{
+  "tb_scope_uart.rst_n": {
+    "id": "\"",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.rx": {
+    "id": "\"",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.addr": {
+    "id": "$",
+    "width": 7,
+    "range": "[6:0]"
+  },
+  "tb_scope_uart.led": {
+    "id": "(",
+    "width": 7,
+    "range": "[6:0]"
+  },
+  "tb_scope_uart.den": {
+    "id": "%",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.pixels": {
+    "id": ",",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.hs": {
+    "id": ")",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.vs": {
+    "id": "*",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.de": {
+    "id": "+",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.tx": {
+    "id": "#",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.status": {
+    "id": "-",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.commits": {
+    "id": ".",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.delay": {
+    "id": "&",
+    "width": 2,
+    "range": "[1:0]"
+  },
+  "tb_scope_uart.data": {
+    "id": "'",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.capture_requested": {
+    "id": "/",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.expected_count": {
+    "id": "0",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.xadc_drdy": {
+    "id": "2",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.commit_count": {
+    "id": "K",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.rst": {
+    "id": "1",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.trig_fired": {
+    "id": "M",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.trig_above": {
+    "id": "N",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.trig_count": {
+    "id": "O",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.ext_we": {
+    "id": "A",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.ext_idx": {
+    "id": "B",
+    "width": 6,
+    "range": "[5:0]"
+  },
+  "tb_scope_uart.dut.ext_wdata": {
+    "id": "C",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.ext_rdata": {
+    "id": "D",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.col_wr": {
+    "id": "E",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.col_wr_bank": {
+    "id": "J",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.disp_commit": {
+    "id": "I",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.col_col": {
+    "id": "F",
+    "width": 10,
+    "range": "[9:0]"
+  },
+  "tb_scope_uart.dut.col_min": {
+    "id": "G",
+    "width": 10,
+    "range": "[9:0]"
+  },
+  "tb_scope_uart.dut.col_max": {
+    "id": "H",
+    "width": 10,
+    "range": "[9:0]"
+  },
+  "tb_scope_uart.dut.adc_en": {
+    "id": "3",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.adc_rd_en": {
+    "id": "4",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.adc_rd_data": {
+    "id": "5",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.adc_last": {
+    "id": "6",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.adc_level": {
+    "id": "7",
+    "width": 11,
+    "range": "[10:0]"
+  },
+  "tb_scope_uart.dut.adc_full": {
+    "id": "8",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.adc_ovf": {
+    "id": "9",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.adc_cnt": {
+    "id": ":",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.trig_th": {
+    "id": "Q",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.trig_en": {
+    "id": "P",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.meas_min": {
+    "id": "R",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.meas_max": {
+    "id": "S",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.meas_mean": {
+    "id": "T",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.meas_cnt": {
+    "id": "U",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.adc_stb": {
+    "id": ";",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.sample_valid": {
+    "id": "<",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.frame_tick": {
+    "id": "L",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.cpu_rst": {
+    "id": "#",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.mmio_rdata": {
+    "id": "]",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.u_soc.bus_hit_mmio": {
+    "id": ".",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.bus_mmio_idx": {
+    "id": "\\",
+    "width": 6,
+    "range": "[5:0]"
+  },
+  "tb_scope_uart.dut.u_soc.perip_addr": {
+    "id": "'",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.u_soc.perip_wen": {
+    "id": "+",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.perip_wdata": {
+    "id": "(",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.u_soc.perip_ren": {
+    "id": "*",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.uart_busy": {
+    "id": "_",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.con_rx_data": {
+    "id": "a",
+    "width": 8,
+    "range": "[7:0]"
+  },
+  "tb_scope_uart.dut.u_soc.con_rx_valid": {
+    "id": "`",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.rx_cnt": {
+    "id": "c",
+    "width": 4,
+    "range": "[3:0]"
+  },
+  "tb_scope_uart.dut.u_soc.rx_ovf": {
+    "id": "e",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.rx_avail": {
+    "id": "b",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.rx_pop": {
+    "id": "d",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.led_reg": {
+    "id": "W",
+    "width": 7,
+    "range": "[6:0]"
+  },
+  "tb_scope_uart.dut.u_xadc.st": {
+    "id": "=",
+    "width": 2,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_xadc.rx": {
+    "id": ">",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_scope_uart.dut.u_xadc.do_wr": {
+    "id": "?",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_xadc.do_rd": {
+    "id": "@",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.bank_r": {
+    "id": "k",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.bank_r_s1": {
+    "id": "l",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.bank_r_s2": {
+    "id": "m",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.commit_tgl": {
+    "id": "f",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.commit_s1": {
+    "id": "g",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.commit_s2": {
+    "id": "h",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.commit_s3": {
+    "id": "i",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.commit_pend": {
+    "id": "j",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.de_d": {
+    "id": "o",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_display.trace_on": {
+    "id": "n",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.clk": {
+    "id": "!",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.irom_addr": {
+    "id": "$",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.u_soc.irom_data": {
+    "id": "%",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.u_soc.irom_en": {
+    "id": "&",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.dram_rdata": {
+    "id": "1",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_scope_uart.dut.u_soc.bus_hit_dram": {
+    "id": "-",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.bus_re_dram": {
+    "id": "/",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.bus_we_dram": {
+    "id": "0",
+    "width": 1,
+    "range": ""
+  },
+  "tb_scope_uart.dut.u_soc.perip_mask": {
+    "id": ",",
+    "width": 2,
+    "range": "[1:0]"
+  },
+  "tb_scope_uart.dut.u_soc.perip_rdata": {
+    "id": ")",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_io_blocks.clk": {
+    "id": "!",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.pix_clk": {
+    "id": "\"",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.rst": {
+    "id": "#",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.sample": {
+    "id": "$",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_io_blocks.sample_stb": {
+    "id": "%",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.min_v": {
+    "id": "&",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_io_blocks.max_v": {
+    "id": "'",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_io_blocks.vpp": {
+    "id": ")",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_io_blocks.mean_v": {
+    "id": "(",
+    "width": 16,
+    "range": "[15:0]"
+  },
+  "tb_io_blocks.win_cnt": {
+    "id": "*",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_io_blocks.text_we": {
+    "id": "-",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.text_addr": {
+    "id": ".",
+    "width": 6,
+    "range": "[5:0]"
+  },
+  "tb_io_blocks.text_data": {
+    "id": "/",
+    "width": 5,
+    "range": "[4:0]"
+  },
+  "tb_io_blocks.text_cell0": {
+    "id": "4",
+    "width": 5,
+    "range": "[4:0]"
+  },
+  "tb_io_blocks.u_meas.acc": {
+    "id": ",",
+    "width": 32,
+    "range": "[31:0]"
+  },
+  "tb_io_blocks.u_meas.cnt": {
+    "id": "+",
+    "width": 10,
+    "range": "[9:0]"
+  },
+  "tb_io_blocks.u_display.fifo_rdata": {
+    "id": "3",
+    "width": 11,
+    "range": "[10:0]"
+  },
+  "tb_io_blocks.u_display.fifo_rempty": {
+    "id": "1",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.u_display.fifo_wfull": {
+    "id": "0",
+    "width": 1,
+    "range": ""
+  },
+  "tb_io_blocks.u_display.text_pop": {
+    "id": "2",
+    "width": 1,
+    "range": ""
+  }
+}

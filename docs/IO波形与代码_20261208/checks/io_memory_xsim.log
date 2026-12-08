@@ -1,0 +1,36 @@
+#-----------------------------------------------------------
+# xsim v2022.2 (64-bit)
+# SW Build 3671981 on Fri Oct 14 05:00:03 MDT 2022
+# IP Build 3669848 on Fri Oct 14 08:30:02 MDT 2022
+# Start of session at: Tue Dec  8 22:47:04 2026
+# Process ID: 18876
+# Current directory: D:/scope_uart_20261208
+# Command line: xsim.exe -log checks/io_memory_xsim.log -mode tcl -source {xsim.dir/uart_system/xsim_script.tcl}
+# Log file: D:/scope_uart_20261208/checks/io_memory_xsim.log
+# Journal file: D:/scope_uart_20261208\xsim.jou
+# Running On: LAPTOP-0S2B83SE, OS: Windows, CPU Frequency: 3686 MHz, CPU Physical cores: 16, Host memory: 33752 MB
+#-----------------------------------------------------------
+source xsim.dir/uart_system/xsim_script.tcl
+# xsim {uart_system} -wdb {checks/io_memory.wdb} -autoloadwcfg -tclbatch {capture_memory.tcl}
+Time resolution is 1 ps
+source capture_memory.tcl
+## open_vcd D:/scope_uart_20261208/checks/io_memory.vcd
+## foreach path {
+##  /tb_scope_uart/clk /tb_scope_uart/rst_n
+##  /tb_scope_uart/dut/u_soc/cpu_rst
+##  /tb_scope_uart/dut/u_soc/irom_addr /tb_scope_uart/dut/u_soc/irom_data /tb_scope_uart/dut/u_soc/irom_en
+##  /tb_scope_uart/dut/u_soc/perip_addr /tb_scope_uart/dut/u_soc/perip_wdata
+##  /tb_scope_uart/dut/u_soc/perip_rdata /tb_scope_uart/dut/u_soc/perip_ren
+##  /tb_scope_uart/dut/u_soc/perip_wen /tb_scope_uart/dut/u_soc/perip_mask
+##  /tb_scope_uart/dut/u_soc/bus_hit_dram /tb_scope_uart/dut/u_soc/bus_hit_mmio
+##  /tb_scope_uart/dut/u_soc/bus_re_dram /tb_scope_uart/dut/u_soc/bus_we_dram
+##  /tb_scope_uart/dut/u_soc/dram_rdata
+## } {
+##  set obj [get_objects $path]
+##  if {![llength $obj]} {error "Missing $path"}
+##  log_vcd $obj
+## }
+## run 8 us
+## close_vcd
+## quit
+INFO: [Common 17-206] Exiting xsim at Tue Dec  8 22:47:06 2026...

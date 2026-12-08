@@ -1,0 +1,36 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/06_column.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wen
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_addr[31:0]
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wdata[31:0]
+@28
+[color] 3
+tb_scope_uart.dut.ext_we
+@24
+[color] 3
+tb_scope_uart.dut.ext_idx[5:0]
+@28
+[color] 7
+tb_scope_uart.dut.col_wr
+@24
+[color] 7
+tb_scope_uart.dut.col_col[9:0]
+@24
+[color] 7
+tb_scope_uart.dut.col_min[9:0]
+@24
+[color] 7
+tb_scope_uart.dut.col_max[9:0]
+@28
+[color] 7
+tb_scope_uart.dut.col_wr_bank

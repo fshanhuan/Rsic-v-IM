@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1450" height="760" viewBox="0 0 1450 760">
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 Z" fill="white" stroke="black"/></marker></defs>
+<rect width="1450" height="760" fill="white"/>
+<text x="725" y="30" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">Figure 3. Actual XSim trace: DRP capture and sample alignment</text>
+<text x="725" y="57" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">Digital DRP model / scope_selftest firmware. This is simulation, not a physical XADC or ILA capture.</text>
+<polyline points="255.0,92 255.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="255.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.1700 us</text>
+<polyline points="400.0,92 400.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="400.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.2175 us</text>
+<polyline points="545.0,92 545.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="545.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.2650 us</text>
+<polyline points="690.0,92 690.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="690.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.3125 us</text>
+<polyline points="835.0,92 835.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="835.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.3600 us</text>
+<polyline points="980.0,92 980.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="980.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.4075 us</text>
+<polyline points="1125.0,92 1125.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="1125.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.4550 us</text>
+<polyline points="1270.0,92 1270.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="1270.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.5025 us</text>
+<polyline points="1415.0,92 1415.0,734" fill="none" stroke="black" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="1415.0" y="80" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">50.5500 us</text>
+<text x="239" y="123" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">CPU clk</text>
+<polyline points="255.0,115 285.5263157894737,115 285.5263157894737,139 316.0526315789474,139 316.0526315789474,115 346.57894736842104,115 346.57894736842104,139 377.10526315789474,139 377.10526315789474,115 407.63157894736844,115 407.63157894736844,139 438.1578947368421,139 438.1578947368421,115 468.6842105263158,115 468.6842105263158,139 499.2105263157895,139 499.2105263157895,115 529.7368421052631,115 529.7368421052631,139 560.2631578947369,139 560.2631578947369,115 590.7894736842105,115 590.7894736842105,139 621.3157894736842,139 621.3157894736842,115 651.8421052631579,115 651.8421052631579,139 682.3684210526316,139 682.3684210526316,115 712.8947368421052,115 712.8947368421052,139 743.421052631579,139 743.421052631579,115 773.9473684210526,115 773.9473684210526,139 804.4736842105264,139 804.4736842105264,115 835.0,115 835.0,139 865.5263157894736,139 865.5263157894736,115 896.0526315789474,115 896.0526315789474,139 926.578947368421,139 926.578947368421,115 957.1052631578948,115 957.1052631578948,139 987.6315789473684,139 987.6315789473684,115 1018.1578947368421,115 1018.1578947368421,139 1048.6842105263158,139 1048.6842105263158,115 1079.2105263157896,115 1079.2105263157896,139 1109.7368421052631,139 1109.7368421052631,115 1140.2631578947369,115 1140.2631578947369,139 1170.7894736842104,139 1170.7894736842104,115 1201.3157894736842,115 1201.3157894736842,139 1231.842105263158,139 1231.842105263158,115 1262.3684210526317,115 1262.3684210526317,139 1292.8947368421052,139 1292.8947368421052,115 1323.421052631579,115 1323.421052631579,139 1353.9473684210527,139 1353.9473684210527,115 1384.4736842105262,115 1384.4736842105262,139 1415.0,139 1415.0,115" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="239" y="186" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">DEN</text>
+<polyline points="255.0,202 377.10526315789474,202 377.10526315789474,178 438.1578947368421,178 438.1578947368421,202 1415.0,202 1415.0,202" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="239" y="249" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">DRDY (model)</text>
+<polyline points="255.0,265 499.2105263157895,265 499.2105263157895,241 560.2631578947369,241 560.2631578947369,265 1415.0,265 1415.0,265" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="239" y="312" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">sampler state</text>
+<polyline points="255.0,316 259.0,302 373.10526315789474,302 377.10526315789474,316 373.10526315789474,330 259.0,330 255.0,316" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="316.0526315789474" y="321" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x0</text>
+<polyline points="377.10526315789474,316 381.10526315789474,302 434.1578947368421,302 438.1578947368421,316 434.1578947368421,330 381.10526315789474,330 377.10526315789474,316" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="407.63157894736844" y="321" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x1</text>
+<polyline points="438.1578947368421,316 442.1578947368421,302 556.2631578947369,302 560.2631578947369,316 556.2631578947369,330 442.1578947368421,330 438.1578947368421,316" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="499.2105263157895" y="321" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x2</text>
+<polyline points="560.2631578947369,316 564.2631578947369,302 617.3157894736842,302 621.3157894736842,316 617.3157894736842,330 564.2631578947369,330 560.2631578947369,316" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="590.7894736842105" y="321" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x3</text>
+<polyline points="621.3157894736842,316 625.3157894736842,302 1411.0,302 1415.0,316 1411.0,330 625.3157894736842,330 621.3157894736842,316" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="1018.1578947368421" y="321" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x0</text>
+<text x="239" y="375" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">latched DRP rx</text>
+<polyline points="255.0,379 259.0,365 556.2631578947369,365 560.2631578947369,379 556.2631578947369,393 259.0,393 255.0,379" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="407.63157894736844" y="384" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x0</text>
+<polyline points="560.2631578947369,379 564.2631578947369,365 1411.0,365 1415.0,379 1411.0,393 564.2631578947369,393 560.2631578947369,379" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="987.6315789473684" y="384" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x4000</text>
+<text x="239" y="438" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">FIFO do_wr</text>
+<polyline points="255.0,454 560.2631578947369,454 560.2631578947369,430 621.3157894736842,430 621.3157894736842,454 1415.0,454 1415.0,454" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="239" y="501" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">adc_last</text>
+<polyline points="255.0,505 259.0,491 617.3157894736842,491 621.3157894736842,505 617.3157894736842,519 259.0,519 255.0,505" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="438.1578947368421" y="510" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x0</text>
+<polyline points="621.3157894736842,505 625.3157894736842,491 1411.0,491 1415.0,505 1411.0,519 625.3157894736842,519 621.3157894736842,505" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="1018.1578947368421" y="510" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x4000</text>
+<text x="239" y="564" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">sample_stb</text>
+<polyline points="255.0,580 560.2631578947369,580 560.2631578947369,556 621.3157894736842,556 621.3157894736842,580 1415.0,580 1415.0,580" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="239" y="627" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">meas/trigger valid</text>
+<polyline points="255.0,643 621.3157894736842,643 621.3157894736842,619 682.3684210526316,619 682.3684210526316,643 1415.0,643 1415.0,643" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="239" y="690" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="end">FIFO level</text>
+<polyline points="255.0,694 259.0,680 617.3157894736842,680 621.3157894736842,694 617.3157894736842,708 259.0,708 255.0,694" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="438.1578947368421" y="699" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x0</text>
+<polyline points="621.3157894736842,694 625.3157894736842,680 1411.0,680 1415.0,694 1411.0,708 625.3157894736842,708 621.3157894736842,694" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="1018.1578947368421" y="699" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">0x1</text>
+</svg>

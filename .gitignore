@@ -110,3 +110,21 @@ artifacts/
 boot_output/
 checks/
 sw/build/
+
+# Reviewed follow-up evidence; binaries and simulator caches remain local.
+!reports/scope_followup_20261209/**/*.log
+!reports/scope_followup_20261209/**/*.rpt
+!reports/scope_followup_20261209/**/*.json
+!docs/IO设计与验证_20261208/**/*.log
+!docs/IO设计与验证_20261208/**/*.rpt
+!docs/IO设计与验证_20261208/**/*.json
+!docs/IO波形与代码_20261208/**/*.log
+!docs/IO波形与代码_20261208/**/*.json
+!docs/IO波形与代码_20261208/checks/
+!docs/IO波形与代码_20261208/checks/**
+!reports/scope_followup_20261209/uart/checks/
+!reports/scope_followup_20261209/uart/checks/**
+!reports/scope_followup_20261209/zero_ground/checks/
+!reports/scope_followup_20261209/zero_ground/checks/**
+!reports/scope_followup_20261209/tf_rebuild/checks/
+!reports/scope_followup_20261209/tf_rebuild/checks/**

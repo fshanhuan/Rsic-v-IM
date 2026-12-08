@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1780" viewBox="0 0 1280 1780">
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 Z" fill="white" stroke="black"/></marker></defs>
+<rect width="1280" height="1780" fill="white"/>
+<text x="640" y="37" font-family="Arial,Microsoft YaHei,sans-serif" font-size="26" font-weight="700" text-anchor="middle">Figure 1. RISC-V scope: current headless validation top</text>
+<text x="640" y="65" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">board_top_rec / current RTL + separate zero-test firmware / 2026-12-08</text>
+<rect x="14" y="82" width="1252" height="1680" fill="white" stroke="black" stroke-width="1.6"/>
+<rect x="150" y="110" width="980" height="1555" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="170" y="140" font-family="Arial,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" text-anchor="start">xc7z020clg484-1 device: PS boot platform + PL design</text>
+<rect x="205" y="165" width="455" height="130" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="432" y="192" font-family="Arial,Microsoft YaHei,sans-serif" font-size="19" font-weight="700" text-anchor="middle">u_ps : ps_init_wrapper (PS)</text>
+<text x="432" y="222" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">BootROM / ARM FSBL / ARM handoff</text>
+<text x="432" y="244" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">SD0 + DDR / fixed MIO</text>
+<text x="432" y="266" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">No AXI connection to the soft RISC-V</text>
+<polyline points="40,225 205,225" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="40,225 205,225" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="40,225 205,225" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M110,232 L120,218" stroke="black" stroke-width="1.7"/>
+<text x="125" y="216" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">DQ32 / MIO54</text>
+<text x="91" y="163" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">TF / SD0</text>
+<text x="91" y="184" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">DDR / fixed MIO</text>
+<rect x="785" y="165" width="310" height="160" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="940" y="195" font-family="Arial,Microsoft YaHei,sans-serif" font-size="21" font-weight="700" text-anchor="middle">CLOCK / RESET</text>
+<rect x="807" y="209" width="266" height="51" fill="#c5c5c5" stroke="black" stroke-width="1.6"/>
+<text x="940.0" y="228.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">ONE MMCME2_BASE + BUFGs</text>
+<text x="940.0" y="249.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">100 MHz -&gt; 50 / 40 MHz</text>
+<rect x="807" y="271" width="266" height="45" fill="#dedede" stroke="black" stroke-width="1.6"/>
+<text x="940.0" y="287.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">reset50 / reset40: 3 FF each</text>
+<text x="940.0" y="307.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">SW0: 2 FF + reset-time latch</text>
+<polyline points="1240,250 1095,250" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="1193" y="190" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">SYS_CLK</text>
+<text x="1193" y="211" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">100 MHz</text>
+<polyline points="1240,292 1095,292" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="1170" y="318" font-family="Arial,Microsoft YaHei,sans-serif" font-size="11" font-weight="400" text-anchor="middle">BTN_RST_N (1)</text>
+<polyline points="1240,337 1116,337 1116,313 1095,313" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="1170" y="357" font-family="Arial,Microsoft YaHei,sans-serif" font-size="11" font-weight="400" text-anchor="middle">SW0 (1)</text>
+<rect x="175" y="330" width="930" height="1290" fill="white" stroke="black" stroke-width="1.6" stroke-dasharray="7 5"/>
+<text x="195" y="355" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="700" text-anchor="start">PL logic: u_adc + source MUX + u_scope (processing blocks)</text>
+<rect x="215" y="385" width="450" height="250" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="440" y="413" font-family="Arial,Microsoft YaHei,sans-serif" font-size="20" font-weight="700" text-anchor="middle">u_soc : board_top</text>
+<rect x="238" y="437" width="200" height="92" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="338.0" y="465.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">RV32IM five-stage CPU</text>
+<text x="338.0" y="488.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">DCache; ICache bypass</text>
+<text x="338.0" y="511.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">50 MHz</text>
+<rect x="475" y="437" width="165" height="92" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="557.5" y="466.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">IMEM 64 KiB</text>
+<text x="557.5" y="488.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">data RAM 128 KiB</text>
+<text x="557.5" y="510.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">hex initialization</text>
+<polyline points="439,480 474,480" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="439,480 474,480" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="439,480 474,480" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M451,487 L461,473" stroke="black" stroke-width="1.7"/>
+<text x="466" y="471" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">65</text>
+<rect x="238" y="550" width="402" height="48" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="439.0" y="579.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">soc_bus + base MMIO / UART / LED</text>
+<polyline points="335,530 335,550" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="335,530 335,550" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="335,530 335,550" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M330,547 L340,533" stroke="black" stroke-width="1.7"/>
+<text x="345" y="531" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">100</text>
+<polyline points="555,530 555,550" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="555,530 555,550" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="555,530 555,550" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M550,547 L560,533" stroke="black" stroke-width="1.7"/>
+<text x="565" y="531" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">200</text>
+<text x="440" y="622" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">AXIL_EN=0 / EXT_MMIO=1 / IROM_BOOT=0</text>
+<polyline points="30,459 215,459" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="115" y="450" font-family="Arial,Microsoft YaHei,sans-serif" font-size="11" font-weight="400" text-anchor="middle">A16 RX (1)</text>
+<polyline points="215,487 30,487" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="115" y="510" font-family="Arial,Microsoft YaHei,sans-serif" font-size="11" font-weight="400" text-anchor="middle">A17 TX (1)</text>
+<text x="85" y="413" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">PL UART</text>
+<text x="85" y="433" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">115200, 8N1</text>
+<polyline points="215,572 30,572" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<polyline points="215,572 30,572" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="215,572 30,572" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M117.5,579.0 L127.5,565.0" stroke="black" stroke-width="1.7"/>
+<text x="132.5" y="563.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">8</text>
+<text x="86" y="605" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">LED[7:1]: software</text>
+<text x="86" y="625" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">LED0: clock counter</text>
+<text x="443" y="674" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">RISC-V executes either scope_selftest.c OR zero-test firmware</text>
+<rect x="655" y="710" width="145" height="125" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="727.5" y="743.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">u_rec</text>
+<text x="727.5" y="766.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">rec_mmio</text>
+<text x="727.5" y="789.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">data / status</text>
+<text x="727.5" y="812.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">control</text>
+<polyline points="640,575 700,575 700,710" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="640,575 700,575 700,710" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="640,575 700,575 700,710" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M695,691 L705,677" stroke="black" stroke-width="1.7"/>
+<text x="710" y="675" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">71</text>
+<text x="775" y="635" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">we1 / idx6</text>
+<text x="775" y="654" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">wdata32 / rdata32</text>
+<rect x="720" y="835" width="20" height="600" fill="#eeeeee" stroke="black" stroke-width="1.6"/>
+<text x="777" y="1416" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">MMIO</text>
+<text x="777" y="1435" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">fan-out</text>
+<rect x="205" y="735" width="145" height="105" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="277.5" y="770.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">u_adc : XADC</text>
+<text x="277.5" y="793.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">VAUX11 only</text>
+<text x="277.5" y="816.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">DRP read</text>
+<polyline points="30,770 205,770" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<polyline points="30,805 205,805" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="95" y="755" font-family="Arial,Microsoft YaHei,sans-serif" font-size="11" font-weight="400" text-anchor="middle">analog_p (1)</text>
+<text x="95" y="826" font-family="Arial,Microsoft YaHei,sans-serif" font-size="11" font-weight="400" text-anchor="middle">analog_n (1)</text>
+<text x="86" y="714" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">0-1 V nominal</text>
+<text x="86" y="734" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">J5-9 P / J5-10 N</text>
+<rect x="390" y="737" width="160" height="103" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="470.0" y="771.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">source MUX</text>
+<text x="470.0" y="793.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">external XADC</text>
+<text x="470.0" y="815.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">or digital DRP</text>
+<polyline points="350,782 390,782" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="350,782 390,782" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="350,782 390,782" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M366,789 L376,775" stroke="black" stroke-width="1.7"/>
+<text x="381" y="773" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">25</text>
+<rect x="210" y="871" width="340" height="61" fill="#eeeeee" stroke="black" stroke-width="1.6"/>
+<text x="380.0" y="895.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">demo_data / demo_delay</text>
+<text x="380.0" y="917.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">0x4000 &lt;-&gt; 0xC000</text>
+<polyline points="470,871 470,840" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="470,871 470,840" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="470,871 470,840" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M465,862 L475,848" stroke="black" stroke-width="1.7"/>
+<text x="480" y="846" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">25</text>
+<rect x="210" y="975" width="340" height="135" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="380.0" y="1013.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">u_xadc : xadc_sampler</text>
+<text x="380.0" y="1036.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">DRP poll: 20 kHz (50 us)</text>
+<text x="380.0" y="1059.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">1024 x 16-bit synchronous FIFO</text>
+<text x="380.0" y="1082.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">DRDY watchdog / overflow flag</text>
+<polyline points="550,815 590,815 590,951 470,951 470,975" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="550,815 590,815 590,951 470,951 470,975" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="550,815 590,815 590,951 470,951 470,975" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M585,922 L595,908" stroke="black" stroke-width="1.7"/>
+<text x="600" y="906" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">42</text>
+<text x="654" y="872" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">DRP req</text>
+<text x="654" y="890" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">/ response</text>
+<polyline points="550,1040 720,1040" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="550,1040 720,1040" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="550,1040 720,1040" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M630.0,1047.0 L640.0,1033.0" stroke="black" stroke-width="1.7"/>
+<text x="645.0" y="1031.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">95</text>
+<text x="630" y="1000" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">peek DATA / STATUS</text>
+<text x="630" y="1019" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">explicit POP command</text>
+<rect x="210" y="1170" width="340" height="90" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="380.0" y="1209.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">u_trigger : trigger_unit</text>
+<text x="380.0" y="1232.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">threshold / edge / holdoff=64 samples</text>
+<rect x="210" y="1315" width="340" height="100" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="380.0" y="1347.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">u_meas : meas_unit</text>
+<text x="380.0" y="1370.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">min / max / Vpp / mean</text>
+<text x="380.0" y="1393.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">1024-sample windows</text>
+<polyline points="260,1110 260,1145 190,1145 190,1360 210,1360" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<polyline points="260,1110 260,1145 190,1145 190,1360 210,1360" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="260,1110 260,1145 190,1145 190,1360 210,1360" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M185,1287 L195,1273" stroke="black" stroke-width="1.7"/>
+<text x="200" y="1271" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">17</text>
+<polyline points="190,1215 210,1215" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="395" y="1148" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">adc_last + delayed sample_valid</text>
+<polyline points="550,1215 720,1215" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="550,1215 720,1215" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="550,1215 720,1215" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M630.0,1222.0 L640.0,1208.0" stroke="black" stroke-width="1.7"/>
+<text x="645.0" y="1206.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">54</text>
+<polyline points="550,1360 720,1360" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<polyline points="550,1360 720,1360" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="550,1360 720,1360" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M630.0,1367.0 L640.0,1353.0" stroke="black" stroke-width="1.7"/>
+<text x="645.0" y="1351.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">80</text>
+<rect x="830" y="915" width="250" height="280" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="955" y="944" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="700" text-anchor="middle">u_display : scope_display</text>
+<rect x="849" y="968" width="212" height="90" fill="#eeeeee" stroke="black" stroke-width="1.6"/>
+<text x="955.0" y="996.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">2 banks x 1024 columns</text>
+<text x="955.0" y="1017.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">20 bits / column</text>
+<text x="955.0" y="1038.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">800 columns used / frame</text>
+<rect x="849" y="1079" width="212" height="94" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="955.0" y="1100.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">commit toggle / bank CDC</text>
+<text x="955.0" y="1120.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">text async FIFO + font5x7</text>
+<text x="955.0" y="1140.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">40 MHz: 800 x 600</text>
+<text x="955.0" y="1160.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="14" font-weight="400" text-anchor="middle">hsync / vsync / de / vdata</text>
+<polyline points="740,1013 830,1013" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<polyline points="740,1013 830,1013" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="740,1013 830,1013" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+<path d="M780.0,1020.0 L790.0,1006.0" stroke="black" stroke-width="1.7"/>
+<text x="795.0" y="1004.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">45</text>
+<text x="785" y="981" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">COL_PUSH</text>
+<text x="785" y="999" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="middle">COMMIT / TEXT</text>
+<rect x="830" y="1260" width="250" height="155" fill="white" stroke="black" stroke-width="1.6"/>
+<text x="955.0" y="1298.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">u_video_check : hdmi_meas</text>
+<text x="955.0" y="1320.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">+ rendered-pixel counters</text>
+<text x="955.0" y="1342.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">video_s* / content_s* -&gt; CPU</text>
+<text x="955.0" y="1364.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">diag_status idx60</text>
+<text x="955.0" y="1386.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">commit_count idx61</text>
+<polyline points="955,1195 955,1260" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<polyline points="955,1195 955,1260" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="955,1195 955,1260" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M950.0,1234.5 L960.0,1220.5" stroke="black" stroke-width="1.7"/>
+<text x="965.0" y="1218.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">20</text>
+<polyline points="830,1340 740,1340" fill="none" stroke="black" stroke-width="1.6" marker-end="url(#arrow)"/>
+<polyline points="830,1340 740,1340" fill="none" stroke="black" stroke-width="5"/>
+<polyline points="830,1340 740,1340" fill="none" stroke="white" stroke-width="2" marker-end="url(#arrow)"/>
+<path d="M780.0,1347.0 L790.0,1333.0" stroke="black" stroke-width="1.7"/>
+<text x="795.0" y="1331.0" font-family="Arial,Microsoft YaHei,sans-serif" font-size="12" font-weight="400" text-anchor="start">2</text>
+<text x="1190" y="1165" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">Internal only</text>
+<text x="1190" y="1184" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">NO HDMI/LCD pins</text>
+<text x="1190" y="1203" font-family="Arial,Microsoft YaHei,sans-serif" font-size="13" font-weight="400" text-anchor="middle">(no external wire)</text>
+<rect x="210" y="1475" width="870" height="102" fill="#f1f1f1" stroke="black" stroke-width="1.6" stroke-dasharray="7 5"/>
+<text x="645.0" y="1509.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">NOT CONNECTED IN THIS TOP: HDMI ADV7511 / audio I2C / DAC0832 / adc_sweep / ILA-VIO</text>
+<text x="645.0" y="1530.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">rec_mmio retains I2C controllers; external return pins are constants, outputs are unconnected.</text>
+<text x="645.0" y="1551.5" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">PS boots the PL; it is not a DMA engine or a live bridge to the RISC-V in this build.</text>
+<text x="640" y="1700" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">Double arrows: both directions; single arrows: one direction. Slash + number: grouped signal width.</text>
+<text x="640" y="1721" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">UART RX/TX and analog P/N are individual wires. See signal-width table for every grouped link.</text>
+<text x="640" y="1742" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">PS boundary groups DDR + fixed MIO; memory ports have different widths (see table). No physical HDMI output.</text>
+</svg>

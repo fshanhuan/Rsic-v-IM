@@ -1,0 +1,36 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/15_text.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 1
+tb_io_blocks.clk
+@28
+[color] 1
+tb_io_blocks.pix_clk
+@28
+[color] 7
+tb_io_blocks.text_we
+@24
+[color] 7
+tb_io_blocks.text_addr[5:0]
+@24
+[color] 7
+tb_io_blocks.text_data[4:0]
+@28
+[color] 7
+tb_io_blocks.u_display.fifo_wfull
+@28
+[color] 7
+tb_io_blocks.u_display.fifo_rempty
+@28
+[color] 7
+tb_io_blocks.u_display.text_pop
+@22
+[color] 7
+tb_io_blocks.u_display.fifo_rdata[10:0]
+@24
+[color] 7
+tb_io_blocks.text_cell0[4:0]

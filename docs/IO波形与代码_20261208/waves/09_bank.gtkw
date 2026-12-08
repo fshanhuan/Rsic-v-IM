@@ -1,0 +1,27 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/09_bank.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 7
+tb_scope_uart.dut.u_display.commit_pend
+@28
+[color] 7
+tb_scope_uart.dut.frame_tick
+@28
+[color] 7
+tb_scope_uart.dut.u_display.bank_r
+@28
+[color] 7
+tb_scope_uart.dut.u_display.bank_r_s1
+@28
+[color] 7
+tb_scope_uart.dut.u_display.bank_r_s2
+@28
+[color] 7
+tb_scope_uart.dut.col_wr_bank
+@28
+[color] 7
+tb_scope_uart.dut.disp_commit

@@ -1,0 +1,23 @@
+{
+  "system_test": "PASS",
+  "block_test": "PASS",
+  "actual_tx_decode": "PASS",
+  "decoded_bytes": 9837,
+  "samples": 800,
+  "end_fields": [
+    1024,
+    3072,
+    2007,
+    1999327,
+    1332836,
+    1,
+    0,
+    1
+  ],
+  "figures": 15,
+  "signals": 86,
+  "vcd_bytes": 201566396,
+  "vcd_sha256": "e9041e7ce64b46e326cf01fc6944ebf96d0d9d9c84bc3c79092f7f7c98ce495b",
+  "firmware_modified": false,
+  "hardware_programmed": false
+}

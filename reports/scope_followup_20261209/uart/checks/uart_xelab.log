@@ -1,0 +1,53 @@
+Vivado Simulator v2022.2
+Copyright 1986-1999, 2001-2022 Xilinx, Inc. All Rights Reserved.
+Running: D:/Xilinx/Vivado/2022.2/bin/unwrapped/win64.o/xelab.exe --debug typical --timescale 1ns/1ps --mt 2 tb_scope_uart -s uart_system 
+Using 2 slave threads.
+Starting static elaboration
+Pass Through NonSizing Optimizer
+WARNING: [VRFC 10-3645] port 'sweep_play' remains unconnected for this instance [D:/scope_uart_20261208/board/recorder_core.sv:111]
+WARNING: [VRFC 10-3645] port 'icache_clr' remains unconnected for this instance [D:/scope_uart_20261208/rtl/myCPU.sv:510]
+Completed static elaboration
+Starting simulation data flow analysis
+Completed simulation data flow analysis
+Time Resolution for simulation is 1ps
+Compiling module work.reset_sync(ASYNC_ASSERT=1'b0)
+Compiling module work.soc_bus_default
+Compiling module work.IFU_default
+Compiling module work.clint
+Compiling module work.Data_hazard
+Compiling module work.Control
+Compiling module work.Branch_Predictor_default
+Compiling module work.CSR
+Compiling module work.RegisterFile
+Compiling module work.Reg_Stack
+Compiling module work.IDU
+Compiling module work.add(BW=32)
+Compiling module work.ALU
+Compiling module work.MDU_pipelined_default
+Compiling module work.EXU
+Compiling module work.sext(DATA_WIDTH=8,OUT_WIDTH=32)
+Compiling module work.sext(DATA_WIDTH=16,OUT_WIDTH=32)
+Compiling module work.LSU
+Compiling module work.DCache_default
+Compiling module work.WBU
+Compiling module work.myCPU
+Compiling module work.sync_mem_dp(INIT_FILE="project_s...
+Compiling module work.uart_tx_default
+Compiling module work.uart_rx_default
+Compiling module work.plic_lite
+Compiling module work.sync_mem(WORDS=32768,INIT_FILE="...
+Compiling module work.board_top(RESET_INPUT_SYNC=1,IRO...
+Compiling module work.i2c_master_default
+Compiling module work.i2c_mmio
+Compiling module work.rec_mmio
+Compiling module work.xadc_sampler(POLL_HZ=20000)
+Compiling module work.meas_unit_default
+Compiling module work.trigger_unit
+Compiling module work.hdmi_timing_default
+Compiling module work.async_fifo_default
+Compiling module work.font5x7
+Compiling module work.scope_display
+Compiling module work.hdmi_meas
+Compiling module work.recorder_core
+Compiling module work.tb_scope_uart
+Built simulation snapshot uart_system

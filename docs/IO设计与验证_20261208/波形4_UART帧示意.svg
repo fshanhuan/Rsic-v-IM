@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1450" height="360" viewBox="0 0 1450 360">
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 Z" fill="white" stroke="black"/></marker></defs>
+<rect width="1450" height="360" fill="white"/>
+<text x="725" y="35" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">Figure 6. UART example: 0x55, 115200 baud, 8N1 (illustration)</text>
+<text x="725" y="66" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">Not a measured J8 waveform; current two test applications do not transmit diagnostic text.</text>
+<text x="134" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">idle</text>
+<text x="242" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">start</text>
+<text x="350" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D0=1</text>
+<text x="458" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D1=0</text>
+<text x="566" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D2=1</text>
+<text x="674" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D3=0</text>
+<text x="782" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D4=1</text>
+<text x="890" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D5=0</text>
+<text x="998" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D6=1</text>
+<text x="1106" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">D7=0</text>
+<text x="1214" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">stop</text>
+<text x="1322" y="220" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">idle</text>
+<polyline points="80,125 188,125 188,180 296,180 296,125 404,125 404,180 512,180 512,125 620,125 620,180 728,180 728,125 836,125 836,180 944,180 944,125 1052,125 1052,180 1160,180 1160,125 1268,125 1268,125 1376,125" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="725" y="285" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">TX: parallel byte -&gt; start + 8 LSB-first data bits + stop. CPU must poll busy before send.</text>
+<text x="725" y="308" font-family="Arial,Microsoft YaHei,sans-serif" font-size="17" font-weight="400" text-anchor="middle">50 MHz / 115200 = 434 integer cycles per bit; 10 bits per byte, about 86.8 us/byte.</text>
+</svg>

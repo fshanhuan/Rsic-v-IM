@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-08",
+  "build_root": "D:\\scope_uart_20261208",
+  "source_project": "D:\\数微挑战课\\SOC\\Rsic-v-IM-串口验证_20261208",
+  "migration": "886 original files copied and SHA256 verified; E originals retained",
+  "simulation": "UART_DIAG_SYSTEM_PASS samples=800 min=1024 max=3072 mean=2007 commits=1 serialized_bytes=9837",
+  "simulation_uart_baud": 1000000,
+  "hardware_uart_baud": 115200,
+  "simulation_source": "Digital DRP model, real RV32IM firmware, actual serialized UART decoding",
+  "timing_summary_row": "0.241        0.000                      0                93346        0.034        0.000                      0                93346        3.000        0.000                       0                 33035",
+  "jtag_programmed_by_agent": false,
+  "tf_card_changed": false,
+  "artifacts": {
+    "boot_uart_dram.hex": {
+      "bytes": 294912,
+      "sha256": "5210e042bfb5034bf4b9b7a2fa6eabd49c2ecfd5cfa7f2e8cc4383f17549c724"
+    },
+    "boot_uart_irom.hex": {
+      "bytes": 147456,
+      "sha256": "07310cfd8b881df1548a834a87ee61a94134c09dc66c9dcb0d73a3a564f05cd8"
+    },
+    "drc.rpt": {
+      "bytes": 8617,
+      "sha256": "8b640f90590a0e8f0ec8e58f8851b622cdade1b0f5fca359c56809321d1e76d0"
+    },
+    "io.rpt": {
+      "bytes": 150093,
+      "sha256": "e605c3ddc4ffa1b7ac04a17297f089b1455ffe697d4c2aa0c3188d660b114cac"
+    },
+    "scope_uart_diag.bit": {
+      "bytes": 4045673,
+      "sha256": "aafb09fff8c67c0e75820c166da77d725ee65c47015d8e8a0f0af716d110faba"
+    },
+    "scope_uart_diag.dis": {
+      "bytes": 32971,
+      "sha256": "ebf6b715191eac7de2954506a27c03a7a2e1b09c00d4d718127ca0938b444489"
+    },
+    "scope_uart_diag.elf": {
+      "bytes": 9652,
+      "sha256": "7e5361918beb40d0312d2f3cda9acbcedfb6314d47e4dcdcf942b37f04331e52"
+    },
+    "timing_summary.rpt": {
+      "bytes": 91866,
+      "sha256": "2da400255a191114fdac17296faf3c62d1ccb0d6c12cb147ad1ac4b69f02d7c4"
+    },
+    "utilization.rpt": {
+      "bytes": 11447,
+      "sha256": "03d24da1991a9d747224cc6e9dad1f52e90040179f4fe59df11b20380fa1f923"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/13_memory.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 1
+tb_scope_uart.clk
+@28
+[color] 1
+tb_scope_uart.dut.u_soc.cpu_rst
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.irom_en
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.irom_addr[31:0]
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.irom_data[31:0]
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wen
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_addr[31:0]
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wdata[31:0]
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.bus_hit_dram
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.bus_we_dram

@@ -1,0 +1,34 @@
+#-----------------------------------------------------------
+# xsim v2022.2 (64-bit)
+# SW Build 3671981 on Fri Oct 14 05:00:03 MDT 2022
+# IP Build 3669848 on Fri Oct 14 08:30:02 MDT 2022
+# Start of session at: Tue Dec  8 22:46:04 2026
+# Process ID: 41816
+# Current directory: D:/scope_uart_20261208/io_block_sim
+# Command line: xsim.exe -log io_blocks_xsim.log -mode tcl -source {xsim.dir/io_blocks/xsim_script.tcl}
+# Log file: D:/scope_uart_20261208/io_block_sim/io_blocks_xsim.log
+# Journal file: D:/scope_uart_20261208/io_block_sim\xsim.jou
+# Running On: LAPTOP-0S2B83SE, OS: Windows, CPU Frequency: 3686 MHz, CPU Physical cores: 16, Host memory: 33752 MB
+#-----------------------------------------------------------
+source xsim.dir/io_blocks/xsim_script.tcl
+# xsim {io_blocks} -wdb {io_blocks.wdb} -autoloadwcfg -tclbatch {capture_io_blocks.tcl}
+Time resolution is 1 ps
+source capture_io_blocks.tcl
+## open_vcd D:/scope_uart_20261208/checks/io_blocks.vcd
+## foreach path {
+##  /tb_io_blocks/clk /tb_io_blocks/pix_clk /tb_io_blocks/rst
+##  /tb_io_blocks/sample /tb_io_blocks/sample_stb
+##  /tb_io_blocks/min_v /tb_io_blocks/max_v /tb_io_blocks/mean_v
+##  /tb_io_blocks/vpp /tb_io_blocks/win_cnt
+##  /tb_io_blocks/u_meas/cnt /tb_io_blocks/u_meas/acc
+##  /tb_io_blocks/text_we /tb_io_blocks/text_addr /tb_io_blocks/text_data
+##  /tb_io_blocks/u_display/fifo_wfull /tb_io_blocks/u_display/fifo_rempty
+##  /tb_io_blocks/u_display/text_pop /tb_io_blocks/u_display/fifo_rdata
+##  /tb_io_blocks/text_cell0
+## } {log_vcd [get_objects $path]}
+## run all
+IO_BLOCKS_PASS text_cell0=1 win_cnt=1 min=4000 max=c000 mean=8000 vpp=8000
+$finish called at time : 82660 ns : File "D:/scope_uart_20261208/io_block_sim/tb_io_blocks.sv" Line 32
+## close_vcd
+## quit
+INFO: [Common 17-206] Exiting xsim at Tue Dec  8 22:46:06 2026...

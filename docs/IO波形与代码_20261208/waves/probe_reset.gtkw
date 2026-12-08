@@ -1,0 +1,20 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/probe_reset.vcd"
+[size] 1500 850
+[pos] 0 0
+[sst_width] 200
+[signals_width] 330
+[sst_expanded] 0
+@28
+[color] 5
+tb_scope_uart.rst_n
+[color] 5
+tb_scope_uart.dut.rst
+[color] 5
+tb_scope_uart.dut.u_soc.cpu_rst
+@22
+[color] 4
+tb_scope_uart.dut.u_soc.perip_addr[31:0]
+@28
+[color] 4
+tb_scope_uart.dut.u_soc.perip_wen

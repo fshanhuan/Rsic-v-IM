@@ -1,0 +1,66 @@
+[
+  {
+    "path": "project_src/board_top_rec.sv",
+    "sha256": "8ebcfb8abd13e45640a573ce46746e26f8212cba901955d71f2066aa8d0a5502"
+  },
+  {
+    "path": "board/recorder_core.sv",
+    "sha256": "13e96c7bd0ed7e0c5d8921537683c1d7f86b7fd18049b73c593c26eb329c25d4"
+  },
+  {
+    "path": "board/board_top.sv",
+    "sha256": "136193dbba4f022b40b899a9871148950dbbe7db486df44c315c635ac54af609"
+  },
+  {
+    "path": "board/soc_bus.sv",
+    "sha256": "aab1209873d4e7351146e861bf73d0126244193163e9a4e5d2994c310db3a15c"
+  },
+  {
+    "path": "rtl/soc_map.sv",
+    "sha256": "412c1e948adb42c9344fa4f2ee93c1ec68dafa730e522916adc3d5366a80027d"
+  },
+  {
+    "path": "rtl/myCPU.sv",
+    "sha256": "0ea35fc3b161b3bb9e835a4a1bdf910a910eb4c6151a972087e6c707e16eba5a"
+  },
+  {
+    "path": "rtl/CSR.sv",
+    "sha256": "1fa0fb0d2f2dd5781c4d7881b9e7b7a7e2230ee3341641c3536536a9ab6fd6af"
+  },
+  {
+    "path": "board/xadc_sampler.sv",
+    "sha256": "96dd980b1c8b8d58a14519243279deb7d5a1d187bef091e94b737edc8070e118"
+  },
+  {
+    "path": "board/rec_mmio.sv",
+    "sha256": "836889a76c2b0f7816d88cd6d8aa36323553ae5bfd1ee2f6f4f5d6cb672a6e8e"
+  },
+  {
+    "path": "board/scope_display.sv",
+    "sha256": "440fa4e87dd0b0e5d07c513c31eceaccaafcc320c1692dc11eba0d27eb5d3923"
+  },
+  {
+    "path": "board/async_fifo.sv",
+    "sha256": "5b76fa9cadef573b1f4013dcbef112dcd4533736752dd6faed23510bfb4337af"
+  },
+  {
+    "path": "board/uart_tx.sv",
+    "sha256": "8b81ecbfa218efb9c0d53cc581fda61a8d893be3a35522ed07aa0eb3c4c410c9"
+  },
+  {
+    "path": "board/uart_rx.sv",
+    "sha256": "546eeae53174bd214c42d2144f25952573b88233fe4162dd7024c18c08f8d6fe"
+  },
+  {
+    "path": "scope_selftest.c",
+    "sha256": "7f6abbe44d87ab0b0e1db9a329024df101229b04db851997bd616ccd66f44bf2"
+  },
+  {
+    "path": "scope_zero_ground_test/scope_zero_test.c",
+    "sha256": "47db09568e886725464678b905d533865174a9cfcb60e40ebadacdf64a96800f"
+  },
+  {
+    "path": "v9_board_rec.xdc",
+    "sha256": "99b03bdb6e04add8ded96d826400574f4ddb38e654d2eafc90a06620a1c0ed8e"
+  }
+]

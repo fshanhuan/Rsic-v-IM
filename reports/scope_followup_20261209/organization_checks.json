@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-09",
+  "python_syntax_files": 14,
+  "compressed_vcd_integrity": "PASS",
+  "vcd_bytes": 201566396,
+  "vcd_sha256": "e9041e7ce64b46e326cf01fc6944ebf96d0d9d9c84bc3c79092f7f7c98ce495b",
+  "independent_uart_decode": "PASS",
+  "decoded_bytes": 9837,
+  "samples": 800,
+  "end_fields": [
+    1024,
+    3072,
+    2007,
+    1999327,
+    1332836,
+    1,
+    0,
+    1
+  ],
+  "fresh_firmware_matches_published_build": {
+    "uart/boot_rec.hex": true,
+    "uart/boot_rec_dram.hex": true,
+    "zero/boot_rec.hex": true,
+    "zero/boot_rec_dram.hex": true
+  },
+  "supplemental_iverilog": "IO_BLOCKS_PASS",
+  "viewer_protocol": "VIEWER_PROTOCOL_TEST_PASS",
+  "viewer_transcript": "VIEWER_TRANSCRIPT_PASS samples=800 overflow=0 ack=1",
+  "vivado_implementation_rerun": false,
+  "hardware_programmed_this_task": false
+}

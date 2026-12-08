@@ -1,0 +1,561 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2022.2 (win64) Build 3671981 Fri Oct 14 05:00:03 MDT 2022
+| Date         : Tue Dec  8 01:03:32 2026
+| Host         : LAPTOP-0S2B83SE running 64-bit major release  (build 9200)
+| Command      : report_control_sets -verbose -file D:/scope_io_physical/control_sets.rpt
+| Design       : board_top_rec
+| Device       : xc7z020
+------------------------------------------------------------------------------------------
+
+Control Set Information
+
+Table of Contents
+-----------------
+1. Summary
+2. Histogram
+3. Flip-Flop Distribution
+4. Detailed Control Set Information
+
+1. Summary
+----------
+
++----------------------------------------------------------+-------+
+|                          Status                          | Count |
++----------------------------------------------------------+-------+
+| Total control sets                                       |   483 |
+|    Minimum number of control sets                        |   483 |
+|    Addition due to synthesis replication                 |     0 |
+|    Addition due to physical synthesis replication        |     0 |
+| Unused register locations in slices containing registers |   398 |
++----------------------------------------------------------+-------+
+* Control sets can be merged at opt_design using control_set_merge or merge_equivalent_drivers
+** Run report_qor_suggestions for automated merging and remapping suggestions
+
+
+2. Histogram
+------------
+
++--------------------+-------+
+|       Fanout       | Count |
++--------------------+-------+
+| Total control sets |   483 |
+| >= 0 to < 4        |     0 |
+| >= 4 to < 6        |    71 |
+| >= 6 to < 8        |     6 |
+| >= 8 to < 10       |    13 |
+| >= 10 to < 12      |     6 |
+| >= 12 to < 14      |     1 |
+| >= 14 to < 16      |     1 |
+| >= 16              |   385 |
++--------------------+-------+
+* Control sets can be remapped at either synth_design or opt_design
+
+
+3. Flip-Flop Distribution
+-------------------------
+
++--------------+-----------------------+------------------------+-----------------+--------------+
+| Clock Enable | Synchronous Set/Reset | Asynchronous Set/Reset | Total Registers | Total Slices |
++--------------+-----------------------+------------------------+-----------------+--------------+
+| No           | No                    | No                     |              41 |           20 |
+| No           | No                    | Yes                    |               0 |            0 |
+| No           | Yes                   | No                     |            2185 |          684 |
+| Yes          | No                    | No                     |            8224 |         3146 |
+| Yes          | No                    | Yes                    |               0 |            0 |
+| Yes          | Yes                   | No                     |           21800 |         8486 |
++--------------+-----------------------+------------------------+-----------------+--------------+
+
+
+4. Detailed Control Set Information
+-----------------------------------
+
++--------------+---------------------------------------------------------------------------+----------------------------------------------------------------------+------------------+----------------+--------------+
+| Clock Signal |                               Enable Signal                               |                           Set/Reset Signal                           | Slice Load Count | Bel Load Count | Bels / Slice |
++--------------+---------------------------------------------------------------------------+----------------------------------------------------------------------+------------------+----------------+--------------+
+|  clk50       | u_scope/u_xadc/FSM_onehot_st[3]_i_1_n_0                                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              4 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_rep__1_1[0]            | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                1 |              4 |         4.00 |
+|  clk50       | u_scope/u_rec/u_i2c_aud/u_master/FSM_sequential_st[3]_i_1_n_0             | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |              4 |         2.00 |
+|  clk50       | u_scope/u_rec/u_i2c_hdmi/u_master/FSM_sequential_st[3]_i_2__0_n_0         | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |              4 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/mcause_wen                 | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                3 |              4 |         1.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ras_sp_reg[3][0]                            | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                1 |              4 |         4.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_51[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_43[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_8[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_7[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_48[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_52[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_44[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/div_cnt[4]_i_2_n_0                   | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/div_cnt[4]_i_1_n_0              |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/E[0]                                        | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_36[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_37[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                4 |              5 |         1.25 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_18[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_38[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_12[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_23[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_2[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_7[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50[0]                                    | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_10[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_19[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_21[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_24[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_31[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_32[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_0[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_1[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                3 |              5 |         1.67 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_3[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_4[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_5[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_0[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_14[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_28[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_11[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_15[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/rgray_reg[0]_6[0]                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_29[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_30[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_1[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_13[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_2[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_20[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_3[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_34[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_35[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_16[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_17[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_22[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_26[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_25[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_27[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_33[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_9[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_47[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_53[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_42[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_39[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_41[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_49[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                2 |              5 |         2.50 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_45[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_40[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_5[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                3 |              5 |         1.67 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_46[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_4[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_50[0]                                 | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/u_c50_6[0]                                  | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              5 |         5.00 |
+|  clk50       | u_scope/u_rec/sample_valid_reg_1                                          | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |              6 |         3.00 |
+|  clk40       |                                                                           |                                                                      |                3 |              6 |         2.00 |
+|  clk50       | u_scope/u_display/u_text_fifo/wbin0                                       | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              7 |         7.00 |
+|  clk50       | u_scope/u_xadc/daddr[6]_i_1_n_0                                           | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              7 |         7.00 |
+|  clk40       | u_scope/u_display/u_text_fifo/text_pop                                    | u_scope/u_display/u_text_fifo/SR[0]                                  |                1 |              7 |         7.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_9[0]                   | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                1 |              7 |         7.00 |
+|  clk50       |                                                                           | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |                2 |              8 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_2[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              8 |         8.00 |
+|  clk50       | u_scope/u_rec/u_i2c_aud/u_master/byte_rx[7]_i_1__0_n_0                    | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |              8 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_rep__1_0[0]            | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                6 |              8 |         1.33 |
+|  clk50       | u_scope/u_rec/u_i2c_hdmi/u_master/byte_rx[7]_i_1_n_0                      | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              8 |         8.00 |
+|  clk50       | u_scope/u_soc/uart_rx_con_inst/data[7]_i_1_n_0                            | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                1 |              8 |         8.00 |
+|  clk50       | u_scope/u_soc/uart_rx_con_inst/sh_1                                       | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                2 |              8 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[5]_0[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                3 |              8 |         2.67 |
+|  clk50       | u_scope/u_xadc/wdog[7]_i_1_n_0                                            | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              8 |         8.00 |
+|  clk50       | u_scope/u_xadc/D[0]                                                       | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |              8 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_8[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                3 |              8 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[4]_0[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                1 |              8 |         8.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/valid_next_reg_0[0]                         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                2 |              8 |         4.00 |
+|  clk50       | u_scope/u_trigger/hold_cnt[15]_i_2_n_0                                    | u_scope/u_rec/SR[0]                                                  |                2 |             10 |         5.00 |
+|  clk40       | u_scope/u_display/u_timing/vcnt                                           | u_scope/u_display/u_text_fifo/SR[0]                                  |                3 |             10 |         3.33 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_0[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                4 |             11 |         2.75 |
+|  clk50       | u_scope/u_xadc/cnt[10]_i_1__0_n_0                                         | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                4 |             11 |         2.75 |
+|  clk50       | u_scope/u_soc/uart_tx_inst/bit_idx[2]_i_1_n_0                             | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                2 |             11 |         5.50 |
+|  clk40       |                                                                           | u_scope/u_display/u_timing/hcnt[10]_i_1_n_0                          |                3 |             11 |         3.67 |
+|  clk50       | u_scope/u_soc/reset_sync_inst/g_sync.sync_ff2_reg_1                       |                                                                      |                2 |             12 |         6.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_5[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |             15 |         7.50 |
+|  clk50       | u_scope/u_xadc/FSM_onehot_st[3]_i_2_n_0                                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |             16 |         8.00 |
+|  clk50       | u_scope/u_soc/uart_rx_con_inst/cnt_2                                      | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                5 |             16 |         3.20 |
+|  clk50       |                                                                           | u_scope/u_xadc/ph[0]_i_1_n_0                                         |                4 |             16 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_6[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                2 |             16 |         8.00 |
+|  clk50       | u_scope/u_rec/u_i2c_hdmi/u_master/tcnt                                    | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                3 |             16 |         5.33 |
+|  clk40       | u_scope/u_video_check/c_line[0]_i_1_n_0                                   | u_scope/u_video_check/c_line                                         |                4 |             16 |         4.00 |
+|  clk50       | u_scope/u_rec/u_i2c_aud/u_master/tcnt                                     | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                3 |             16 |         5.33 |
+|  clk50       | u_scope/u_display/u_text_fifo/mem_reg_0_7_0_5_i_1_n_0                     |                                                                      |                2 |             16 |         8.00 |
+|  clk50       | u_scope/u_xadc/Q[0]                                                       | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                8 |             17 |         2.12 |
+|  clk40       | u_scope/u_display/de_o_reg_1                                              | u_scope/u_display/u_timing/reset40_reg[2]_0                          |                5 |             20 |         4.00 |
+|  clk40       | u_scope/u_display/de_o_reg_2                                              | u_scope/u_display/u_timing/reset40_reg[2]_0                          |                5 |             20 |         4.00 |
+|  clk40       | u_scope/u_display/de_o_reg_3                                              | u_scope/u_display/u_timing/reset40_reg[2]_0                          |                5 |             20 |         4.00 |
+|  clk50       | u_scope/u_xadc/mem_reg_896_959_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_832_895_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_768_831_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_576_639_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_384_447_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_320_383_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_256_319_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_0_63_0_2_i_1_n_0                                   |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_192_255_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_128_191_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_960_1023_0_2_i_1_n_0                               |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_64_127_0_2_i_1_n_0                                 |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_704_767_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_448_511_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_512_575_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/mem_reg_640_703_0_2_i_1_n_0                                |                                                                      |                6 |             22 |         3.67 |
+|  clk50       | u_scope/u_xadc/p_0_in_0[0]                                                | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |               10 |             24 |         2.40 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/mcause_wen                 | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/g_sync.sync_ff2_reg_1 |               10 |             27 |         2.70 |
+|  clk50       | u_scope/sample_valid                                                      | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                8 |             27 |         3.38 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/tag_reg_r2_192_255_0_2_i_1_n_0            |                                                                      |                8 |             30 |         3.75 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/csr_wen_reg_reg[14]_0[3]                    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                6 |             30 |         5.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/tag_reg_r2_64_127_0_2_i_1_n_0             |                                                                      |                8 |             30 |         3.75 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[1]_7[0]                   | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                6 |             30 |         5.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/tag_reg_r2_0_63_0_2_i_1_n_0               |                                                                      |                8 |             30 |         3.75 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/r_a[31]_i_2_n_0                      | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/r_a[31]_i_1_n_0                 |               10 |             30 |         3.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/tag_reg_r2_128_191_0_2_i_1_n_0            |                                                                      |                8 |             30 |         3.75 |
+|  clk40       |                                                                           | u_scope/u_video_check/c_line                                         |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/E[0]                                        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               13 |             32 |         2.46 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/csr_wen_reg_reg[11]_inv_0[0]                | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk40       | u_scope/u_display/de_o_reg_0                                              | u_scope/u_video_check/c_line                                         |                8 |             32 |         4.00 |
+|  clk40       | u_scope/u_display/hs_fall0__0                                             | u_scope/u_video_check/c_line                                         |                8 |             32 |         4.00 |
+|  clk40       | u_scope/u_display/vs_fall0__0                                             | u_scope/u_video_check/c_line                                         |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/csr_wen_reg_reg[12]_0[0]                    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               13 |             32 |         2.46 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/csr_wen_reg_reg[14]_0[4]                    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       |                                                                           | u_scope/u_soc/reset_sync_inst/g_sync.sync_ff2_reg_2                  |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/csr_wen_reg_reg[14]_0[8]                    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[0]_2[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[1]_3[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               10 |             32 |         3.20 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[1]_2[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               10 |             32 |         3.20 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[0]_1[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             32 |         1.88 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[0]_3[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_7[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_4[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             32 |         1.88 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_3[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_2[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             32 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_9[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_1[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               15 |             32 |         2.13 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_2[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_8[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_7[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             32 |         1.88 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_8[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_5[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               10 |             32 |         3.20 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_3[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               13 |             32 |         2.46 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_1[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             32 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_2[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_6[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_12[0]                         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               15 |             32 |         2.13 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_4[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_4[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               13 |             32 |         2.46 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_3[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             32 |         1.88 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_7[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_10[0]                         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               14 |             32 |         2.29 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_6[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_6[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               11 |             32 |         2.91 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[3]_11[0]                         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             32 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[4]_5[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               13 |             32 |         2.46 |
+|  clk50       | rdata_reg2_reg[31]_i_16_n_0                                               |                                                                      |               15 |             32 |         2.13 |
+|  clk50       | u_scope/u_rec/disp_commit                                                 | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_rec/sample_valid_reg[0]                                         | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/WBU_inst0/rd_reg_reg[2]_5[0]                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             32 |         1.88 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/cq_q[31]_i_2_n_0                     | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/cq_q[31]_i_1_n_0                |                6 |             32 |         5.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/csr_wen_reg_reg[0]_0[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/E[0]                       | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/r_a[31]_i_2_n_0                      | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/r_q[31]_i_1_n_0                 |                6 |             32 |         5.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/r_rem[31]_i_1_n_0                    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/E[0]                                 | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[3][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                7 |             32 |         4.57 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[4][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               10 |             32 |         3.20 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[5][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                7 |             32 |         4.57 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[7][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                5 |             32 |         6.40 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[2][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                5 |             32 |         6.40 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[6][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                8 |             32 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[1][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                5 |             32 |         6.40 |
+|  clk50       | u_scope/u_soc/u_cpu/BPU_inst/ras[0][31]_i_1_n_0                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                9 |             32 |         3.56 |
+|  clk50       | u_scope/u_soc/u_cpu/Control_inst0/bp_pend_target                          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                6 |             32 |         5.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/cq_rem[31]_i_1_n_0                   | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                9 |             32 |         3.56 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/is_mul_pre                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               10 |             32 |         3.20 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/csr_wen_reg_reg[9]_1[0]                     | u_scope/u_soc/reset_sync_inst/SR[0]                                  |               13 |             32 |         2.46 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/perip_ren                                 | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                6 |             32 |         5.33 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/cpu_index_r_reg[2]_rep__20_0[0]           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                7 |             32 |         4.57 |
+|  clk50       | u_scope/u_soc/u_cpu/clint_inst/E[0]                                       | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               12 |             32 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/LSU_Inst0/valid_reg_pipe_reg_0[0]                     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |                9 |             32 |         3.56 |
+|  clk50       | u_scope/u_soc/u_cpu/LSU_Inst0/E[0]                                        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             34 |         2.12 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/funct3_reg0                | u_scope/u_soc/u_cpu/EXU_Inst0/illegal_reg0                           |                6 |             35 |         5.83 |
+|  clk50       |                                                                           |                                                                      |               17 |             35 |         2.06 |
+|  clk50       | u_scope/u_xadc/p_0_in_0[1]                                                | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |               10 |             42 |         4.20 |
+|  clk40       |                                                                           | u_scope/u_display/u_text_fifo/SR[0]                                  |               11 |             44 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_31[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_14[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_3[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_15[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_10[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_18[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_12[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_11[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_14[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_3[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_7[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_0[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep[0]       | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_5[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_13[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_6[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_2[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_5[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_6[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_17[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_8[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_7[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_1[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_16[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_4[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_4[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_0[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_10[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_9[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_1[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__1_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep_2[0]     | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_1[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_11[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_12[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_0[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_4[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_3[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_2[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_6[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_5[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_16[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_15[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[2]_rep__2_7[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_14[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_19[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_33[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_15[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_27[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_16[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_11[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_16[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               32 |             56 |         1.75 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_19[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_20[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_17[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_24[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_10[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_19[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_11[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               31 |             56 |         1.81 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_15[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_10[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_12[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_6[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_20[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_22[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_32[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_14[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_30[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               31 |             56 |         1.81 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_22[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_31[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_23[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_24[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_14[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_15[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_20[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_28[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_21[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_17[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_25[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_18[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_26[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_18[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_26[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_17[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_16[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_19[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_2[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_4[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_11[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_27[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_33[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_1[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_11[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               30 |             56 |         1.87 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_12[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_13[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_14[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_15[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8][0]           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9][0]           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_1[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_3[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_2[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_8[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_11[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_9[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_4[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_3[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_6[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_6[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               30 |             56 |         1.87 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_15[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_8[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_14[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               30 |             56 |         1.87 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_9[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_13[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_7[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_12[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_5[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_10[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_7[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_4[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_5[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_2[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[9]_0[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_20[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_21[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2[0]    | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_12[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_5[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_12[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_16[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_0[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_12[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_3[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6][0]           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_21[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_16[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_2[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_12[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_19[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_20[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_20[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               15 |             56 |         3.73 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_23[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_21[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_6[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_30[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_13[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_25[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_15[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_0[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_19[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_9[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_10[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_18[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_1[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_11[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_10[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__1_10[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_10[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_15[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_14[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_16[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_18[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_19[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_23[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_26[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_32[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_14[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_17[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_3[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_6[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_1[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7][0]           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               15 |             56 |         3.73 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_21[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_7[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               15 |             56 |         3.73 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_15[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_5[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_20[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_11[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_28[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_8[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_7[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_12[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_7[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_18[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_22[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               32 |             56 |         1.75 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_0[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               19 |             56 |         2.95 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_4[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_5[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_8[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_3[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_9[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               30 |             56 |         1.87 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[8]_10[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_6[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_17[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_24[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_29[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_25[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_18[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_22[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_22[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_13[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_2[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_17[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_3[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_16[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_9[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_20[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_14[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_5[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               29 |             56 |         1.93 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_4[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_24[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_11[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_16[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_14[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_10[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               16 |             56 |         3.50 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_17[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_0[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_11[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_24[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_15[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_23[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__2_17[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_18[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_19[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               20 |             56 |         2.80 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[5]_rep__0_7[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               24 |             56 |         2.33 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_0[0]         | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_7[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_29[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               17 |             56 |         3.29 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[4]_rep__1_12[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               28 |             56 |         2.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_8[0]  | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               26 |             56 |         2.15 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_23[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               27 |             56 |         2.07 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[7]_13[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |             56 |         2.67 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[6]_22[0]        | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               25 |             56 |         2.24 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_21[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             56 |         3.11 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__1_18[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__0_21[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               22 |             56 |         2.55 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pc_out_reg[3]_rep__2_25[0] | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               23 |             56 |         2.43 |
+|  clk50       | u_scope/sample_valid                                                      | u_scope/u_meas/acc                                                   |               14 |             58 |         4.14 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/funct3_reg0                | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/pred_taken_reg        |               16 |             68 |         4.25 |
+|  clk50       | u_scope/u_soc/u_cpu/IFU_Inst0/g_queue[0].q_ins[0][31]_i_1_n_0             | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |               18 |             73 |         4.06 |
+|  clk50       | u_scope/u_soc/u_cpu/IFU_Inst0/g_sync.sync_ff2_reg[0]                      | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |               15 |             73 |         4.87 |
+|  clk50       | u_scope/u_meas/min_v[15]_i_1_n_0                                          | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |               21 |             80 |         3.81 |
+|  clk50       |                                                                           | u_scope/u_rec/u_i2c_hdmi/u_master/reset50_reg[2]                     |               26 |             81 |         3.12 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/tag_reg_0_127_0_0_i_1_n_0                 |                                                                      |               22 |             88 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/DCache_inst/tag_reg_128_255_0_0_i_1_n_0               |                                                                      |               22 |             88 |         4.00 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/cq_sig_i_1_n_0                       | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               18 |             99 |         5.50 |
+|  clk50       | u_scope/u_soc/u_cpu/IFU_Inst0/g_queue[1].q_pc[1][31]_i_1_n_0              | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |               21 |            105 |         5.00 |
+|  clk50       | u_scope/u_soc/u_cpu/IFU_Inst0/g_queue[3].q_pc[3][31]_i_1_n_0              | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |               21 |            105 |         5.00 |
+|  clk50       | u_scope/u_soc/u_cpu/IFU_Inst0/q_ins0_in                                   | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |               25 |            105 |         4.20 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/fetch_i_reg_reg_1          | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               21 |            117 |         5.57 |
+|  clk40       | u_scope/u_video_check/frame_clk[31]_i_1_n_0                               | u_scope/u_display/u_text_fifo/SR[0]                                  |               43 |            176 |         4.09 |
+|  clk50       |                                                                           | u_scope/u_soc/reset_sync_inst/g_sync.sync_ff2_reg_3                  |               82 |            256 |         3.12 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/alu_opcode_reg_reg[4]_1                     | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/q_ins                 |               53 |            281 |         5.30 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/ALU_i0/add_inst0/funct3_reg0                | u_scope/u_soc/reset_sync_inst/cpu_rst                                |               73 |            312 |         4.27 |
+|  clk50       |                                                                           | u_scope/u_soc/reset_sync_inst/cpu_rst                                |              540 |           1705 |         3.16 |
+|  clk50       | u_scope/u_soc/u_cpu/EXU_Inst0/LSU_ready                                   | u_scope/u_soc/reset_sync_inst/cpu_rst                                |             1353 |           2797 |         2.07 |
+|  clk50       | u_scope/u_soc/reset_sync_inst/sync_ff2                                    |                                                                      |             3131 |           8192 |         2.62 |
++--------------+---------------------------------------------------------------------------+----------------------------------------------------------------------+------------------+----------------+--------------+
+
+

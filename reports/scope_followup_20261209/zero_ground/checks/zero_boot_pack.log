@@ -1,0 +1,18 @@
+
+
+****** Xilinx Bootgen v2022.2.0
+  **** Build date : Oct 13 2022-12:22:51
+    ** Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+
+[WARNING]: Partition fsbl.elf.0 range is overlapped with partition riscv_soc.bit.0 memory range
+[WARNING]: Partition riscv_soc.bit.0 range is overlapped with partition arm_idle.elf.0 memory range
+
+[INFO]   : Bootimage generated successfully
+
+BOOT image created locally: D:\scope_zero_ground\boot_output\BOOT.BIN
+Packaging success does not verify the board PS settings or RISC-V firmware.
+
+Algorithm       Hash                                                                   Path
+---------       ----                                                                   ----
+SHA256          161FA250A3A14A6C8A5A098D8468A6271E39B84A1AC5451AA8EDC8DACB8275B6       D:\scope_zero_ground\boot_output…
+

@@ -1,0 +1,30 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/07_trigger.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@22
+[color] 4
+tb_scope_uart.dut.adc_last[15:0]
+@28
+[color] 4
+tb_scope_uart.dut.adc_stb
+@28
+[color] 4
+tb_scope_uart.dut.sample_valid
+@28
+[color] 4
+tb_scope_uart.dut.trig_en
+@22
+[color] 4
+tb_scope_uart.dut.trig_th[15:0]
+@28
+[color] 4
+tb_scope_uart.dut.trig_above
+@28
+[color] 4
+tb_scope_uart.dut.trig_fired
+@24
+[color] 4
+tb_scope_uart.dut.trig_count[31:0]

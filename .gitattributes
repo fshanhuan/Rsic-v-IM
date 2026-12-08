@@ -35,3 +35,10 @@
 # VCD / SVG 虽是纯文本，但属于仿真与渲染产物：不做换行规范化，避免无意义的 diff
 *.vcd   -text -diff linguist-generated
 *.svg   -text -diff linguist-generated
+
+# Preserve original follow-up logs and source snapshots byte for byte.
+reports/scope_followup_20261209/** -text
+"docs/IO波形与代码_20261208/sources/**" -text
+"docs/IO波形与代码_20261208/checks/**" -text
+"docs/IO设计与验证_20261208/physical_reports/**" -text
+*.gz binary

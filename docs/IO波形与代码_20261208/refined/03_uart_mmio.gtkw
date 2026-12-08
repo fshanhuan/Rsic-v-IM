@@ -1,0 +1,30 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/03_uart_mmio.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.perip_ren
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wen
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_addr[31:0]
+@24
+[color] 3
+tb_scope_uart.dut.u_soc.bus_mmio_idx[5:0]
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.mmio_rdata[31:0]
+@28
+[color] 2
+tb_scope_uart.dut.u_soc.rx_avail
+@28
+[color] 2
+tb_scope_uart.dut.u_soc.rx_pop
+@24
+[color] 2
+tb_scope_uart.dut.u_soc.rx_cnt[3:0]

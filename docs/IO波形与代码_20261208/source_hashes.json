@@ -1,0 +1,78 @@
+[
+  {
+    "path": "UART_Test_Package/scope_uart_diag.c",
+    "sha256": "1c9705fd22e0d9c249f13acce901c975392908a4332bef9ed7577e29946b4235"
+  },
+  {
+    "path": "sim/tb_scope_uart.sv",
+    "sha256": "d56fde4f7bb389de17b274d3b06af314f382d0c3d4b572f5c36979f482e7d60e"
+  },
+  {
+    "path": "project_src/board_top_rec.sv",
+    "sha256": "8ebcfb8abd13e45640a573ce46746e26f8212cba901955d71f2066aa8d0a5502"
+  },
+  {
+    "path": "board/recorder_core.sv",
+    "sha256": "13e96c7bd0ed7e0c5d8921537683c1d7f86b7fd18049b73c593c26eb329c25d4"
+  },
+  {
+    "path": "board/board_top.sv",
+    "sha256": "136193dbba4f022b40b899a9871148950dbbe7db486df44c315c635ac54af609"
+  },
+  {
+    "path": "board/soc_bus.sv",
+    "sha256": "aab1209873d4e7351146e861bf73d0126244193163e9a4e5d2994c310db3a15c"
+  },
+  {
+    "path": "board/xadc_sampler.sv",
+    "sha256": "96dd980b1c8b8d58a14519243279deb7d5a1d187bef091e94b737edc8070e118"
+  },
+  {
+    "path": "board/rec_mmio.sv",
+    "sha256": "836889a76c2b0f7816d88cd6d8aa36323553ae5bfd1ee2f6f4f5d6cb672a6e8e"
+  },
+  {
+    "path": "board/uart_rx.sv",
+    "sha256": "546eeae53174bd214c42d2144f25952573b88233fe4162dd7024c18c08f8d6fe"
+  },
+  {
+    "path": "board/uart_tx.sv",
+    "sha256": "8b81ecbfa218efb9c0d53cc581fda61a8d893be3a35522ed07aa0eb3c4c410c9"
+  },
+  {
+    "path": "board/scope_display.sv",
+    "sha256": "440fa4e87dd0b0e5d07c513c31eceaccaafcc320c1692dc11eba0d27eb5d3923"
+  },
+  {
+    "path": "board/hdmi_timing.sv",
+    "sha256": "8976e378b6982ca3f45929cbc35e6ae60772b61a3f883f32936dca2f451402d2"
+  },
+  {
+    "path": "board/meas_unit.sv",
+    "sha256": "392998e885a6d6a2eaecaf76bf8ff8acee63fdf4548b59146801ec8f08c95af4"
+  },
+  {
+    "path": "board/trigger_unit.sv",
+    "sha256": "d95872707ff745685ffe809bdccdb2414ac6dc10ab2bf9cfe1cba07012b68e1d"
+  },
+  {
+    "path": "board/async_fifo.sv",
+    "sha256": "5b76fa9cadef573b1f4013dcbef112dcd4533736752dd6faed23510bfb4337af"
+  },
+  {
+    "path": "board/reset_sync.sv",
+    "sha256": "3b24d5cb368ef49a71c1edf5b4a6bc269974c2a0337f1e22ba72a7081fd464fb"
+  },
+  {
+    "path": "sw/crt0.S",
+    "sha256": "18ed9da09483e8199b81e81529f8dfdf6ade71c622076779b176d7450529b943"
+  },
+  {
+    "path": "sw/link.ld",
+    "sha256": "45e9ee1b28c33b6b8678ec89333e1a13f6c68e8bc9a713989c97b97dafbae21e"
+  },
+  {
+    "path": "UART_Test_Package/ScopeViewer.ps1",
+    "sha256": "0ca84432bd390d5d31a4a9701c6c581640647682888de5c9d7c7614c94dbc007"
+  }
+]

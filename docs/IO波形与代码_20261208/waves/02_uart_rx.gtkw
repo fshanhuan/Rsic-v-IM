@@ -1,0 +1,24 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/02_uart_rx.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 2
+tb_scope_uart.rx
+@28
+[color] 2
+tb_scope_uart.dut.u_soc.con_rx_valid
+@22
+[color] 2
+tb_scope_uart.dut.u_soc.con_rx_data[7:0]
+@28
+[color] 2
+tb_scope_uart.dut.u_soc.rx_avail
+@24
+[color] 2
+tb_scope_uart.dut.u_soc.rx_cnt[3:0]
+@28
+[color] 2
+tb_scope_uart.dut.u_soc.rx_pop

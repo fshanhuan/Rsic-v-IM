@@ -1,0 +1,424 @@
+$date
+   Tue Dec  8 22:32:24 2026
+$end
+$version
+  2022.2
+$end
+$timescale
+  1ps
+$end
+$scope module tb_scope_uart $end
+$var reg 1 ! rst_n $end
+$var reg 1 " rx $end
+$var wire 7 $ addr [6:0] $end
+$var wire 7 ( led [6:0] $end
+$var wire 1 % den $end
+$var wire 16 , pixels [15:0] $end
+$var wire 1 ) hs $end
+$var wire 1 * vs $end
+$var wire 1 + de $end
+$var wire 1 # tx $end
+$var wire 32 - status [31:0] $end
+$var wire 32 . commits [31:0] $end
+$var reg 2 & delay [1:0] $end
+$var reg 16 ' data [15:0] $end
+$var reg 1 / capture_requested $end
+$var integer 32 0 expected_count [31:0] $end
+$scope module dut $end
+$var wire 1 2 xadc_drdy $end
+$var reg 32 K commit_count [31:0] $end
+$var wire 1 1 rst $end
+$var wire 1 M trig_fired $end
+$var wire 1 N trig_above $end
+$var wire 32 O trig_count [31:0] $end
+$var reg 1 A ext_we $end
+$var reg 6 B ext_idx [5:0] $end
+$var reg 32 C ext_wdata [31:0] $end
+$var reg 32 D ext_rdata [31:0] $end
+$var reg 1 E col_wr $end
+$var reg 1 J col_wr_bank $end
+$var reg 1 I disp_commit $end
+$var reg 10 F col_col [9:0] $end
+$var reg 10 G col_min [9:0] $end
+$var reg 10 H col_max [9:0] $end
+$var reg 1 3 adc_en $end
+$var reg 1 4 adc_rd_en $end
+$var reg 16 5 adc_rd_data [15:0] $end
+$var reg 16 6 adc_last [15:0] $end
+$var reg 11 7 adc_level [10:0] $end
+$var reg 1 8 adc_full $end
+$var reg 1 9 adc_ovf $end
+$var reg 32 : adc_cnt [31:0] $end
+$var reg 16 Q trig_th [15:0] $end
+$var reg 1 P trig_en $end
+$var reg 16 R meas_min [15:0] $end
+$var reg 16 S meas_max [15:0] $end
+$var reg 16 T meas_mean [15:0] $end
+$var reg 32 U meas_cnt [31:0] $end
+$var reg 1 ; adc_stb $end
+$var reg 1 < sample_valid $end
+$var wire 1 L frame_tick $end
+$scope module u_soc $end
+$var reg 1 V cpu_rst $end
+$var reg 32 ] mmio_rdata [31:0] $end
+$var reg 1 ^ bus_hit_mmio $end
+$var reg 6 \ bus_mmio_idx [5:0] $end
+$var reg 32 Z perip_addr [31:0] $end
+$var reg 1 Y perip_wen $end
+$var reg 32 [ perip_wdata [31:0] $end
+$var reg 1 X perip_ren $end
+$var reg 1 _ uart_busy $end
+$var reg 8 a con_rx_data [7:0] $end
+$var reg 1 ` con_rx_valid $end
+$var reg 4 c rx_cnt [3:0] $end
+$var reg 1 e rx_ovf $end
+$var reg 1 b rx_avail $end
+$var reg 1 d rx_pop $end
+$var reg 7 W led_reg [6:0] $end
+$upscope $end
+$scope module u_xadc $end
+$var reg 2 = st $end
+$var reg 16 > rx [15:0] $end
+$var wire 1 ? do_wr $end
+$var reg 1 @ do_rd $end
+$upscope $end
+$scope module u_display $end
+$var reg 1 k bank_r $end
+$var reg 1 l bank_r_s1 $end
+$var reg 1 m bank_r_s2 $end
+$var reg 1 f commit_tgl $end
+$var reg 1 g commit_s1 $end
+$var reg 1 h commit_s2 $end
+$var reg 1 i commit_s3 $end
+$var reg 1 j commit_pend $end
+$var reg 1 o de_d $end
+$var wire 1 n trace_on $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+1"
+x#
+bx $
+x%
+b0 &
+b0 '
+bx (
+x)
+x*
+x+
+bx ,
+b0xxx1 -
+bx .
+0/
+b0 0
+11
+02
+x3
+x4
+bx 5
+bx 6
+bx 7
+x8
+x9
+bx :
+x;
+x<
+bx =
+bx >
+x?
+x@
+xA
+bx B
+bx C
+bx D
+xE
+bx F
+bx G
+bx H
+xI
+xJ
+bx K
+xL
+xM
+xN
+bx O
+xP
+bx Q
+bx R
+bx S
+bx T
+bx U
+1V
+bx W
+xX
+xY
+bx Z
+bx [
+bx \
+bx ]
+x^
+x_
+x`
+bx a
+xb
+bx c
+xd
+xe
+xf
+xg
+xh
+xi
+xj
+xk
+xl
+xm
+xn
+xo
+$end
+#10000
+1#
+b10110 $
+0%
+b0 (
+b1 -
+b0 .
+13
+04
+bx 5
+b0 6
+b0 7
+08
+09
+b0 :
+0;
+0<
+b0 =
+b0 >
+0?
+0@
+0A
+b0 B
+b0 C
+b0 D
+0E
+b0 F
+b0 G
+b0 H
+0I
+1J
+b0 K
+0M
+0N
+b0 O
+0P
+b100000000000 Q
+b0 R
+b0 S
+b0 T
+b0 U
+b0 W
+0X
+0Y
+b0 Z
+b0 [
+b0 \
+b0 ]
+0^
+0_
+0`
+b0 a
+0b
+b0 c
+0d
+0e
+0f
+0l
+0m
+#12500
+1)
+1*
+0+
+b0 ,
+0L
+0g
+0h
+0i
+0j
+0k
+xn
+0o
+#200000
+1!
+01
+#212500
+1o
+#230000
+0V
+#237500
+1+
+b100011010000000 ,
+#390000
+b10001000000000000 Z
+0^
+#410000
+0A
+b110001 B
+b0 D
+b10000100111000100 Z
+b110001 \
+b0 ]
+0^
+#430000
+0A
+b10 B
+b0 D
+b100000000000001000 Z
+b10 \
+b0xxxxxxxx ]
+0^
+#450000
+0A
+b0 B
+b0 D
+b100000000000000000 Z
+b0 \
+b0 ]
+0^
+#470000
+0A
+b100 B
+b0 D
+b10000000000010000 Z
+b100 \
+b0 ]
+0^
+#490000
+0A
+b110001 B
+b0 D
+b10000000111000100 Z
+b110001 \
+b0 ]
+0^
+#510000
+0A
+b110 B
+b0 D
+b10001000000011000 Z
+b110 \
+b0 ]
+0^
+#530000
+0A
+b10010 B
+b0 D
+b10000111001001000 Z
+b10010 \
+b0 ]
+0^
+#550000
+0A
+b0 B
+b0 D
+b0 Z
+b0 \
+b0 ]
+0^
+#570000
+0A
+b110001 B
+b0 D
+1Y
+b10000000111000100 Z
+b110001 \
+b0 ]
+0^
+#590000
+0A
+b110010 B
+b0 D
+0Y
+b10000000111001000 Z
+b110010 \
+b0 ]
+0^
+#610000
+0A
+b1000 B
+b0 D
+b100000 Z
+b1000 \
+b0 ]
+0^
+#730000
+0A
+b0 B
+b0 D
+b0 Z
+b0 \
+b0 ]
+0^
+#750000
+0A
+b110010 B
+b0 D
+1Y
+b10000000111001000 Z
+b110010 \
+b0 ]
+0^
+#770000
+0A
+b110011 B
+b0 D
+0Y
+b10000000111001100 Z
+b110011 \
+b0 ]
+0^
+#790000
+0A
+b1000 B
+b0 D
+b100000 Z
+b1000 \
+b0 ]
+0^
+#910000
+0A
+b0 B
+b0 D
+b0 Z
+b0 \
+b0 ]
+0^
+#930000
+0A
+b110011 B
+b0 D
+1Y
+b10000000111001100 Z
+b110011 \
+b0 ]
+0^
+#950000
+0A
+b110100 B
+b0 D
+0Y
+b10000000111010000 Z
+b110100 \
+b0 ]
+0^
+#970000
+0A
+b1000 B
+b0 D
+b100000 Z
+b1000 \
+b0 ]
+0^

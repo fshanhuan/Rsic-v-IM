@@ -1,0 +1,31 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2022.2 (win64) Build 3671981 Fri Oct 14 05:00:03 MDT 2022
+| Date         : Tue Dec  8 01:02:51 2026
+| Host         : LAPTOP-0S2B83SE running 64-bit major release  (build 9200)
+| Command      : report_high_fanout_nets -file D:/scope_io_physical/high_fanout.rpt
+| Design       : board_top_rec
+| Device       : xc7z020
+------------------------------------------------------------------------------------
+
+High Fan-out Nets Information
+
+1. Summary
+----------
+
++------------------------------------------------------+--------+-------------+
+| Net Name                                             | Fanout | Driver Type |
++------------------------------------------------------+--------+-------------+
+| u_scope/u_soc/reset_sync_inst/cpu_rst                |  21268 | LUT1        |
+| u_scope/u_soc/reset_sync_inst/sync_ff2               |   8263 | FDRE        |
+| u_scope/u_soc/u_cpu/EXU_Inst0/LSU_ready              |   2798 | LUT3        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/mem_wen_reg_pipe_reg_1 |   1025 | LUT5        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/mem_wen_reg_pipe_reg_2 |   1025 | LUT5        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/mem_wen_reg_pipe_reg_3 |   1025 | LUT5        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/mem_wen_reg_pipe_reg_4 |   1025 | LUT5        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/mem_wen_reg_pipe_reg_5 |   1025 | LUT5        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/p_0_in[0]              |   1025 | LUT5        |
+| u_scope/u_soc/u_cpu/LSU_Inst0/mem_wen_reg_pipe_reg_0 |   1023 | LUT5        |
++------------------------------------------------------+--------+-------------+
+
+

@@ -1,0 +1,35 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2022.2 (win64) Build 3671981 Fri Oct 14 05:00:03 MDT 2022
+| Date         : Tue Dec  8 01:02:54 2026
+| Host         : LAPTOP-0S2B83SE running 64-bit major release  (build 9200)
+| Command      : report_cdc -details -file D:/scope_io_physical/cdc.rpt
+| Design       : board_top_rec
+| Device       : 7z020-clg484
+| Speed File   : -1  PRODUCTION 1.12 2019-11-22
+------------------------------------------------------------------------------------
+
+CDC Report
+
+ID     Severity  Count  Description
+-----  --------  -----  ------------------------------------------
+CDC-3  Info          4  1-bit synchronized with ASYNC_REG property
+
+Source Clock: input port clock
+Destination Clock: clk40_raw
+CDC Type: No Common Primary Clock
+
+Row  ID     Severity  Description                                 Depth  Exception   Source (From)  Destination (To)
+---  -----  --------  ------------------------------------------  -----  ----------  -------------  ----------------
+  1  CDC-3  Info      1-bit synchronized with ASYNC_REG property      3  False Path  btn_rst_n      reset40_reg[0]/D
+
+Source Clock: input port clock
+Destination Clock: clk50_raw
+CDC Type: No Common Primary Clock
+
+Row  ID     Severity  Description                                 Depth  Exception   Source (From)  Destination (To)
+---  -----  --------  ------------------------------------------  -----  ----------  -------------  -----------------------------------------
+  1  CDC-3  Info      1-bit synchronized with ASYNC_REG property      3  False Path  btn_rst_n      reset50_reg[0]/D
+  2  CDC-3  Info      1-bit synchronized with ASYNC_REG property      2  False Path  sw_external    sw_s1_reg/D
+  3  CDC-3  Info      1-bit synchronized with ASYNC_REG property      2  False Path  uart_rx        u_scope/u_soc/uart_rx_con_inst/rx_m_reg/D
+

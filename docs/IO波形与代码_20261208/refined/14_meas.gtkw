@@ -1,0 +1,36 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/14_meas.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 1
+tb_io_blocks.clk
+@22
+[color] 4
+tb_io_blocks.sample[15:0]
+@28
+[color] 4
+tb_io_blocks.sample_stb
+@24
+[color] 4
+tb_io_blocks.u_meas.cnt[9:0]
+@22
+[color] 4
+tb_io_blocks.u_meas.acc[31:0]
+@22
+[color] 4
+tb_io_blocks.min_v[15:0]
+@22
+[color] 4
+tb_io_blocks.max_v[15:0]
+@22
+[color] 4
+tb_io_blocks.mean_v[15:0]
+@22
+[color] 4
+tb_io_blocks.vpp[15:0]
+@24
+[color] 4
+tb_io_blocks.win_cnt[31:0]

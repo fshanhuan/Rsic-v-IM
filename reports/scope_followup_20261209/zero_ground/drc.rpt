@@ -1,0 +1,113 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2022.2 (win64) Build 3671981 Fri Oct 14 05:00:03 MDT 2022
+| Date         : Tue Dec  8 00:09:59 2026
+| Host         : LAPTOP-0S2B83SE running 64-bit major release  (build 9200)
+| Command      : report_drc -file D:/scope_zero_ground/artifacts/drc.rpt
+| Design       : board_top_rec
+| Device       : xc7z020clg484-1
+| Speed File   : -1
+| Design State : Fully Routed
+------------------------------------------------------------------------------------
+
+Report DRC
+
+Table of Contents
+-----------------
+1. REPORT SUMMARY
+2. REPORT DETAILS
+
+1. REPORT SUMMARY
+-----------------
+            Netlist: netlist
+          Floorplan: impl_1
+      Design limits: <entire design considered>
+           Ruledeck: default
+             Max violations: <unlimited>
+             Violations found: 15
++--------+----------+------------------------+------------+
+| Rule   | Severity | Description            | Violations |
++--------+----------+------------------------+------------+
+| DPIP-1 | Warning  | Input pipelining       | 7          |
+| DPOP-1 | Warning  | PREG Output pipelining | 4          |
+| DPOP-2 | Warning  | MREG Output pipelining | 4          |
++--------+----------+------------------------+------------+
+
+2. REPORT DETAILS
+-----------------
+DPIP-1#1 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag/A[29:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPIP-1#2 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag/B[17:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPIP-1#3 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0 input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0/A[29:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPIP-1#4 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0 input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0/B[17:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPIP-1#5 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1 input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1/A[29:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPIP-1#6 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1 input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1/B[17:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPIP-1#7 Warning
+Input pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__2 input u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__2/B[17:0] is not pipelined. Pipelining DSP48 input will improve performance.
+Related violations: <none>
+
+DPOP-1#1 Warning
+PREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag output u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag/P[47:0] is not pipelined (PREG=0). Pipelining the DSP48 output will improve performance and often saves power so it is suggested whenever possible to fully pipeline this function.  If this DSP48 function was inferred, it is suggested to describe an additional register stage after this function.  If the DSP48 was instantiated in the design, it is suggested to set the PREG attribute to 1.
+Related violations: <none>
+
+DPOP-1#2 Warning
+PREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0 output u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0/P[47:0] is not pipelined (PREG=0). Pipelining the DSP48 output will improve performance and often saves power so it is suggested whenever possible to fully pipeline this function.  If this DSP48 function was inferred, it is suggested to describe an additional register stage after this function.  If the DSP48 was instantiated in the design, it is suggested to set the PREG attribute to 1.
+Related violations: <none>
+
+DPOP-1#3 Warning
+PREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1 output u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1/P[47:0] is not pipelined (PREG=0). Pipelining the DSP48 output will improve performance and often saves power so it is suggested whenever possible to fully pipeline this function.  If this DSP48 function was inferred, it is suggested to describe an additional register stage after this function.  If the DSP48 was instantiated in the design, it is suggested to set the PREG attribute to 1.
+Related violations: <none>
+
+DPOP-1#4 Warning
+PREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__2 output u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__2/P[47:0] is not pipelined (PREG=0). Pipelining the DSP48 output will improve performance and often saves power so it is suggested whenever possible to fully pipeline this function.  If this DSP48 function was inferred, it is suggested to describe an additional register stage after this function.  If the DSP48 was instantiated in the design, it is suggested to set the PREG attribute to 1.
+Related violations: <none>
+
+DPOP-2#1 Warning
+MREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag multiplier stage u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag/P[47:0] is not pipelined (MREG=0). Pipelining the multiplier function will improve performance and will save significant power so it is suggested whenever possible to fully pipeline this function.  If this multiplier was inferred, it is suggested to describe an additional register stage after this function.  If there is no registered adder/accumulator following the multiply function, two pipeline stages are suggested to allow both the MREG and PREG registers to be used.  If the DSP48 was instantiated in the design, it is suggested to set both the MREG and PREG attributes to 1 when performing multiply functions.
+Related violations: <none>
+
+DPOP-2#2 Warning
+MREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0 multiplier stage u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__0/P[47:0] is not pipelined (MREG=0). Pipelining the multiplier function will improve performance and will save significant power so it is suggested whenever possible to fully pipeline this function.  If this multiplier was inferred, it is suggested to describe an additional register stage after this function.  If there is no registered adder/accumulator following the multiply function, two pipeline stages are suggested to allow both the MREG and PREG registers to be used.  If the DSP48 was instantiated in the design, it is suggested to set both the MREG and PREG attributes to 1 when performing multiply functions.
+Related violations: <none>
+
+DPOP-2#3 Warning
+MREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1 multiplier stage u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__1/P[47:0] is not pipelined (MREG=0). Pipelining the multiplier function will improve performance and will save significant power so it is suggested whenever possible to fully pipeline this function.  If this multiplier was inferred, it is suggested to describe an additional register stage after this function.  If there is no registered adder/accumulator following the multiply function, two pipeline stages are suggested to allow both the MREG and PREG registers to be used.  If the DSP48 was instantiated in the design, it is suggested to set both the MREG and PREG attributes to 1 when performing multiply functions.
+Related violations: <none>
+
+DPOP-2#4 Warning
+MREG Output pipelining  
+DSP u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__2 multiplier stage u_scope/u_soc/u_cpu/EXU_Inst0/MDU_i0/prod_mag__2/P[47:0] is not pipelined (MREG=0). Pipelining the multiplier function will improve performance and will save significant power so it is suggested whenever possible to fully pipeline this function.  If this multiplier was inferred, it is suggested to describe an additional register stage after this function.  If there is no registered adder/accumulator following the multiply function, two pipeline stages are suggested to allow both the MREG and PREG registers to be used.  If the DSP48 was instantiated in the design, it is suggested to set both the MREG and PREG attributes to 1 when performing multiply functions.
+Related violations: <none>
+
+

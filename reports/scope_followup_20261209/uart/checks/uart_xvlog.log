@@ -1,0 +1,94 @@
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/add.sv" into library work
+INFO: [VRFC 10-311] analyzing module add
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/ALU.sv" into library work
+INFO: [VRFC 10-311] analyzing module ALU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/Branch_Predictor.sv" into library work
+INFO: [VRFC 10-311] analyzing module Branch_Predictor
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/clint.sv" into library work
+INFO: [VRFC 10-311] analyzing module clint
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/Control.sv" into library work
+INFO: [VRFC 10-311] analyzing module Control
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/CSR.sv" into library work
+INFO: [VRFC 10-311] analyzing module CSR
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/Data_hazard.sv" into library work
+INFO: [VRFC 10-311] analyzing module Data_hazard
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/DCache.sv" into library work
+INFO: [VRFC 10-311] analyzing module DCache
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/EXU.sv" into library work
+INFO: [VRFC 10-311] analyzing module EXU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/ICache.sv" into library work
+INFO: [VRFC 10-311] analyzing module ICache
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/IDU.sv" into library work
+INFO: [VRFC 10-311] analyzing module IDU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/IFU.sv" into library work
+INFO: [VRFC 10-311] analyzing module IFU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/LSU.sv" into library work
+INFO: [VRFC 10-311] analyzing module LSU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/MDU.sv" into library work
+INFO: [VRFC 10-311] analyzing module MDU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/MDU_pipelined.sv" into library work
+INFO: [VRFC 10-311] analyzing module MDU_pipelined
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/myCPU.sv" into library work
+INFO: [VRFC 10-311] analyzing module myCPU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/para.sv" into library work
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/plic_lite.sv" into library work
+INFO: [VRFC 10-311] analyzing module plic_lite
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/Reg.sv" into library work
+INFO: [VRFC 10-311] analyzing module Reg
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/Reg_Stack.sv" into library work
+INFO: [VRFC 10-311] analyzing module Reg_Stack
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/RegisterFile.sv" into library work
+INFO: [VRFC 10-311] analyzing module RegisterFile
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/sext.sv" into library work
+INFO: [VRFC 10-311] analyzing module sext
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/soc_map.sv" into library work
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/rtl/WBU.sv" into library work
+INFO: [VRFC 10-311] analyzing module WBU
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/board_top.sv" into library work
+INFO: [VRFC 10-311] analyzing module board_top
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/reset_sync.sv" into library work
+INFO: [VRFC 10-311] analyzing module reset_sync
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/sync_mem_dp.sv" into library work
+INFO: [VRFC 10-311] analyzing module sync_mem_dp
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/soc_bus.sv" into library work
+INFO: [VRFC 10-311] analyzing module soc_bus
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/uart_rx.sv" into library work
+INFO: [VRFC 10-311] analyzing module uart_rx
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/uart_tx.sv" into library work
+INFO: [VRFC 10-311] analyzing module uart_tx
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/boot_loader.sv" into library work
+INFO: [VRFC 10-311] analyzing module boot_loader
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/axil_slave.sv" into library work
+INFO: [VRFC 10-311] analyzing module axil_slave
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/dram_shared.sv" into library work
+INFO: [VRFC 10-311] analyzing module dram_shared
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/ps_ctrl.sv" into library work
+INFO: [VRFC 10-311] analyzing module ps_ctrl
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/rec_mmio.sv" into library work
+INFO: [VRFC 10-311] analyzing module rec_mmio
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/i2c_mmio.sv" into library work
+INFO: [VRFC 10-311] analyzing module i2c_mmio
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/i2c_master.sv" into library work
+INFO: [VRFC 10-311] analyzing module i2c_master
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/xadc_sampler.sv" into library work
+INFO: [VRFC 10-311] analyzing module xadc_sampler
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/meas_unit.sv" into library work
+INFO: [VRFC 10-311] analyzing module meas_unit
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/trigger_unit.sv" into library work
+INFO: [VRFC 10-311] analyzing module trigger_unit
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/scope_display.sv" into library work
+INFO: [VRFC 10-311] analyzing module scope_display
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/hdmi_timing.sv" into library work
+INFO: [VRFC 10-311] analyzing module hdmi_timing
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/hdmi_meas.sv" into library work
+INFO: [VRFC 10-311] analyzing module hdmi_meas
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/async_fifo.sv" into library work
+INFO: [VRFC 10-311] analyzing module async_fifo
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/font5x7.sv" into library work
+INFO: [VRFC 10-311] analyzing module font5x7
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/sync_mem.sv" into library work
+INFO: [VRFC 10-311] analyzing module sync_mem
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/board/recorder_core.sv" into library work
+INFO: [VRFC 10-311] analyzing module recorder_core
+INFO: [VRFC 10-2263] Analyzing SystemVerilog file "D:/scope_uart_20261208/sim/tb_scope_uart.sv" into library work
+INFO: [VRFC 10-311] analyzing module tb_scope_uart

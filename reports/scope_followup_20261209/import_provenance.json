@@ -1,0 +1,1646 @@
+[
+  {
+    "file": "validation/uart_scope/scope_uart_diag.c",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\scope_uart_diag.c",
+    "bytes": 3262,
+    "sha256": "1c9705fd22e0d9c249f13acce901c975392908a4332bef9ed7577e29946b4235"
+  },
+  {
+    "file": "validation/uart_scope/tb_scope_uart.sv",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\tb_scope_uart.sv",
+    "bytes": 4017,
+    "sha256": "d56fde4f7bb389de17b274d3b06af314f382d0c3d4b572f5c36979f482e7d60e"
+  },
+  {
+    "file": "validation/uart_scope/ScopeViewer.ps1",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\ScopeViewer.ps1",
+    "bytes": 8833,
+    "sha256": "0ca84432bd390d5d31a4a9701c6c581640647682888de5c9d7c7614c94dbc007"
+  },
+  {
+    "file": "validation/uart_scope/build_uart.ps1",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\build_uart.ps1",
+    "bytes": 1157,
+    "sha256": "ca5af0c0767f5e5450617d788d7dfb35cd9c60a8553041dfc1761e6b3aa46a4f"
+  },
+  {
+    "file": "validation/uart_scope/run_uart_sim.py",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\run_uart_sim.py",
+    "bytes": 1474,
+    "sha256": "17d460da7e2cfb951210549b1b2f08a76f75a8fcbf8c90bf99b240e32c21f70b"
+  },
+  {
+    "file": "validation/uart_scope/build_firmware_used.sh",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\build_firmware_used.sh",
+    "bytes": 830,
+    "sha256": "96d4be973a29194f295352e4f1c26e416ae2e5059c5e2ab7f0421a34ee6a241b"
+  },
+  {
+    "file": "validation/uart_scope/串口验证操作说明.md",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\串口验证操作说明.md",
+    "bytes": 8805,
+    "sha256": "009e33a1bc8d7536d245c9e801214dc88652bf2ecea0dc04b0501d7f35eca6b0"
+  },
+  {
+    "file": "validation/uart_scope/验证结果.md",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\验证结果.md",
+    "bytes": 2677,
+    "sha256": "3514328cc9c13cf955fcc78494081efee1f64fc80d4432b0d7b281e74f3387ee"
+  },
+  {
+    "file": "validation/uart_scope/真实仿真串口波形.png",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\真实仿真串口波形.png",
+    "bytes": 29988,
+    "sha256": "cceee6ea83ac099322c950a39cb20579493ce2f367d6e158448ab06655e533a5"
+  },
+  {
+    "file": "validation/uart_scope/查看器界面检查.png",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\查看器界面检查.png",
+    "bytes": 28169,
+    "sha256": "91759fbf260d4c67636b16ae89607a42145a0f5e2c6f05995dca74990cf4f4fc"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/checks/uart_build.log",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\checks\\uart_build.log",
+    "bytes": 244220,
+    "sha256": "de418c5c14c255043147a41eec6128fb743c60e6a3c1c277baa3e142f0d7afc7"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/checks/uart_transcript.txt",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\checks\\uart_transcript.txt",
+    "bytes": 10648,
+    "sha256": "b437c022d2b1c3cdd308d0b5f95053ec9c5a6a3dbcf8796cc4e025fa60233014"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/checks/uart_xelab.log",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\checks\\uart_xelab.log",
+    "bytes": 2303,
+    "sha256": "428119c9b42f4bcf96266c27db52104807a02a17b3f0a1cdc71f9ade9876c509"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/checks/uart_xsim.log",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\checks\\uart_xsim.log",
+    "bytes": 868,
+    "sha256": "debf8715525f97d9752f0520b4937b674ffd37464eb64f581ccadf6c9ace4dea"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/checks/uart_xvlog.log",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\checks\\uart_xvlog.log",
+    "bytes": 7479,
+    "sha256": "8ba5b49d88166814e3e247586383cb25f1812bfc1c1d3385f2766ba7f714eabd"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/boot_uart_dram.hex",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\boot_uart_dram.hex",
+    "bytes": 294912,
+    "sha256": "5210e042bfb5034bf4b9b7a2fa6eabd49c2ecfd5cfa7f2e8cc4383f17549c724"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/boot_uart_irom.hex",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\boot_uart_irom.hex",
+    "bytes": 147456,
+    "sha256": "07310cfd8b881df1548a834a87ee61a94134c09dc66c9dcb0d73a3a564f05cd8"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/drc.rpt",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\drc.rpt",
+    "bytes": 8617,
+    "sha256": "8b640f90590a0e8f0ec8e58f8851b622cdade1b0f5fca359c56809321d1e76d0"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/io.rpt",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\io.rpt",
+    "bytes": 150093,
+    "sha256": "e605c3ddc4ffa1b7ac04a17297f089b1455ffe697d4c2aa0c3188d660b114cac"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/scope_uart_diag.dis",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\scope_uart_diag.dis",
+    "bytes": 32971,
+    "sha256": "ebf6b715191eac7de2954506a27c03a7a2e1b09c00d4d718127ca0938b444489"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/timing_summary.rpt",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\timing_summary.rpt",
+    "bytes": 91866,
+    "sha256": "2da400255a191114fdac17296faf3c62d1ccb0d6c12cb147ad1ac4b69f02d7c4"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/utilization.rpt",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\artifacts\\utilization.rpt",
+    "bytes": 11447,
+    "sha256": "03d24da1991a9d747224cc6e9dad1f52e90040179f4fe59df11b20380fa1f923"
+  },
+  {
+    "file": "reports/scope_followup_20261209/uart/original_release_manifest.json",
+    "source": "D:\\scope_uart_20261208\\UART_Test_Package\\release_manifest.json",
+    "bytes": 2123,
+    "sha256": "9065fade737b5cc00c3e5834c7b53b4501c2d529e179218a7a93faaa07dc48b7"
+  },
+  {
+    "file": "validation/zero_ground/scope_zero_test.c",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\scope_zero_test.c",
+    "bytes": 1952,
+    "sha256": "47db09568e886725464678b905d533865174a9cfcb60e40ebadacdf64a96800f"
+  },
+  {
+    "file": "validation/zero_ground/tb_scope_zero.sv",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\tb_scope_zero.sv",
+    "bytes": 3052,
+    "sha256": "9b75717d849329532c2c9a693a30d453e4e7e877cf07a270e34b0f4b5f9bb761"
+  },
+  {
+    "file": "validation/zero_ground/run_zero_xsim.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\run_zero_xsim.py",
+    "bytes": 1889,
+    "sha256": "b5e07998a9694a4f2a22bf03541906624362c8c261e736c15437e6eac2485af5"
+  },
+  {
+    "file": "validation/zero_ground/verify_zero.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\verify_zero.py",
+    "bytes": 1738,
+    "sha256": "46f54a16eb4ae77e3cb67854574c4ce41f06fc57f25d9d598d9c02a7119f7fdd"
+  },
+  {
+    "file": "validation/zero_ground/使用说明.md",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\使用说明.md",
+    "bytes": 4268,
+    "sha256": "99d78cbf0fbf158f04de8df3f283e5b1db879980f4feb5005db925bea59f6f58"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_boot_pack.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_boot_pack.log",
+    "bytes": 852,
+    "sha256": "be052463e89c38b8664371ace04d862195a5f1378474632ceabf3e767356695c"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_boot_verify.txt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_boot_verify.txt",
+    "bytes": 270,
+    "sha256": "1dd49df4f54f234c3de860bcab9d427af719bbd8254f28810dc783f139cb56a4"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_build.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_build.log",
+    "bytes": 243259,
+    "sha256": "17dbe606425b7a1fa0533acc2f2b83ad47235d129d9ae23fb8e4d066603fde93"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_0.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_0.log",
+    "bytes": 850,
+    "sha256": "2eb75d424e1f324c09eb944d776dff1f6f26d76a0c6e7fd88f4c08536b9d8933"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_1.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_1.log",
+    "bytes": 839,
+    "sha256": "4405fc0e5dc65e635c312bcc566c43282089b10f22c3dcfbd9af4a9a8653713c"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_2.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_2.log",
+    "bytes": 839,
+    "sha256": "9e863d0caf4113d513fd9b572882efb1c984712262adf4387414e54bb0c26600"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_3.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_3.log",
+    "bytes": 840,
+    "sha256": "31ed14a1adbc7cf1220cc44db6bde896012f796354e5da67c94c655dce2e3020"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_5.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_5.log",
+    "bytes": 634,
+    "sha256": "9a03b28bdaeb6b3b378f4a84bba4e878f13d97d9f62ce2e7d22958e7888bb94d"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_6.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_6.log",
+    "bytes": 850,
+    "sha256": "4b72e14d08c5baa5533a4532c9587ae84cf161790e7a44232aa6c2ca13af2d5d"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_case_7.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_case_7.log",
+    "bytes": 635,
+    "sha256": "0d7b70ce98bad0e90467061007694785d8f79e38726a122b680895e07bd30c13"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_release.json",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_release.json",
+    "bytes": 703,
+    "sha256": "f4ef2880a64dccc0bdc9ce35f180bd644c13797e5116a2bda6622c0aba8ac664"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_results.json",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_results.json",
+    "bytes": 399,
+    "sha256": "2be13fff6882f1b97ac2c3a48f9cb266f21a4ddc103c8bcbe98d147a26c2d7b4"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_xelab.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_xelab.log",
+    "bytes": 2299,
+    "sha256": "1087adecdc79072053fee8f8e1ef5ccc6caa103745c988ca071939f391d35005"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/checks/zero_xvlog.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\checks\\zero_xvlog.log",
+    "bytes": 7383,
+    "sha256": "de01df356ae20ac01ba33a25ab2cc019c25357b1daec74ca41c4a89fabbad63e"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/drc.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\artifacts\\drc.rpt",
+    "bytes": 8615,
+    "sha256": "c4c094ec1916fe86bef248cfbf36a422d66026cc59f58b6b51d1843c1e3697c5"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/io.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\artifacts\\io.rpt",
+    "bytes": 150091,
+    "sha256": "901f99154b5eb42c1d4d96598bf774c55f18f35db97904d0acc17f8f8066f014"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/timing_summary.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\artifacts\\timing_summary.rpt",
+    "bytes": 91860,
+    "sha256": "8c7972679dc790d7dc9b16b1921a794028a7b474cc5c6167d07dfc5401039e6f"
+  },
+  {
+    "file": "reports/scope_followup_20261209/zero_ground/utilization.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_zero\\artifacts\\utilization.rpt",
+    "bytes": 11441,
+    "sha256": "38ebc2e0a8165f5605bca6f568ca26933d4febf31ad14f866d15426ae498aa05"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/checks/boot_headers.txt",
+    "source": "D:\\scope_tf_rebuild_20261206\\checks\\boot_headers.txt",
+    "bytes": 5309,
+    "sha256": "60af1c144822f1db066e37ddf434d965e2d603be44edaa8b593c3a5df1bbbece"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/checks/boot_pack.log",
+    "source": "D:\\scope_tf_rebuild_20261206\\checks\\boot_pack.log",
+    "bytes": 860,
+    "sha256": "b1b7ea4cf802b637477d53dfeed5659eb20c6e8a7e476a9e4559a8572a0aa4f3"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/checks/boot_verify.txt",
+    "source": "D:\\scope_tf_rebuild_20261206\\checks\\boot_verify.txt",
+    "bytes": 270,
+    "sha256": "105af205a67502f1a380936b8f8f4f6c0eec7818bbec25b0d832868beb2d0229"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/checks/release_checks.json",
+    "source": "D:\\scope_tf_rebuild_20261206\\checks\\release_checks.json",
+    "bytes": 5360,
+    "sha256": "90ccf295a74217e378429133b4a246540fdac4f65259b48c440208ce627625f0"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/checks/tb_scope_system.log",
+    "source": "D:\\scope_tf_rebuild_20261206\\checks\\tb_scope_system.log",
+    "bytes": 496,
+    "sha256": "022daef46a9a9334149d5e58933209b3d4d1abf6c742168168257dedfcfa9663"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/checks/tb_scope_system_compile.log",
+    "source": "D:\\scope_tf_rebuild_20261206\\checks\\tb_scope_system_compile.log",
+    "bytes": 9821,
+    "sha256": "c3ac57477243731556bda27fccc56faa09287d0058b9cfa582d4a0a860e02e99"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/drc.rpt",
+    "source": "D:\\scope_tf_rebuild_20261206\\artifacts\\drc.rpt",
+    "bytes": 8623,
+    "sha256": "4b7a3be14143be38d94449aeb887ad3cb9152ca184c263f10739daea1ef354b4"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/io.rpt",
+    "source": "D:\\scope_tf_rebuild_20261206\\artifacts\\io.rpt",
+    "bytes": 150099,
+    "sha256": "1a46ecfc238117de9eb7c2130a49c60ee8339ba6397e9e6ff169787239ca4d0b"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/timing_summary.rpt",
+    "source": "D:\\scope_tf_rebuild_20261206\\artifacts\\timing_summary.rpt",
+    "bytes": 91884,
+    "sha256": "803f4f34471c8ddd28c6e1445841343c54ecd698afd4a056a3c83bd65ce9b4ba"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/utilization.rpt",
+    "source": "D:\\scope_tf_rebuild_20261206\\artifacts\\utilization.rpt",
+    "bytes": 11465,
+    "sha256": "a95d9a26b8507e236b400f71f64a75af5792320c7b01327e67cebce55bd892e3"
+  },
+  {
+    "file": "validation/tf_rebuild/build_arm.ps1",
+    "source": "D:\\scope_tf_rebuild_20261206\\arm_rebuild\\build_arm.ps1",
+    "bytes": 1453,
+    "sha256": "706e323f2e736d5d080e378a4d54b2b13aecb9406b303de9fc6a6610f1a9f90f"
+  },
+  {
+    "file": "validation/tf_rebuild/build_arm.tcl",
+    "source": "D:\\scope_tf_rebuild_20261206\\arm_rebuild\\build_arm.tcl",
+    "bytes": 530,
+    "sha256": "7ce9ae87b22c2ed636e56b3200554bc26575c5ccff7b67aae711fb94d521a987"
+  },
+  {
+    "file": "validation/tf_rebuild/arm_idle.c",
+    "source": "D:\\scope_tf_rebuild_20261206\\arm_rebuild\\arm_idle.c",
+    "bytes": 377,
+    "sha256": "2b7736ed17bc91d7bbf589e1f54c2f477c214339ca42c048d85cc238c71791cb"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/arm/arm_app_build.log",
+    "source": "D:\\scope_tf_rebuild_20261206\\arm_rebuild\\arm_app_build.log",
+    "bytes": 14697,
+    "sha256": "03b052cafe48acf738b137b5163560c9afd7c1b4b92b75f5b718af74c0ad3941"
+  },
+  {
+    "file": "reports/scope_followup_20261209/tf_rebuild/arm/arm_build.log",
+    "source": "D:\\scope_tf_rebuild_20261206\\arm_rebuild\\arm_build.log",
+    "bytes": 6012,
+    "sha256": "c53ba7709e8c1265b95abea462b5abe14921919eeb95bd1ca3c9141fede0119c"
+  },
+  {
+    "file": "validation/tf_rebuild/verify_build.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_tf_rebuild_20261206\\verify_build.py",
+    "bytes": 1948,
+    "sha256": "8ae9a9d8e587c58454450308217742c6c50916c592ada2784a509c28b37acf28"
+  },
+  {
+    "file": "validation/tf_rebuild/重建与上板说明.md",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_tf_rebuild_20261206\\重建与上板说明.md",
+    "bytes": 2570,
+    "sha256": "eab4f9556ed01eb2af07c23a9dbe557d393860615dcde4994a98a098f4e1310a"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/capture_io.tcl",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\capture_io.tcl",
+    "bytes": 1281,
+    "sha256": "5be3aa5926eb15bded9c256a5fac59929dbc04e33ced988c8d9ed9e2d7481a25"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/CPU与MMIO结构.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\CPU与MMIO结构.png",
+    "bytes": 265469,
+    "sha256": "d2d43e12ad756fbfa5e965250229d355205146195a6c376fe72f09e710a02942"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/CPU与MMIO结构.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\CPU与MMIO结构.svg",
+    "bytes": 7870,
+    "sha256": "7124aca922921d0739cbd51f015444a3dd42590ee1699482eb40cb3873554c10"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/io_review.vcd",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\io_review.vcd",
+    "bytes": 1116342,
+    "sha256": "3e5f7c4547ecab5dd5f5fe54c5939daa4d31d219bed5cf5e7cbed93cdc611577"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/io_review_capture.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\io_review_capture.log",
+    "bytes": 2027,
+    "sha256": "03774c73652a0a346bfe9232022241a9f6f58aa6d5af6395f88e2c90d17b667b"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/make_html.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\make_html.py",
+    "bytes": 3341,
+    "sha256": "cc384c979f050e7e787a55997132e2e88edab759a526fee2bc314dab3e539b6e"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/make_review.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\make_review.py",
+    "bytes": 14995,
+    "sha256": "d867e7152d71eb16c547f0f07cda0f15e277f05252600f22e3c37b0a025f6b03"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/cdc.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\cdc.rpt",
+    "bytes": 1999,
+    "sha256": "e433990ea40a63b8770e66e83ac8f2e2524dd8ae016a2d4c98ddc942c4ba1fcc"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/clock_interaction.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\clock_interaction.rpt",
+    "bytes": 1702,
+    "sha256": "3dcd7059774cb840a63f2083ab428efd32fd779b5a2948e91e422efd5bb78519"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/congestion.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\congestion.rpt",
+    "bytes": 2276,
+    "sha256": "e1ec8c17bc9f6984dd92aed6d24a69b2988db0089f8f268854c9e3e3f12bc64a"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/control_sets.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\control_sets.rpt",
+    "bytes": 107877,
+    "sha256": "339d7b9de39fa128bfd8450d2a2b9e73f2db8ac11023a26e399d4c67a14c79bc"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/drc.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\drc.rpt",
+    "bytes": 8630,
+    "sha256": "1f0002b2b20347d473305d44e3053ddece44e01af96cda0782726e0ee403f2b3"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/high_fanout.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\high_fanout.rpt",
+    "bytes": 1743,
+    "sha256": "d55f3cdc197687d8a53bead648a55e1b257fa571ce2e300edabe96406ba52303"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/io_physical_console.log",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\io_physical_console.log",
+    "bytes": 4988,
+    "sha256": "d8243f40e3c70aec8df1817aec02df9de6a69a7b993ec62adbd6638a20075973"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/methodology.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\methodology.rpt",
+    "bytes": 46615,
+    "sha256": "4f39e34db260f6392892a5aecf372dc0cb56789ae1dfd18f018d4b0a78c8a709"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/timing_summary.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\timing_summary.rpt",
+    "bytes": 91830,
+    "sha256": "8cf7daa610402c83b04498479bc571e956f5ddc898f4722560b820fe667e5e8b"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/physical_reports/utilization_hierarchical.rpt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\physical_reports\\utilization_hierarchical.rpt",
+    "bytes": 10760,
+    "sha256": "38cda99eb9a6cdedaa8a1302934f20f1264e5b0abe8ceabbc7fdb54753f7a171"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/README.md",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\README.md",
+    "bytes": 1178,
+    "sha256": "a814d222e85073fd488693e9b6de0b7c3e9a42bcf7f97be541bf3ceeba1703c0"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/redraw_top_bus.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\redraw_top_bus.py",
+    "bytes": 7694,
+    "sha256": "95cfdc3f34d25af1a9201983d0f39447c54e97cbb71f131a331bcc6c5129d500"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/redraw_top_bus_zh.py",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\redraw_top_bus_zh.py",
+    "bytes": 7985,
+    "sha256": "341d7cba6a5a885748cf2c8181b0d28903c0a0f9d53dd01c4c1ee75acfd25cda"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/render_svg.js",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\render_svg.js",
+    "bytes": 447,
+    "sha256": "8fb1713cf4d3df60798277b77077c49d99db572632ca95a6206487b982a85c62"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/仿真输入一致性.json",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\仿真输入一致性.json",
+    "bytes": 7873,
+    "sha256": "e06bebed519fd21593a9743dcf6093da4432ec8e6977a64068f7b33c5443adf0"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/框图连线位宽说明.md",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\框图连线位宽说明.md",
+    "bytes": 3097,
+    "sha256": "70cb873ebd56bd7c6950b8b77c1086667a84a699494fd94627310780329066cd"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/检查总览.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\检查总览.png",
+    "bytes": 490701,
+    "sha256": "6d2476d553bd2df174b80e681988c700a3ef83bc45db8ed763f00885d8d0292f"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形1_DRP采样.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形1_DRP采样.png",
+    "bytes": 183347,
+    "sha256": "6e5ca79955ed6d1c2e7826677794a9ce6832cb8910fff583c6ae73562793f421"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形1_DRP采样.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形1_DRP采样.svg",
+    "bytes": 10872,
+    "sha256": "7a72a48a660af7c2a61fcd9c4bc289650cee4f8ce696e3c2837d1dbb49417f22"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形2_MMIO读与弹出.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形2_MMIO读与弹出.png",
+    "bytes": 263722,
+    "sha256": "a3134e287336c274af8098a419b4d8436d56f1a9fb4a89840c642a66692a71a5"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形2_MMIO读与弹出.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形2_MMIO读与弹出.svg",
+    "bytes": 38041,
+    "sha256": "d0806da2fd6c061f2113029b91efdd0b3c476232aac6f91b9cd0f8be479aa1d1"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形3_换帧握手示意.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形3_换帧握手示意.png",
+    "bytes": 130709,
+    "sha256": "0c34dc2c60d7632c52dde4f6a80cf35a1bd794d2678e0fb911c36bfa4a2f1f7b"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形3_换帧握手示意.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形3_换帧握手示意.svg",
+    "bytes": 4080,
+    "sha256": "f857feba4ac2f89fee2bfdf27fae5850faaefc192aef51b363892c51b4121862"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形4_UART帧示意.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形4_UART帧示意.png",
+    "bytes": 99206,
+    "sha256": "43353ad620343d9b697dab361e68d3927f65c866e70d67514b87db94e0b7593a"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形4_UART帧示意.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形4_UART帧示意.svg",
+    "bytes": 3078,
+    "sha256": "0069853e517fdfc581f8ae1cdc568871570b5286ebb18c37127b3b6e2f1d63ca"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/波形窗口.json",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\波形窗口.json",
+    "bytes": 2160,
+    "sha256": "58eed0bcc5969603e9205f2ea6fee5e6802099b2d5c1349e803599d503c11fac"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/源码核对清单.json",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\源码核对清单.json",
+    "bytes": 2066,
+    "sha256": "9740fcbf1cee179421eed79b5e570efc30faec6b389e44818c3c87872ffba67e"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/物理实现检查.tcl",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\物理实现检查.tcl",
+    "bytes": 1200,
+    "sha256": "b69d18ea2e3f9c2627e0462106732e40885fec17baf7fcc15259b05b61acc984"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/短窗口仿真计数.json",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\短窗口仿真计数.json",
+    "bytes": 433,
+    "sha256": "7d5027bbb4ce8aa04f3ec102fa8b01e600f968504c61340cc28c3f408ccdb456"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/示波器IO设计与验证分析.html",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\示波器IO设计与验证分析.html",
+    "bytes": 39103,
+    "sha256": "88ceff8ee559ce566ef786bb3d8679ef763ab1964bcd0b3e32a31ae268718ecd"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/示波器IO设计与验证分析.md",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\示波器IO设计与验证分析.md",
+    "bytes": 32957,
+    "sha256": "81a7824a155fd6d871eec71be4aee55e8d268d64907ef99cc0a0e462e6da599e"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/课件逐页文本.txt",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\课件逐页文本.txt",
+    "bytes": 28479,
+    "sha256": "797b0a9f51fdf3474585f991c9c1811a896c1bf21c9ef89f0859a56e291d45d4"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/顶层框图_当前无屏版.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\顶层框图_当前无屏版.png",
+    "bytes": 710505,
+    "sha256": "5a272682c1d1f251798b91acded499bd980a93fda172f7eb8e67fa39c41728e0"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/顶层框图_当前无屏版.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\顶层框图_当前无屏版.svg",
+    "bytes": 27264,
+    "sha256": "7304587bad929a1c89bf0d37b3b7a42a35d9ce6295501d4a763819a3a9d99a95"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/顶层框图_当前无屏版_中文.png",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\顶层框图_当前无屏版_中文.png",
+    "bytes": 734074,
+    "sha256": "e8897fc07fcafbc26169a1e7a2803c11011cdb1c48a620c7776c6a68de187c10"
+  },
+  {
+    "file": "docs/IO设计与验证_20261208/顶层框图_当前无屏版_中文.svg",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\scope_io_review\\顶层框图_当前无屏版_中文.svg",
+    "bytes": 27542,
+    "sha256": "7e1f26a64a034946dab7a29f3108df5f2fa63c0abff2beade375cc2ac4330948"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/checks/decoded_io_uart.txt",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\checks\\decoded_io_uart.txt",
+    "bytes": 9837,
+    "sha256": "024c3bd6f30805447646c419a9e622fbcd7e71b187e7c7d501829affcf734037"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/checks/io_blocks_xsim.log",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\checks\\io_blocks_xsim.log",
+    "bytes": 1813,
+    "sha256": "eeafde8b6e97f808d2408040d1f47f4a3ababb2a78097bb82074058cbc747284"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/checks/io_datapath_xsim.log",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\checks\\io_datapath_xsim.log",
+    "bytes": 4090,
+    "sha256": "9a8fa156d5095817693ef60b14d1a844ce4918b1a63eade49ed7683329ffec75"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/checks/io_memory_xsim.log",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\checks\\io_memory_xsim.log",
+    "bytes": 1782,
+    "sha256": "78503effe60055ee573186749bb37fbf543520c78a5f2536c25a2fb92579f0e5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/checks/verification.json",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\checks\\verification.json",
+    "bytes": 451,
+    "sha256": "17c5b098f6f14a075d287257377ec782f292ccf29f0d9a128afe7e3c2793e83c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/figures.json",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\figures.json",
+    "bytes": 22626,
+    "sha256": "f0dc95e769eea3c3eef0225e7343246f9cd496375f621ba5a28e9e90d2cdb80f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/01_reset.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\01_reset.png",
+    "bytes": 150492,
+    "sha256": "2b75d23f3fcf9654ba15717213412cfe361318f9b3e2e086067b1a524ccde1ef"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/02_uart_rx.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\02_uart_rx.png",
+    "bytes": 122655,
+    "sha256": "69f2d087d949b4a638e69cd4feee21aa630a36c33087498c60c8276e85d5ca10"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/03_uart_mmio.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\03_uart_mmio.png",
+    "bytes": 252191,
+    "sha256": "f55b9346869f0657f7ba3573816d9338ff6e943e15059917545098bde1bd66de"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/04_drp.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\04_drp.png",
+    "bytes": 162913,
+    "sha256": "13149153320341097487185a730187ec9b27efc884c15f5c71c125dcdfac21b6"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/05_adc_mmio.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\05_adc_mmio.png",
+    "bytes": 276217,
+    "sha256": "308de148ad36d622374f4fbc803f584498fcf0560c469895b801915ae4b9bb8c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/06_column.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\06_column.png",
+    "bytes": 243929,
+    "sha256": "9b5f46794959f729641b61ea6c31b4e86a438711c4747208f79d71d67f8c22b2"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/07_trigger.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\07_trigger.png",
+    "bytes": 135888,
+    "sha256": "3868ac9ab9cc63307fd15c7e36b08c58c2eb5de4855a69bcbf5f86b31e6c0881"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/08_commit.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\08_commit.png",
+    "bytes": 141729,
+    "sha256": "b4ae892906240e54d57e4f5a8034a82463698a2cd27158b6e30fb95f9795e804"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/09_bank.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\09_bank.png",
+    "bytes": 123259,
+    "sha256": "44bbf5f955dbb37789966acf195de5cb2669542407e69a30488765fc34f263f1"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/10_video.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\10_video.png",
+    "bytes": 163876,
+    "sha256": "b6593eb5870a610f5e0a11e74e8364334e3e0c15cff02c21d4353945c3cfa91f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/11_uart_tx.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\11_uart_tx.png",
+    "bytes": 191234,
+    "sha256": "fba3841de743a4280b76088954f3a5222974cef7a659c449f02fa856a8575437"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/12_led.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\12_led.png",
+    "bytes": 201229,
+    "sha256": "5a6f1826a44a03d97b3a1d5b242f71e200ff180dbbbf90b1ffa80e21f89baa4a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/13_memory.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\13_memory.png",
+    "bytes": 308698,
+    "sha256": "3dd10f76ccd89207ed8fc5e9f045541a6a38a9f8da371fc2e1e95216315e7c78"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/14_meas.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\14_meas.png",
+    "bytes": 250860,
+    "sha256": "e44993dd122f808bd0967178ded77d3db5c34c4ee67d7ef7b97efd5e415cc892"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/images/15_text.png",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\images\\15_text.png",
+    "bytes": 243836,
+    "sha256": "de0896ab0e6b757276858d6c89ae809a48a00c0282c704701c768b48b6613172"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/index.html",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\index.html",
+    "bytes": 34660,
+    "sha256": "ded27fba0149dda5f872d7ea9e7c05d0eb03fcbbebdf1ec87804b367934ccd93"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/Open_Report.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\Open_Report.cmd",
+    "bytes": 39,
+    "sha256": "0edbd8f5b22789c3f11971244871f1b36e23f9e710fdc8b25ca6429165ec81be"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/raw/io_blocks.vcd.gz",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\raw\\io_blocks.vcd.gz",
+    "bytes": 42109,
+    "sha256": "5c688fe82d6e246920cc342667295c5527a46366552aeb029dcc44b2a6b1cc99"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/raw/io_datapath.vcd.gz",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\raw\\io_datapath.vcd.gz",
+    "bytes": 18232656,
+    "sha256": "821bde2e9a4e21a3d2d8436ae6669d51f94613a5a78a54b80f421b75d8c58f9d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/raw/io_memory.vcd.gz",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\raw\\io_memory.vcd.gz",
+    "bytes": 3762,
+    "sha256": "362d40cbc722aee446829d45f61ef4e22b96b9029221f47098d1841e070e6da2"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/README.md",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\README.md",
+    "bytes": 2118,
+    "sha256": "e6db237765e6c326932a7c8d4e32f6893e88acbf8598bea76e423b55053e0361"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/01_reset.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\01_reset.gtkw",
+    "bytes": 375,
+    "sha256": "49216058a4806c10896d6985e5ab95df3ac6248aa385eaf8d9d881ad1187e8e2"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/01_reset.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\01_reset.tcl",
+    "bytes": 97,
+    "sha256": "2cb8b09bddcd19fc36c85c33d3f131cd93518413fe973a2a5e96e2e4d245492c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/01_reset.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\01_reset.vcd",
+    "bytes": 5462,
+    "sha256": "80f00a9b8f7be3a0452efbff19e5307e84e9c9755742241cff29b4cc1cc0abdd"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/03_uart_mmio.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\03_uart_mmio.gtkw",
+    "bytes": 573,
+    "sha256": "c8e5006feb3514152205ecbd431c48b6055d9cc7fd376743d60a1cca10fc010a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/03_uart_mmio.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\03_uart_mmio.tcl",
+    "bytes": 118,
+    "sha256": "601ca273b84dd17dd3bf32f8b4b5de376c04a455dae47acd60da147a3271a17c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/03_uart_mmio.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\03_uart_mmio.vcd",
+    "bytes": 6285,
+    "sha256": "37dfd9fe99fbf02169f8584f9809439223ee2aa30a83b98087a8f9a93c474b92"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/05_adc_mmio.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\05_adc_mmio.gtkw",
+    "bytes": 662,
+    "sha256": "6bf1c1e9992b925af57123b3e892bffe02ce1df4348ececf6ad3702b03df0a5b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/05_adc_mmio.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\05_adc_mmio.tcl",
+    "bytes": 118,
+    "sha256": "09ed5e48d73684d2c1b7d6c7d1dd17d64bd08c90f88e41a8847c62f814121a6e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/05_adc_mmio.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\05_adc_mmio.vcd",
+    "bytes": 8081,
+    "sha256": "ef4b56d7a67c3c35eb0692f92b2456bf97af8cce0b52f35be225988364897f68"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/06_column.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\06_column.gtkw",
+    "bytes": 633,
+    "sha256": "467d0610b0b3aca027864b2d2432c37ac98177e2b470a2ca4beb34f0030f506f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/06_column.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\06_column.tcl",
+    "bytes": 118,
+    "sha256": "1afbef26d13639b69836809895a351250f73af04ebf3d32b980571e6ac388e05"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/06_column.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\06_column.vcd",
+    "bytes": 6373,
+    "sha256": "8d97ffd803e4fe0001a9ac830e35f34b053148ad517ff29abcd0f532277a1cb5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/11_uart_tx.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\11_uart_tx.gtkw",
+    "bytes": 396,
+    "sha256": "b05ffa8beef9879a95b8187c8f5695e1ac8a4f94c1db3dd9d15ba5b0a8cf5436"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/11_uart_tx.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\11_uart_tx.tcl",
+    "bytes": 118,
+    "sha256": "38dd3dedca0a8f05e794ba34c66b2b717ab0b0292d46a130cc35c29eff8e1930"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/11_uart_tx.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\11_uart_tx.vcd",
+    "bytes": 18287,
+    "sha256": "35fada2ee1fc1ad72e4dd8cf4ae8917175daa934cc8f72d8b1657a6de3409b14"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/13_memory.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\13_memory.gtkw",
+    "bytes": 664,
+    "sha256": "43972d833ed318f86fa8989688b5066ae4759344cc5373659dc4aaaeee18ab2f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/13_memory.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\13_memory.tcl",
+    "bytes": 106,
+    "sha256": "d4a8d01d8a59c0cbe21b6919f5fc90972748a523a6e3443391d6dab800d35600"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/13_memory.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\13_memory.vcd",
+    "bytes": 8183,
+    "sha256": "d853cf2f0ce2644c92001b74de4e3febeafdce61d009dfad2f01c5c19230fdd1"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/14_meas.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\14_meas.gtkw",
+    "bytes": 562,
+    "sha256": "b5012702569fd5d47dea48cb659ac4911b926098f205d0ae2071daa64eb6df97"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/14_meas.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\14_meas.tcl",
+    "bytes": 112,
+    "sha256": "04275a9d3f4e0089b0691ddf0d10c2430e39267fd54ac76ac2df5f1e0659e91d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/14_meas.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\14_meas.vcd",
+    "bytes": 2253,
+    "sha256": "fbbcabadce7cb6c922dfbb0e0da2f1d98c34c304fc7bdb3fe0ae4678feb60672"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/15_text.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\15_text.gtkw",
+    "bytes": 595,
+    "sha256": "555f55622243b83ad240293ebe7b608740a3add9b885f4166a4b7cc49fe5ebf0"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/15_text.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\15_text.tcl",
+    "bytes": 106,
+    "sha256": "8792abb3a2a292484c8f684d34924df0201f7d5bb87b30823e80701d8c88d642"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/refined/15_text.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\refined\\15_text.vcd",
+    "bytes": 2474,
+    "sha256": "dbbeeb661d49545d374de5247731b4ac5efcde1dbb591c7811749eb2458c4cad"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/report_data.json",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\report_data.json",
+    "bytes": 54303,
+    "sha256": "801d3304d04398cc3ed9dfed3d6e3907d245b1ea4165e7795442e17ae3a91271"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/01_reset.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\01_reset.jpg",
+    "bytes": 133187,
+    "sha256": "4c57525b0465628568556e51a3cdff69c3819a67924ad39839e48a49b8e7cb39"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/02_uart_rx.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\02_uart_rx.jpg",
+    "bytes": 127131,
+    "sha256": "c4845c8d9878c85015b9e20d8841ef0bb61bfef81c68e91dee27d960326a0f1d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/03_uart_mmio.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\03_uart_mmio.jpg",
+    "bytes": 157055,
+    "sha256": "3353f8d13d3a92827a1f1069f8e14650e5187b2fbd16e216be309bc37875e240"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/04_drp.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\04_drp.jpg",
+    "bytes": 142295,
+    "sha256": "1f7d8fac47287ff598887023f30cae352e6f66f19c07e3e7c52f4e3a85d7e60c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/05_adc_mmio.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\05_adc_mmio.jpg",
+    "bytes": 177487,
+    "sha256": "4a6bf3a7ad59632e1704f93f0a21138bd4cb1048d92baf0e522f5c91170a4f1e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/06_column.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\06_column.jpg",
+    "bytes": 159692,
+    "sha256": "833acb2500c1f9c609efa0081cee276d65a0869d473513239eb8423924e582fb"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/07_trigger.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\07_trigger.jpg",
+    "bytes": 137427,
+    "sha256": "bf62494df81cdc54df86706de43fb28a4b7b6450e95ede5a47249af2c595653b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/08_commit.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\08_commit.jpg",
+    "bytes": 133701,
+    "sha256": "77a910f0161c6e62f120ebe8611b99843673fedcc43a5c8ba1e7a83a6a4e9434"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/09_bank.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\09_bank.jpg",
+    "bytes": 124694,
+    "sha256": "2bd6871884746614e09a0d8f401bf12aa5d4573169c254f2866a56fe4ec9819d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/10_video.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\10_video.jpg",
+    "bytes": 130953,
+    "sha256": "46454cafab260d769e81c8bfa887f11e1f5313a981ab64f32cd6309cb70c128d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/11_uart_tx.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\11_uart_tx.jpg",
+    "bytes": 147240,
+    "sha256": "f14d906224c46b7f19389a1b15452eaa58d248fc0ee5a0c4722ec161f0e0bfb6"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/12_led.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\12_led.jpg",
+    "bytes": 149420,
+    "sha256": "4cbd8c7675a743bc28175bdfc674db950749e2bb93ac99e871af7a0cf7d88ebf"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/13_memory.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\13_memory.jpg",
+    "bytes": 177016,
+    "sha256": "e333cec010ee8f2b5035b166a5373c113cb68e064490a05a5f7e4da613dc3fac"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/14_meas.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\14_meas.jpg",
+    "bytes": 164831,
+    "sha256": "25f171a8c7171950fce1a183d32125335551426af17c290187970dd693c3e48a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/screenshots/15_text.jpg",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\screenshots\\15_text.jpg",
+    "bytes": 157569,
+    "sha256": "e4e626f5744f3b851b4783c6d7646e858ba1b468c940108afa518a340573c46b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/add_supplement_figures.py",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\add_supplement_figures.py",
+    "bytes": 5323,
+    "sha256": "15b3c7c693d0b20339b1677588cfb590b5d4bfcf3201bc94fbaf9259eef5d568"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/analyze_vcd.py",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\analyze_vcd.py",
+    "bytes": 1658,
+    "sha256": "6004c97f76e26701001dc33754dcd1b249d10a7ddf28cec2bac661c36a0163e6"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/annotate_screenshots.py",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\annotate_screenshots.py",
+    "bytes": 1724,
+    "sha256": "0d3775f75845209ae8a9e410c3daf1660dca251d278ea200ff5a9c7b7999316b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/build_report.py",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\build_report.py",
+    "bytes": 23111,
+    "sha256": "e6fa30ed1a960272f7a06ea4a6eb1e805ce4de0738cc589e1227ece5bb2902a5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/capture_io_blocks.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\capture_io_blocks.tcl",
+    "bytes": 621,
+    "sha256": "04e0eb06fd523ad2fc5216543e5ccafc13a6b320f93922d73d483238acf49df5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/capture_io_uart.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\capture_io_uart.tcl",
+    "bytes": 2597,
+    "sha256": "0096803e07c99501d2a0bee3e1af075502f7e9239bc851d00fb43a44beb181d6"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/capture_memory.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\capture_memory.tcl",
+    "bytes": 774,
+    "sha256": "7a44cbff049a5d0aa775cfd6ec75cbcb2f52fd30bb6271866d4be46462554b36"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/prepare_figures.py",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\prepare_figures.py",
+    "bytes": 12062,
+    "sha256": "52c65b47cd006cbd067b59168a3552c8786d8e498f6a46a07bb5e8ccb4056c4f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/tb_io_blocks.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\tb_io_blocks.sv",
+    "bytes": 1754,
+    "sha256": "c225114f44d9b6024380e2186fc3735794966674b66833b8d8cb5343bb5d3f9d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/scripts/verify_and_package.py",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\scripts\\verify_and_package.py",
+    "bytes": 5672,
+    "sha256": "0eb8ef9b6bddb131d1a747632a0809764de615cc9a1685541724b4729ad01d43"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/signal_index.json",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\signal_index.json",
+    "bytes": 10370,
+    "sha256": "63130c61edb7324f53f1a8fbbc45b907e40842e745da71f69f26732a9da86080"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/source_hashes.json",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\source_hashes.json",
+    "bytes": 2473,
+    "sha256": "8f80a368a88911d9c906ed98252c3f1fa55ffa4d2633a0ce3a4ec2613d6eb61a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/async_fifo.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\async_fifo.sv",
+    "bytes": 4464,
+    "sha256": "5b76fa9cadef573b1f4013dcbef112dcd4533736752dd6faed23510bfb4337af"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/board_top.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\board_top.sv",
+    "bytes": 55678,
+    "sha256": "136193dbba4f022b40b899a9871148950dbbe7db486df44c315c635ac54af609"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/hdmi_timing.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\hdmi_timing.sv",
+    "bytes": 6586,
+    "sha256": "8976e378b6982ca3f45929cbc35e6ae60772b61a3f883f32936dca2f451402d2"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/meas_unit.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\meas_unit.sv",
+    "bytes": 3562,
+    "sha256": "392998e885a6d6a2eaecaf76bf8ff8acee63fdf4548b59146801ec8f08c95af4"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/rec_mmio.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\rec_mmio.sv",
+    "bytes": 18774,
+    "sha256": "836889a76c2b0f7816d88cd6d8aa36323553ae5bfd1ee2f6f4f5d6cb672a6e8e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/recorder_core.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\recorder_core.sv",
+    "bytes": 9582,
+    "sha256": "13e96c7bd0ed7e0c5d8921537683c1d7f86b7fd18049b73c593c26eb329c25d4"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/reset_sync.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\reset_sync.sv",
+    "bytes": 2700,
+    "sha256": "3b24d5cb368ef49a71c1edf5b4a6bc269974c2a0337f1e22ba72a7081fd464fb"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/scope_display.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\scope_display.sv",
+    "bytes": 13456,
+    "sha256": "440fa4e87dd0b0e5d07c513c31eceaccaafcc320c1692dc11eba0d27eb5d3923"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/soc_bus.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\soc_bus.sv",
+    "bytes": 7315,
+    "sha256": "aab1209873d4e7351146e861bf73d0126244193163e9a4e5d2994c310db3a15c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/trigger_unit.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\trigger_unit.sv",
+    "bytes": 4321,
+    "sha256": "d95872707ff745685ffe809bdccdb2414ac6dc10ab2bf9cfe1cba07012b68e1d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/uart_rx.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\uart_rx.sv",
+    "bytes": 5351,
+    "sha256": "546eeae53174bd214c42d2144f25952573b88233fe4162dd7024c18c08f8d6fe"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/uart_tx.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\uart_tx.sv",
+    "bytes": 5614,
+    "sha256": "8b81ecbfa218efb9c0d53cc581fda61a8d893be3a35522ed07aa0eb3c4c410c9"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/board/xadc_sampler.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\board\\xadc_sampler.sv",
+    "bytes": 7996,
+    "sha256": "96dd980b1c8b8d58a14519243279deb7d5a1d187bef091e94b737edc8070e118"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/project_src/board_top_rec.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\project_src\\board_top_rec.sv",
+    "bytes": 4678,
+    "sha256": "8ebcfb8abd13e45640a573ce46746e26f8212cba901955d71f2066aa8d0a5502"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/scope_uart_diag.c",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\scope_uart_diag.c",
+    "bytes": 3262,
+    "sha256": "1c9705fd22e0d9c249f13acce901c975392908a4332bef9ed7577e29946b4235"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/sim/tb_scope_uart.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\sim\\tb_scope_uart.sv",
+    "bytes": 4017,
+    "sha256": "d56fde4f7bb389de17b274d3b06af314f382d0c3d4b572f5c36979f482e7d60e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/sw/crt0.S",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\sw\\crt0.S",
+    "bytes": 1689,
+    "sha256": "18ed9da09483e8199b81e81529f8dfdf6ade71c622076779b176d7450529b943"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/sw/link.ld",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\sw\\link.ld",
+    "bytes": 2237,
+    "sha256": "45e9ee1b28c33b6b8678ec89333e1a13f6c68e8bc9a713989c97b97dafbae21e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/tb_io_blocks.sv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\tb_io_blocks.sv",
+    "bytes": 1754,
+    "sha256": "c225114f44d9b6024380e2186fc3735794966674b66833b8d8cb5343bb5d3f9d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/UART_Test_Package/scope_uart_diag.c",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\UART_Test_Package\\scope_uart_diag.c",
+    "bytes": 3262,
+    "sha256": "1c9705fd22e0d9c249f13acce901c975392908a4332bef9ed7577e29946b4235"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/sources/UART_Test_Package/ScopeViewer.ps1",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\sources\\UART_Test_Package\\ScopeViewer.ps1",
+    "bytes": 8833,
+    "sha256": "0ca84432bd390d5d31a4a9701c6c581640647682888de5c9d7c7614c94dbc007"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/01_reset.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\01_reset.cmd",
+    "bytes": 144,
+    "sha256": "a167ffe8c4487782224cf9793b914bc201da3f6a8f799349fe8598be4095642f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/01_reset.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\01_reset.gtkw",
+    "bytes": 375,
+    "sha256": "49216058a4806c10896d6985e5ab95df3ac6248aa385eaf8d9d881ad1187e8e2"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/01_reset.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\01_reset.tcl",
+    "bytes": 97,
+    "sha256": "2cb8b09bddcd19fc36c85c33d3f131cd93518413fe973a2a5e96e2e4d245492c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/01_reset.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\01_reset.vcd",
+    "bytes": 5462,
+    "sha256": "80f00a9b8f7be3a0452efbff19e5307e84e9c9755742241cff29b4cc1cc0abdd"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/02_uart_rx.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\02_uart_rx.cmd",
+    "bytes": 150,
+    "sha256": "bbc7e334545ff5f591959204bf617dec4b5cac165215eb996cba5320e1e32e87"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/02_uart_rx.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\02_uart_rx.gtkw",
+    "bytes": 440,
+    "sha256": "d7e7eaa092d0b091837524040575305527bd4b31f0923eb16f9b4f9396a82eb5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/02_uart_rx.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\02_uart_rx.tcl",
+    "bytes": 118,
+    "sha256": "9c8559dd132cffed1751d85a9e2e9cdeda9a92f1f679c640614512aaa3f1f841"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/02_uart_rx.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\02_uart_rx.vcd",
+    "bytes": 19978,
+    "sha256": "8b1e3f09e4388f3e7894ae71eedaa8fa2d3531d7cc98a0ef410a41485aecaff9"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/03_uart_mmio.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\03_uart_mmio.cmd",
+    "bytes": 156,
+    "sha256": "a87db4ccc3fb86d9de52b66a9ddc5847bb72c508d6e965cc7988e992251d65a1"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/03_uart_mmio.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\03_uart_mmio.gtkw",
+    "bytes": 573,
+    "sha256": "c8e5006feb3514152205ecbd431c48b6055d9cc7fd376743d60a1cca10fc010a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/03_uart_mmio.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\03_uart_mmio.tcl",
+    "bytes": 118,
+    "sha256": "601ca273b84dd17dd3bf32f8b4b5de376c04a455dae47acd60da147a3271a17c"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/03_uart_mmio.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\03_uart_mmio.vcd",
+    "bytes": 6285,
+    "sha256": "37dfd9fe99fbf02169f8584f9809439223ee2aa30a83b98087a8f9a93c474b92"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/04_drp.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\04_drp.cmd",
+    "bytes": 138,
+    "sha256": "613ae1c4710a753288648811842901d99bbef2aa79fa6d9895867ef1ff268e92"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/04_drp.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\04_drp.gtkw",
+    "bytes": 551,
+    "sha256": "772ee90991a2d1bf46264f32d8b93d50b26e80bd5f51f66fe51a8a3958d2ed40"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/04_drp.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\04_drp.tcl",
+    "bytes": 118,
+    "sha256": "c1018b170816127c13d39b56c29c08300fe1f61f467c59525bf8a53011de25f6"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/04_drp.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\04_drp.vcd",
+    "bytes": 4246,
+    "sha256": "4f98aed77fb77cdbd00d8013e7c9715ac4940f39240fd0a3b265ace9bea46a21"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/05_adc_mmio.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\05_adc_mmio.cmd",
+    "bytes": 153,
+    "sha256": "56dd81a7238fe288461850c28131be78ff39781be1ca27f6ddcaa1f64179ddfb"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/05_adc_mmio.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\05_adc_mmio.gtkw",
+    "bytes": 662,
+    "sha256": "6bf1c1e9992b925af57123b3e892bffe02ce1df4348ececf6ad3702b03df0a5b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/05_adc_mmio.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\05_adc_mmio.tcl",
+    "bytes": 118,
+    "sha256": "09ed5e48d73684d2c1b7d6c7d1dd17d64bd08c90f88e41a8847c62f814121a6e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/05_adc_mmio.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\05_adc_mmio.vcd",
+    "bytes": 8081,
+    "sha256": "ef4b56d7a67c3c35eb0692f92b2456bf97af8cce0b52f35be225988364897f68"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/06_column.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\06_column.cmd",
+    "bytes": 147,
+    "sha256": "b313ccfdc4d7d4f73212ba12bdc79d23c7f66102fb576f5e49fac0bad900b4a5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/06_column.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\06_column.gtkw",
+    "bytes": 633,
+    "sha256": "467d0610b0b3aca027864b2d2432c37ac98177e2b470a2ca4beb34f0030f506f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/06_column.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\06_column.tcl",
+    "bytes": 118,
+    "sha256": "1afbef26d13639b69836809895a351250f73af04ebf3d32b980571e6ac388e05"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/06_column.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\06_column.vcd",
+    "bytes": 6373,
+    "sha256": "8d97ffd803e4fe0001a9ac830e35f34b053148ad517ff29abcd0f532277a1cb5"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/07_trigger.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\07_trigger.cmd",
+    "bytes": 150,
+    "sha256": "8ec8f0e7aeaa2e6297ea5be7b5980e4242a22f721014f892a94a89c404dcc6ca"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/07_trigger.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\07_trigger.gtkw",
+    "bytes": 520,
+    "sha256": "d760d5560a1feacb042b6ded1912a8950b7aebf9ce0551c61ac0ac21e04d678e"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/07_trigger.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\07_trigger.tcl",
+    "bytes": 121,
+    "sha256": "06e79c15e9aa44536182cc901694664c27ed861688e2553474c9ad691d1aa313"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/07_trigger.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\07_trigger.vcd",
+    "bytes": 4344,
+    "sha256": "11782074434bcd0f1cbd2e48e134f6500889d2c69cfed9e68e73f9b726dc0bd0"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/08_commit.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\08_commit.cmd",
+    "bytes": 147,
+    "sha256": "f1135b0f597e01916cc0eba63e52a7f0861fd37768deb5e99c432c55883d4c21"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/08_commit.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\08_commit.gtkw",
+    "bytes": 573,
+    "sha256": "6064ce8f2715c75db255020b593ad78f482839f68fcb636793b7c36e4fb55a8f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/08_commit.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\08_commit.tcl",
+    "bytes": 121,
+    "sha256": "27b9015eba44a1eefc2731edf89f57f1cc4b81c694cff9e480dafca05e2de0a0"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/08_commit.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\08_commit.vcd",
+    "bytes": 4180,
+    "sha256": "b35abafa7430b206e261f9267ba6be036e917cf389d75591ff720b59a0b1e0a9"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/09_bank.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\09_bank.cmd",
+    "bytes": 141,
+    "sha256": "cb03307b2635512294a9270664a7d863f5f83e6268a28b415f11eb1216fced1a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/09_bank.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\09_bank.gtkw",
+    "bytes": 499,
+    "sha256": "529d7294f2176c78cc9f1c8efc2c96ee8d8dc89c734c875211b83fdd6ae6c786"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/09_bank.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\09_bank.tcl",
+    "bytes": 121,
+    "sha256": "092bcc4af8c45f5bdf1d81dcfb8ad3df384e27c35039c32b15793d62c9d2712f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/09_bank.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\09_bank.vcd",
+    "bytes": 3941,
+    "sha256": "34584e26edb0809e6394a831fac7606ae03dfcc8635cbd418799fb67fedff05b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/10_video.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\10_video.cmd",
+    "bytes": 144,
+    "sha256": "fef1a43d1af6de07e9c457754ced4da37f36b01ad939981e10e773af8bd3917a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/10_video.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\10_video.gtkw",
+    "bytes": 391,
+    "sha256": "72511869aab53e7e935ea82cd1a20c151a59bafda7c34cf1ce807c490774d88a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/10_video.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\10_video.tcl",
+    "bytes": 121,
+    "sha256": "04b2269c898ef59c01baa4c7768da3be0d698dfaa0703fd0e90f6623e9e31a14"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/10_video.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\10_video.vcd",
+    "bytes": 78260,
+    "sha256": "44730119f311704a7201f89ac577981cd4186734ffc4e62e8f402781a02eb4fb"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/11_uart_tx.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\11_uart_tx.cmd",
+    "bytes": 150,
+    "sha256": "442315ed1a09ba2ad6c29919e2f8da6f88c74959dfb7349e28210fd425772173"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/11_uart_tx.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\11_uart_tx.gtkw",
+    "bytes": 396,
+    "sha256": "b05ffa8beef9879a95b8187c8f5695e1ac8a4f94c1db3dd9d15ba5b0a8cf5436"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/11_uart_tx.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\11_uart_tx.tcl",
+    "bytes": 118,
+    "sha256": "38dd3dedca0a8f05e794ba34c66b2b717ab0b0292d46a130cc35c29eff8e1930"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/11_uart_tx.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\11_uart_tx.vcd",
+    "bytes": 18287,
+    "sha256": "35fada2ee1fc1ad72e4dd8cf4ae8917175daa934cc8f72d8b1657a6de3409b14"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/12_led.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\12_led.cmd",
+    "bytes": 138,
+    "sha256": "dde8707943b2a77bb1ac673d691d1309b4a1d80003f69ee4d386931fbef27ed9"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/12_led.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\12_led.gtkw",
+    "bytes": 444,
+    "sha256": "bcfd2b54b793eb9faa05259d3d9ac45583984a474c962ec889c162349f15d14b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/12_led.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\12_led.tcl",
+    "bytes": 121,
+    "sha256": "31448b230f840611b81012207cfee6721eca601f924be4cc3c4ac5ef4ac755b0"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/12_led.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\12_led.vcd",
+    "bytes": 4814,
+    "sha256": "f6bd35b57939c2296a48cec8f2d916f19b6331b84034ae1ef6b3f65dab5ab01a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/13_memory.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\13_memory.cmd",
+    "bytes": 147,
+    "sha256": "914bd5f2f5dd2c2174006e3c36213f01c487570de086a925af534507fbf382df"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/13_memory.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\13_memory.gtkw",
+    "bytes": 664,
+    "sha256": "43972d833ed318f86fa8989688b5066ae4759344cc5373659dc4aaaeee18ab2f"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/13_memory.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\13_memory.tcl",
+    "bytes": 106,
+    "sha256": "d4a8d01d8a59c0cbe21b6919f5fc90972748a523a6e3443391d6dab800d35600"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/13_memory.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\13_memory.vcd",
+    "bytes": 8183,
+    "sha256": "d853cf2f0ce2644c92001b74de4e3febeafdce61d009dfad2f01c5c19230fdd1"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/14_meas.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\14_meas.cmd",
+    "bytes": 141,
+    "sha256": "f2587900608735e23451edc6dfdc6c10439d48b157799748ba3421b095fa1d1a"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/14_meas.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\14_meas.gtkw",
+    "bytes": 562,
+    "sha256": "b5012702569fd5d47dea48cb659ac4911b926098f205d0ae2071daa64eb6df97"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/14_meas.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\14_meas.tcl",
+    "bytes": 112,
+    "sha256": "04275a9d3f4e0089b0691ddf0d10c2430e39267fd54ac76ac2df5f1e0659e91d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/14_meas.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\14_meas.vcd",
+    "bytes": 2253,
+    "sha256": "fbbcabadce7cb6c922dfbb0e0da2f1d98c34c304fc7bdb3fe0ae4678feb60672"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/15_text.cmd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\15_text.cmd",
+    "bytes": 141,
+    "sha256": "81acb9886575c8dcd4f44aa7b0a5fc3f1a9338f5c3e7e8b02d102209cbaf8fde"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/15_text.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\15_text.gtkw",
+    "bytes": 595,
+    "sha256": "555f55622243b83ad240293ebe7b608740a3add9b885f4166a4b7cc49fe5ebf0"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/15_text.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\15_text.tcl",
+    "bytes": 106,
+    "sha256": "8792abb3a2a292484c8f684d34924df0201f7d5bb87b30823e80701d8c88d642"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/15_text.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\15_text.vcd",
+    "bytes": 2474,
+    "sha256": "dbbeeb661d49545d374de5247731b4ac5efcde1dbb591c7811749eb2458c4cad"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/io.gtkwaverc",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\io.gtkwaverc",
+    "bytes": 178,
+    "sha256": "4b761601e8cd865e321d33df18526fe203e94410c50b175742c7b6f51021b52d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/probe_reset.gtkw",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\probe_reset.gtkw",
+    "bytes": 385,
+    "sha256": "dcdd45b06e38d6d186a8b897ae8c3d67f3a829cb2ec436aaf9a603b8f55c1f5d"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/probe_reset.tcl",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\probe_reset.tcl",
+    "bytes": 102,
+    "sha256": "2f1d74607aa5d11128a37b0d7aa138136f3dca9208143da8c3ea11fbfc7f58d9"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/waves/probe_reset.vcd",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\waves\\probe_reset.vcd",
+    "bytes": 4939,
+    "sha256": "7d92ae08224499250f104a269a44200cfb462d5a51d2112c9dfcbc088cbc6c8b"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/信号说明表.csv",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\信号说明表.csv",
+    "bytes": 10796,
+    "sha256": "7c774a9cee7d210c04ddec6296a14a0cd86afa64b835b61dd301230c7f058707"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/示波器IO波形与代码说明.html",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\示波器IO波形与代码说明.html",
+    "bytes": 34660,
+    "sha256": "ded27fba0149dda5f872d7ea9e7c05d0eb03fcbbebdf1ec87804b367934ccd93"
+  },
+  {
+    "file": "docs/IO波形与代码_20261208/示波器IO波形与代码说明.pdf",
+    "source": "D:\\scope_uart_20261208\\IO_Waveforms\\示波器IO波形与代码说明.pdf",
+    "bytes": 3742020,
+    "sha256": "c1facd5287eabd815884f4eb6950f9ea8f7751467640c89ca4c2719bf9ba997c"
+  },
+  {
+    "file": "docs/项目修改记录_20261208.md",
+    "source": "D:\\数微挑战课\\FPGA\\100302-实验资料-学生\\output\\项目修改记录_20261208.md",
+    "bytes": 18306,
+    "sha256": "aa17f7949fd29f93b8150a736fabe3a9b1baffdd7963ea2cf91406263e1d721f"
+  }
+]

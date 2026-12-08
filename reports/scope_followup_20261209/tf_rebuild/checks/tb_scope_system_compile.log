@@ -1,0 +1,55 @@
+D:\scope_tf_rebuild_20261206\board\sync_mem.sv:26: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'addr[31:0]').
+D:\scope_tf_rebuild_20261206\board\sync_mem.sv:27: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'wdata[31:0]').
+D:\scope_tf_rebuild_20261206\board\sync_mem.sv:30: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'addr[31:0]').
+D:\scope_tf_rebuild_20261206\board\sync_mem.sv:31: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'wdata[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:414: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_now[15:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:415: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_now[15:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:416: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_now[15:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:417: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_now[15:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:418: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_now[15:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:449: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_sh[word=+cj[31:0]][15:0]').
+D:\scope_tf_rebuild_20261206\rtl\Control.sv:450: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'csrwen_now[15:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:261: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:261: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:262: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:262: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:265: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:266: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:266: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:266: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_reg[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:280: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_nxt[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:281: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_nxt[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:281: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_nxt[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:282: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'mstatus_nxt[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:331: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:332: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:334: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:335: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:360: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:361: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:361: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\CSR.sv:361: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'trap_cause[3:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:35: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd1[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:35: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd2[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:35: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd1[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:35: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'add_result[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:75: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd2[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:79: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd2[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:83: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd2[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:64: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'v[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:64: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'v[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:88: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd1[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:88: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd2[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:64: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'v[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:89: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'd1[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:102: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'prod_mag[63:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:103: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'prod_signed[63:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:104: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'prod_signed[63:0]').
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:105: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'prod_mag[63:0]').
+D:\scope_tf_rebuild_20261206\board\sync_mem_dp.sv:73: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'b_wdata[31:0]').
+D:\scope_tf_rebuild_20261206\board\sync_mem_dp.sv:74: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in 'b_wdata[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\plic_lite.sv:77: sorry: constant selects in always_* processes are not fully supported (the process will be sensitive to all bits in '+i[31:0]').
+D:\scope_tf_rebuild_20261206\rtl\ALU.sv:31: vvp.tgt sorry: Case unique/unique0 qualities are ignored.
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:86: vvp.tgt sorry: Case unique/unique0 qualities are ignored.
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:101: vvp.tgt sorry: Case unique/unique0 qualities are ignored.
+D:\scope_tf_rebuild_20261206\rtl\MDU_pipelined.sv:293: vvp.tgt sorry: Case unique/unique0 qualities are ignored.

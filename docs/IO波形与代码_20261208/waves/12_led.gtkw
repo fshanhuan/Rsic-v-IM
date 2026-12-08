@@ -1,0 +1,24 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/12_led.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wen
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_addr[31:0]
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.perip_wdata[31:0]
+@22
+[color] 3
+tb_scope_uart.dut.u_soc.led_reg[6:0]
+@22
+[color] 3
+tb_scope_uart.led[6:0]
+@28
+[color] 4
+tb_scope_uart.dut.adc_ovf

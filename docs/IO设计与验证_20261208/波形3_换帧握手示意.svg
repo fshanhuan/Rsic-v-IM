@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1450" height="625" viewBox="0 0 1450 625">
+<defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 Z" fill="white" stroke="black"/></marker></defs>
+<rect width="1450" height="625" fill="white"/>
+<text x="725" y="32" font-family="Arial,Microsoft YaHei,sans-serif" font-size="23" font-weight="700" text-anchor="middle">Figure 5. Commit and bank handover (RTL timing illustration)</text>
+<text x="725" y="60" font-family="Arial,Microsoft YaHei,sans-serif" font-size="15" font-weight="400" text-anchor="middle">Not sampled from VCD. Only one outstanding commit is safe; software waits for bank acknowledgement.</text>
+<text x="235" y="115" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">CPU commit</text>
+<polyline points="260,130 355,130 355,130 450,130 450,105 545,105 545,130 640,130 640,130 735,130 735,130 830,130 830,130 925,130 925,130 1020,130 1020,130 1115,130 1115,130 1210,130 1210,130 1305,130 1305,130 1400,130" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="235" y="175" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">commit_tgl</text>
+<polyline points="260,190 355,190 355,190 450,190 450,165 545,165 545,165 640,165 640,165 735,165 735,165 830,165 830,165 925,165 925,165 1020,165 1020,165 1115,165 1115,165 1210,165 1210,165 1305,165 1305,165 1400,165" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="235" y="235" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">pix commit_s2</text>
+<polyline points="260,250 355,250 355,250 450,250 450,250 545,250 545,250 640,250 640,225 735,225 735,225 830,225 830,225 925,225 925,225 1020,225 1020,225 1115,225 1115,225 1210,225 1210,225 1305,225 1305,225 1400,225" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="235" y="295" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">pix commit_pend</text>
+<polyline points="260,310 355,310 355,310 450,310 450,310 545,310 545,310 640,310 640,310 735,310 735,285 830,285 830,285 925,285 925,285 1020,285 1020,310 1115,310 1115,310 1210,310 1210,310 1305,310 1305,310 1400,310" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="235" y="355" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">pix frame_tick</text>
+<polyline points="260,370 355,370 355,370 450,370 450,370 545,370 545,370 640,370 640,370 735,370 735,370 830,370 830,370 925,370 925,345 1020,345 1020,370 1115,370 1115,370 1210,370 1210,370 1305,370 1305,370 1400,370" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="235" y="415" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">pix bank_r</text>
+<polyline points="260,430 355,430 355,430 450,430 450,430 545,430 545,430 640,430 640,430 735,430 735,430 830,430 830,430 925,430 925,430 1020,430 1020,405 1115,405 1115,405 1210,405 1210,405 1305,405 1305,405 1400,405" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="235" y="475" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="end">CPU wr_bank</text>
+<polyline points="260,465 355,465 355,465 450,465 450,465 545,465 545,465 640,465 640,465 735,465 735,465 830,465 830,465 925,465 925,465 1020,465 1020,465 1115,465 1115,465 1210,465 1210,490 1305,490 1305,490 1400,490" fill="none" stroke="black" stroke-width="1.6"/>
+<text x="725" y="565" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">Commit crosses as a toggle; pixel domain waits for frame boundary before changing read bank.</text>
+<text x="725" y="587" font-family="Arial,Microsoft YaHei,sans-serif" font-size="16" font-weight="400" text-anchor="middle">Read bank synchronizes back; CPU writes the opposite bank. Edges here show causal order, not exact clock phase.</text>
+</svg>

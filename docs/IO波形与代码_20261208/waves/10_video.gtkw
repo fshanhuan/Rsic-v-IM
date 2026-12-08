@@ -1,0 +1,24 @@
+[*]
+[dumpfile] "D:/scope_uart_20261208/IO_Waveforms/waves/10_video.vcd"
+[size] 1500 800
+[pos] 0 0
+[signals_width] 360
+[sst_expanded] 0
+@28
+[color] 7
+tb_scope_uart.hs
+@28
+[color] 7
+tb_scope_uart.vs
+@28
+[color] 7
+tb_scope_uart.de
+@22
+[color] 7
+tb_scope_uart.pixels[15:0]
+@28
+[color] 7
+tb_scope_uart.dut.u_display.de_d
+@28
+[color] 7
+tb_scope_uart.dut.u_display.trace_on

@@ -1,0 +1,17 @@
+
+****** xsim v2022.2 (64-bit)
+  **** SW Build 3671981 on Fri Oct 14 05:00:03 MDT 2022
+  **** IP Build 3669848 on Fri Oct 14 08:30:02 MDT 2022
+    ** Copyright 1986-2022 Xilinx, Inc. All Rights Reserved.
+
+source xsim.dir/zero_system/xsim_script.tcl
+# xsim {zero_system} -testplusarg kind3 -wdb {checks/zero_case_3.wdb} -autoloadwcfg -tclbatch {run_zero.tcl}
+Time resolution is 1 ps
+source run_zero.tcl
+## run all
+ZERO_NEGATIVE_PASS kind=3 error=5 pops=512
+$finish called at time : 25601440 ns : File "D:/scope_zero_ground/sim/tb_scope_zero.sv" Line 67
+run: Time (s): cpu = 00:00:01 ; elapsed = 00:02:46 . Memory (MB): peak = 248.113 ; gain = 20.297
+## quit
+INFO: xsimkernel Simulation Memory Usage: 12592 KB (Peak: 12592 KB), Simulation CPU Usage: 157468 ms
+INFO: [Common 17-206] Exiting xsim at Mon Dec  7 23:43:48 2026...
