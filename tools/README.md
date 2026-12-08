@@ -2,6 +2,20 @@
 
 Zynq-7020 台架示波器的 PC 侧两件套：
 
+## Windows 安装版
+
+双击 `dist/EES331-Scope-Setup-1.0.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+
+重新构建需要 Windows x64、Python 3.12 x64 和 Inno Setup 6.7。使用 PowerShell 7 在仓库根目录运行以下命令。若编译器位于自定义目录，可用 `-InnoCompiler` 提供 `ISCC.exe` 路径。
+
+```powershell
+pwsh -NoProfile -File scripts/build_scope_installer.ps1 -Python C:\Path\To\python.exe
+```
+
+构建输出在 `dist/`，包含安装器和配套的 `.sha256` 校验文件。安装器内置 Qt、Python 和串口运行库，JTAG 邮箱模式需要另行安装 Vivado XSDB。
+
+## 源码工具
+
 | 文件 | 作用 | 需要 | 自检 |
 |---|---|---|---|
 | `scope_serial.py` | 示波器上位机：波形/游标/包络/FFT/CSV 导出；命令可走 JTAG 邮箱 | pyqtgraph + PyQt5（可选）、pyserial（仅 `--port`）、xsdb（仅 `--transport mailbox`） | `--selftest` |
@@ -79,8 +93,7 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
   `A=#64 (+553.0 µs)  B=#160 (+1382.4 µs)  Δt = 829.4 µs / 96 样点  ΔV = -2406 LSB`
   （`Δt = 样点差 × 1e6/fs`，所以 `fs` 是准的，读数才准）
 - **触发标记**：粉色虚线 `TRG`，位置见 §3.3。
-- **控制面板**：`RATE/NS/CH/LVL/PRE` 各有 `SET` 按钮发送当前值；
-  `TRG`（0/1 切换）、`EDGE`（R/F 切换）、`ENV`（0/1 切换）、`CAP`、`PROD 1`、`STOP`。
+- **控制面板**：抽取倍率（`RATE`）、每帧采样点数（`NS`）、输入通道（`CH`）、触发电平（`LVL`）、预触发帧数（`PRE`）各有「应用设置」按钮。另有触发开关（`TRG`）、触发边沿（`EDGE`）、包络显示（`ENV`）以及 `CAP`、`PROD 1`、`STOP`。
   另外有手敲命令行（回车发送，走 SPEC §3 的命令表）。
 - **导出 CSV / FFT / 截图 / 清屏**：右上一排。FFT 会在下方展开第二个图（Hann 窗，numpy）。
 - **日志框**：每条命令与回复（`# ...`）都打印，dry-run 也在这里显示；mailbox

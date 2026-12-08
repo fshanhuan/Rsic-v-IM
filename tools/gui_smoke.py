@@ -519,7 +519,7 @@ def run_scenario(app, ctx):
           spin("CH") == stat_kv.get("ch") and spin("RATE") == stat_kv.get("rate"),
           "CH=%d RATE=%d" % (spin("CH"), spin("RATE")))
     check("TRG 按钮勾选状态 == STAT trg=0（板子在关触发）",
-          win.btn_trg.isChecked() == bool(stat_kv.get("trg")) and "TRG 0" in win.btn_trg.text(),
+          win.btn_trg.isChecked() == bool(stat_kv.get("trg")) and win.btn_trg.text() == "触发开关 · 关",
           "checked=%s text=%s" % (win.btn_trg.isChecked(), win.btn_trg.text()))
     check("来源标签：NS/LVL 是『板』，STAT 不带的 PRE 还是『设』",
           win.badges["NS"].text() == "板" and win.badges["LVL"].text() == "板"
@@ -529,6 +529,23 @@ def run_scenario(app, ctx):
     tx = [ln for ln in loglines if ln.startswith("[tx")]
     check("面板同步没有发任何命令（不是靠 SET 把值改回去的）", not tx,
           "%d 条 [tx]: %s" % (len(tx), " | ".join(tx[:3])))
+
+    panel_labels = {widget.text() for widget in win.findChildren(QtWidgets.QLabel)}
+    expected_labels = {"抽取倍率", "每帧采样点数", "输入通道", "触发电平", "预触发帧数"}
+    check("采集设置和纵轴控件显示中文术语",
+          expected_labels <= panel_labels
+          and win.btn_env.text().startswith("包络显示")
+          and win.chk_auto_y.text() == "纵轴自动缩放"
+          and win.btn_yfit.text() == "恢复纵轴自动缩放"
+          and win.btn_yfull.text() == "纵轴满量程显示",
+          "缺少采集标签：%s" % sorted(expected_labels - panel_labels))
+    win.btn_edge.click()
+    falls = win.btn_edge.text() == "触发边沿 · 下降沿"
+    win.btn_edge.click()
+    check("触发边沿显示中文，仍发送协议参数 F/R",
+          falls and win.btn_edge.text() == "触发边沿 · 上升沿"
+          and win.transport.sent[-2:] == ["EDGE F", "EDGE R"],
+          "发送：%r" % win.transport.sent[-2:])
 
     # ---- 缺陷 4：时间基准不是 --fs 常量 --------------------------------------
     check("窗口/模型 fs == STAT 实测 fs（不是 115740）",
@@ -1201,7 +1218,7 @@ def main(argv=None):
         from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
     except Exception as exc:
         print("!" * 78)
-        print("SKIP: PyQt5/pyqtgraph not available")
+        print("SKIP: Qt/pyqtgraph not available")
         print("  import 失败：%s" % exc)
         print("  这不是 PASS —— 本机没有 Qt，界面完全没有被验证过。")
         print("!" * 78)
@@ -1219,8 +1236,8 @@ def main(argv=None):
             print("FAIL: 缺抓包 %s（diag/fixtures 应随仓库一起提交）" % path)
             return 1
 
-    print("== gui_smoke: offscreen Qt %s / pyqtgraph %s / PyQt5 =="
-          % (QtCore.QT_VERSION_STR, pg.__version__))
+    print("== gui_smoke: offscreen Qt %s / pyqtgraph %s / %s =="
+          % (QtCore.qVersion(), pg.__version__, pg.Qt.QT_LIB))
     print("[info] png -> %s" % os.path.abspath(args.png))
     print("[info] 修复证据图 -> %s" % os.path.abspath(args.fixed_png))
 

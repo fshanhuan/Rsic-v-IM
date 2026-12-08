@@ -1,6 +1,6 @@
 # THIRD_PARTY —— 第三方组件与参考来源清单
 
-> **结论先说：本仓库 vendor 了 4 处第三方代码（见 §0），其余项目只被"阅读、参考"。**
+> 本仓库 vendor 了 4 处第三方代码（见 §0）。Windows 上位机的打包依赖见 §2。
 > 4 处 vendored 代码逐文件保留了上游版权头/许可声明；它们的许可都在 Apache-2.0 兼容范围内
 > （MIT 两处、Xilinx MIT 一处、EEMBC CoreMark 一处 —— 后者带**商标与"不得改结果"条款**，
 > 见 §0 第 1 行）。若再引入真实代码，必须同时更新本表、在文件头加 SPDX 标识、并按下文
@@ -52,6 +52,11 @@
 | Icarus Verilog（仅仿真自检） | https://github.com/steveicarus/iverilog | GPL-2.0 | 否（独立可执行程序，只做语法/仿真检查） |
 | 7-Zip（备份脚本调用） | https://www.7-zip.org/ | LGPL-2.1（含 unRAR 限制条款） | 否（外部 exe，脚本只调用命令行） |
 | AMD/Xilinx Vivado（生成位流） | https://www.xilinx.com/ | 商业 EULA（非开源） | 否（工具链，不随仓库分发） |
+
+Windows 上位机安装包包含 Python、pySerial、PySide6-Essentials 与 shiboken6（Qt 6.8.3）、
+pyqtgraph、NumPy、colorama 和 PyInstaller 启动器。运行库随应用程序安装，各自的
+许可文本和 Qt 对应源码地址见随包分发的 `licenses/` 及
+[`tools/windows/ThirdParty.txt`](tools/windows/ThirdParty.txt)。Inno Setup 和简体中文消息文件用于构建安装向导。
 
 ---
 
