@@ -92,12 +92,21 @@ CMD_TABLE = {
     "NS":   ("int", 16, 1024, 256),
     "CH":   ("int", 0, 2, 0),
     "LVL":  ("int", 0, 4095, 2048),
-    "PRE":  ("int", 0, 8, 0),
+    "PRE":  ("int", 0, 127, 0),
     "TRG":  ("flag", 0, 1, 1),
     "EDGE": ("edge", 0, 1, 0),
     "ENV":  ("flag", 0, 1, 1),
     "PROD": ("flag", 0, 2, 1),
 }
+
+PANEL_SETTINGS = {
+    "RATE": ("抽取倍率", "每隔指定数量的采样点保留一个"),
+    "NS": ("每帧采样点数", "设定每帧的原始采样点数"),
+    "CH": ("输入通道", "选择板卡的输入通道"),
+    "LVL": ("触发电平", "以 ADC 码值设定触发阈值"),
+    "PRE": ("预触发帧数", "设定触发前保留的帧数"),
+}
+EDGE_LABELS = {"R": "上升沿", "F": "下降沿"}
 
 
 class GuiUnavailable(RuntimeError):
@@ -279,6 +288,7 @@ class SerialSource(object):
         self.timeout = float(timeout)
         self.read_size = int(read_size)
         self._ser = None
+        self.error = None
 
     def open(self):
         try:
@@ -295,6 +305,7 @@ class SerialSource(object):
                 "打不开串口 %s（%s）。\n"
                 "  检查：板子插了没 / 端口号对不对（设备管理器）/ 有没有被别的"
                 "串口工具占用。\n  无板演示：--sim" % (self.port, exc))
+        self.error = None
         return self
 
     @property
@@ -307,8 +318,9 @@ class SerialSource(object):
         try:
             waiting = self._ser.in_waiting
             return self._ser.read(min(waiting or 1, int(n)))
-        except Exception as exc:               # 拔线/占用：别让界面崩掉
-            print("[serial] read 失败: %s" % exc)
+        except (OSError, ValueError) as exc:
+            self.error = "串口 %s 读取失败：%s" % (self.port, exc)
+            self.close()
             return b""
 
     def write(self, data):
@@ -317,10 +329,10 @@ class SerialSource(object):
         if isinstance(data, str):
             data = data.encode("ascii", "replace")
         try:
-            self._ser.write(data)
-            return True
-        except Exception as exc:
-            print("[serial] write 失败: %s" % exc)
+            return self._ser.write(data) == len(data)
+        except (OSError, ValueError) as exc:
+            self.error = "串口 %s 写入失败：%s" % (self.port, exc)
+            self.close()
             return False
 
     def close(self):
@@ -335,8 +347,43 @@ class SerialSource(object):
         return "serial(%s @ %d 8N1)" % (self.port, self.baud)
 
 
+class ReplaySource:
+    """通过与串口相同的解析器逐段读取原始抓包。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.finished = False
+        self.error = None
+        try:
+            self._file = open(path, "rb")
+        except OSError as exc:
+            raise GuiUnavailable("无法打开抓包：%s" % exc) from exc
+
+    def read(self, n=65536):
+        if self.finished or self.error:
+            return b""
+        try:
+            data = self._file.read(min(n, 2048))
+        except OSError as exc:
+            self.error = "读取抓包失败：%s" % exc
+            self.close()
+            return b""
+        if not data:
+            self.finished = True
+            self.close()
+        return data
+
+    def close(self):
+        self._file.close()
+
+    def describe(self):
+        return "抓包回放 (%s)" % os.path.basename(self.path)
+
+
 def make_source(args):
     """按命令行造数据源。"""
+    if getattr(args, "replay_path", None):
+        return ReplaySource(args.replay_path)
     if args.sim:
         return SimSource(ns=args.ns, shape=args.shape, env=args.env,
                          ch=args.ch, fmt=args.sim_format, noise=args.noise,
@@ -418,6 +465,8 @@ class SerialTransport(Transport):
         return ok
 
     def describe(self):
+        if not self._warn_once:
+            return "PL UART (%s)" % self.source.port
         # describe() 出现在状态栏/日志首行，必须和上面的一次性警告说同一件事：
         # 这条串口传输在这块板上是空写，能改板子的是 mailbox。
         return ("serial(%s; 这块板上是空写——PS UART1 RX 无信号，改设置请用 "
@@ -448,7 +497,8 @@ class GuiJtagLink(jtag_shell.JtagLink):
         self._proc = subprocess.Popen(  # noqa: S603 - fixed local path
             [self.xsdb_path],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1,
+            text=True, errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         threading.Thread(target=self._xsdb_reader, daemon=True).start()
         # 和 JtagLink.start() 一样：connect 可能要起 hw_server，慢，不在这里判死，
@@ -811,7 +861,7 @@ def make_transport(args, source):
     if args.transport == "serial":
         if not isinstance(source, SerialSource):
             raise SystemExit("--transport serial 需要同时给 --port COM13")
-        return SerialTransport(source)
+        return SerialTransport(source, warn_once=not getattr(args, "desktop", False))
     if args.transport == "mailbox":
         # GUI 里 SerialSource 已经独占 COM13，所以用 GuiJtagLink（只开 xsdb，
         # 不再 open 串口）；回包由串口流 -> model.replies 显示。
@@ -982,6 +1032,7 @@ class ScopeModel(object):
         self.fmt = None
         self.ovf_stat = None
         self.stat_seen = False
+        self.stat_revision = 0
         # v0.2.0 的 STAT 尾字段：整行按名字解析的结果（老 v1 行里这些是 None）。
         self.stat = {}
         self.stat_line = ""
@@ -1111,6 +1162,7 @@ class ScopeModel(object):
         # 视角的另一个量，抄进 LVL 输入框会把面板改成 1024，属于"自造数据"。
         if ev.get("kind") == "stat":
             self.stat_seen = True
+            self.stat_revision += 1
             st = parse_stat(ev.get("raw", ""))
             self.stat = st
             self.stat_line = st["raw"]
@@ -1963,15 +2015,22 @@ def _load_qt():
 def run_gui(args):
     pg, QtCore, QtGui, QtWidgets = _load_qt()
 
+    desktop = getattr(args, "desktop", False)
     source = make_source(args)
     model = ScopeModel(fs=args.fs)
-    transport = make_transport(args, source)
+    try:
+        transport = make_transport(args, source)
+    except (Exception, SystemExit):
+        source.close()
+        raise
     env_mode = bool(args.env)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
 
     class ScopeWindow(QtWidgets.QMainWindow):
         def __init__(self):
             super(ScopeWindow, self).__init__()
-            self.setWindowTitle("EES331 scope -- %s" % source.describe())
+            source_name = "模拟演示" if desktop and args.sim else source.describe()
+            self.setWindowTitle("EES331 示波器 · %s" % source_name)
             # 1300 宽：给顶部那行游标读数留够位置（读数比按钮长得多）
             self.resize(1300, 760)
             self.fs = model.fs
@@ -1981,6 +2040,11 @@ def run_gui(args):
             self.env_mode = env_mode
             self.cursor_text_cache = ""
             self.transport = transport
+            self._stat_revision = 0
+            self._source_notice = None
+            self._export_dir = args.out_dir
+            self._command_widgets = []
+            self.trigger_edge = "R"
             # 最新一帧的统计（峰峰值/均值/周期数频率）与标题：界面上显示什么，
             # 这两个字符串就是什么（冒烟测试直接断言它们，不重新实现界面逻辑）。
             self.wave_stats = {}
@@ -2001,6 +2065,10 @@ def run_gui(args):
             self.meas.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
                                     QtWidgets.QSizePolicy.Preferred)
             top.addWidget(self.meas, 1)
+            if desktop:
+                btn = QtWidgets.QPushButton("切换数据源…")
+                btn.clicked.connect(self.on_change_source)
+                top.addWidget(btn)
             for text, slot in (("导出 CSV", self.on_export),
                                ("FFT", self.on_fft),
                                ("截图", self.on_shot),
@@ -2079,83 +2147,97 @@ def run_gui(args):
             self.spins = {}
             # 每行的来源小标签：板 = 板子 STAT 回读，设 = 本地面板设的（缺陷 2）
             self.badges = {}
-            col = 0
-            for name in ("RATE", "NS", "CH", "LVL", "PRE"):
-                kind, lo, hi, default = CMD_TABLE[name]
+            for col, (name, (label_text, tooltip)) in enumerate(PANEL_SETTINGS.items()):
+                _, lo, hi, default = CMD_TABLE[name]
                 box = QtWidgets.QWidget()
-                lay = QtWidgets.QHBoxLayout(box)
-                lay.setContentsMargins(0, 0, 0, 0)
-                lay.setSpacing(2)
+                group = QtWidgets.QVBoxLayout(box)
+                group.setContentsMargins(0, 0, 0, 0)
+                group.setSpacing(3)
                 spin = QtWidgets.QSpinBox()
                 spin.setRange(lo, hi)
                 spin.setValue({"NS": args.ns, "LVL": args.level, "CH": args.ch}
                               .get(name, default))
+                spin.setToolTip(tooltip)
                 if name == "NS":
                     spin.setSingleStep(16)
                 self.spins[name] = spin
-                btn = QtWidgets.QPushButton("SET")
+                btn = QtWidgets.QPushButton("应用设置")
                 btn.setToolTip("发送 %s <当前值>" % name)
+                btn.setAccessibleName("应用%s设置" % label_text)
                 btn.clicked.connect(lambda _checked=False, n=name: self.on_param(n))
-                badge = self._new_badge("设")
-                self.badges[name] = badge
-                lay.addWidget(QtWidgets.QLabel(name))
-                lay.addWidget(spin)
-                lay.addWidget(badge)
-                lay.addWidget(btn)
+                self._command_widgets.extend((spin, btn))
+                self.badges[name] = self._new_badge("设")
+                label = QtWidgets.QLabel(label_text)
+                label.setBuddy(spin)
+                label.setToolTip(tooltip)
+                group.addWidget(label)
+                setting_row = QtWidgets.QHBoxLayout()
+                setting_row.setSpacing(4)
+                setting_row.addWidget(spin, 1)
+                setting_row.addWidget(self.badges[name])
+                setting_row.addWidget(btn)
+                group.addLayout(setting_row)
                 grid.addWidget(box, 0, col)
-                col += 1
 
-            self.btn_trg = QtWidgets.QPushButton("TRG 1")
+            switches = QtWidgets.QHBoxLayout()
+            self.btn_trg = QtWidgets.QPushButton()
             self.btn_trg.setCheckable(True)
             self.btn_trg.setChecked(not args.no_trigger)
+            self._show_trigger(not args.no_trigger)
             self.btn_trg.toggled.connect(self.on_trg)
-            grid.addWidget(self.btn_trg, 0, col)
+            switches.addWidget(self.btn_trg)
             self.badges["TRG"] = self._new_badge("设")
-            grid.addWidget(self.badges["TRG"], 0, col + 1)
-            col += 2
-            self.btn_edge = QtWidgets.QPushButton("EDGE R")
+            switches.addWidget(self.badges["TRG"])
+            self.btn_edge = QtWidgets.QPushButton("触发边沿 · 上升沿")
             self.btn_edge.clicked.connect(self.on_edge)
-            grid.addWidget(self.btn_edge, 0, col)
-            col += 1
-            self.btn_env = QtWidgets.QPushButton("ENV 1" if env_mode else "ENV 0")
+            switches.addWidget(self.btn_edge)
+            self.btn_env = QtWidgets.QPushButton()
+            self._show_envelope()
             self.btn_env.clicked.connect(self.on_env)
-            grid.addWidget(self.btn_env, 0, col)
+            self._command_widgets.extend((self.btn_trg, self.btn_edge, self.btn_env))
+            switches.addWidget(self.btn_env)
             self.badges["ENV"] = self._new_badge("设")
-            grid.addWidget(self.badges["ENV"], 0, col + 1)
+            switches.addWidget(self.badges["ENV"])
+            switches.addStretch()
+            grid.addLayout(switches, 1, 0, 1, len(PANEL_SETTINGS))
 
             # 图例 + Y 轴三件套（缺陷 1）：同一行放，别去挤顶部的游标读数，
             # 也别把底部那行命令按钮挤宽。
             yrow = QtWidgets.QHBoxLayout()
-            self.lbl_legend = QtWidgets.QLabel(
-                "面板值来源：板=板子 STAT 回读（只显示，不再发命令） · 设=本地面板设定")
+            self.lbl_legend = QtWidgets.QLabel("板 = 固件回读　设 = 面板设定")
             self.lbl_legend.setStyleSheet("color:#666; font-size: 9pt;")
             yrow.addWidget(self.lbl_legend, 1)
-            self.chk_auto_y = QtWidgets.QCheckBox("自动 Y")
+            self.chk_auto_y = QtWidgets.QCheckBox("纵轴自动缩放")
             self.chk_auto_y.setChecked(True)
             self.chk_auto_y.setToolTip("按当前帧幅度自动缩放 Y 轴（手动拖 Y 会自动关掉）")
             self.chk_auto_y.toggled.connect(self.on_auto_y)
             yrow.addWidget(self.chk_auto_y)
-            self.btn_yfit = QtWidgets.QPushButton("恢复 Y")
-            self.btn_yfit.setToolTip("重新打开自动 Y 并立刻贴合当前帧（手动缩放后点这个）")
+            self.btn_yfit = QtWidgets.QPushButton("恢复纵轴自动缩放")
+            self.btn_yfit.setToolTip("重新启用纵轴自动缩放并贴合当前帧")
             self.btn_yfit.clicked.connect(self.on_y_fit)
             yrow.addWidget(self.btn_yfit)
-            self.btn_yfull = QtWidgets.QPushButton("满量程 Y")
+            self.btn_yfull = QtWidgets.QPushButton("纵轴满量程显示")
             self.btn_yfull.setToolTip("切回 -64..4160 满量程（0..4095 全码域）")
             self.btn_yfull.clicked.connect(self.on_y_full)
             yrow.addWidget(self.btn_yfull)
-            grid.addLayout(yrow, 1, 0, 1, max(1, col + 2))
+            grid.addLayout(yrow, 2, 0, 1, len(PANEL_SETTINGS))
 
             row1 = QtWidgets.QHBoxLayout()
-            for text, slot in (("CAP", self.on_cap),
-                               ("PROD 1", self.on_prod),
-                               ("STOP", self.on_stop)):
+            commands = [("CAP", self.on_cap), ("PROD 1", self.on_prod),
+                        ("STOP", self.on_stop)]
+            if desktop:
+                commands += [("状态", lambda: self._send("STAT")),
+                             ("测量", lambda: self._send("MEAS"))]
+            for text, slot in commands:
                 btn = QtWidgets.QPushButton(text)
                 btn.clicked.connect(slot)
                 row1.addWidget(btn)
+                self._command_widgets.append(btn)
             self.cmd_edit = QtWidgets.QLineEdit()
-            self.cmd_edit.setPlaceholderText("手敲命令（SPEC §3），回车发送")
+            self.cmd_edit.setPlaceholderText("输入固件命令，按 Enter 发送")
             self.cmd_edit.returnPressed.connect(self.on_cmd_enter)
             row1.addWidget(self.cmd_edit, 1)
+            self._command_widgets.append(self.cmd_edit)
 
             # ---- 日志 ----
             self.log = QtWidgets.QPlainTextEdit()
@@ -2186,11 +2268,15 @@ def run_gui(args):
             self._log("transport: %s" % transport.describe())
             self._log("source: %s" % source.describe())
             if isinstance(transport, DryRunTransport):
-                self._log("当前是 dry-run：命令只打印，不发到板子（--transport serial 才真发）")
+                if desktop:
+                    self._set_commands_enabled(False)
+                    self.cmd_edit.setPlaceholderText("当前数据源仅供查看")
+                else:
+                    self._log("当前是 dry-run：命令只打印，不发到板子")
             if isinstance(transport, MailboxTransport):
                 self._log("mailbox: 命令走 JTAG 邮箱（xsdb 在后台线程），回包仍在串口流里")
                 if not transport.ready:
-                    self._log("mailbox: 地址还没拿到；复位板子出 banner，或 --mb-line/--mb-len/--mb-req，或 --mb-from-capture")
+                    self._log("等待板卡启动信息中的邮箱地址。若板卡已启动，可复位板卡，或切换数据源后选用本次固件的抓包文本。")
 
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self.on_tick)
@@ -2201,8 +2287,20 @@ def run_gui(args):
         def _log(self, text):
             self.log.appendPlainText(text)
 
+        def _set_commands_enabled(self, enabled):
+            for widget in self._command_widgets:
+                widget.setEnabled(enabled)
+
+        def on_change_source(self):
+            args.change_source = True
+            self.close()
+
         def _send(self, cmd, *cargs):
-            ok = transport.send(cmd, *cargs)
+            try:
+                ok = transport.send(cmd, *cargs)
+            except ValueError as exc:
+                self._log("! %s" % exc)
+                return False
             # mailbox 的 True 只代表"入队"，不是"板子收到了"——日志别假装已发。
             queued = " (queued)" if (ok and isinstance(transport, MailboxTransport)) else ""
             self._log("%s %s %s%s" % ("[tx]" if ok else "[tx-fail]", cmd,
@@ -2271,14 +2369,14 @@ def run_gui(args):
                     self.btn_trg.setChecked(want)
                     self.btn_trg.blockSignals(False)
                     changed.append("TRG=%d" % int(want))
-                self.btn_trg.setText("TRG %d" % int(want))
+                self._show_trigger(want)
                 self._set_badge("TRG", "板")
             if model.env is not None:
                 want = bool(model.env)
                 if self.env_mode != want:
                     self.env_mode = want
                     changed.append("ENV=%d" % int(want))
-                self.btn_env.setText("ENV %d" % int(want))
+                self._show_envelope()
                 self._set_badge("ENV", "板")
             if changed:
                 self._log("< STAT 回读同步面板：%s（未发命令）" % " ".join(changed))
@@ -2290,9 +2388,9 @@ def run_gui(args):
                 self._y_hold = 0
                 self._y_snap = True
                 self._fit_y_now()
-                self._log("自动 Y 开：按当前帧幅度缩放")
+                self._log("已开启纵轴自动缩放")
             else:
-                self._log("自动 Y 关：Y 轴听你的（点『恢复 Y』回到自动）")
+                self._log("已关闭纵轴自动缩放")
 
         def on_y_fit(self):
             """恢复 Y：重新打开自动并立刻贴合当前帧（手动缩放后的出口）。"""
@@ -2312,7 +2410,7 @@ def run_gui(args):
                 self.chk_auto_y.setChecked(False)
                 self.chk_auto_y.blockSignals(False)
             self.plot.setYRange(Y_FULL[0], Y_FULL[1], padding=0)
-            self._log("Y 轴切到满量程 %d..%d LSB（自动 Y 已关）"
+            self._log("纵轴已切换到满量程 %d..%d LSB"
                       % (int(Y_FULL[0]), int(Y_FULL[1])))
 
         def on_view_manual(self, axes):
@@ -2327,7 +2425,7 @@ def run_gui(args):
                     self.chk_auto_y.blockSignals(True)
                     self.chk_auto_y.setChecked(False)
                     self.chk_auto_y.blockSignals(False)
-                self._log("检测到手动缩放 Y：自动 Y 已关（点『恢复 Y』重新自动）")
+                self._log("手动调整纵轴，已关闭纵轴自动缩放")
 
         def _fit_y_now(self):
             """立刻按当前帧（含包络上下包）适配一次 Y。"""
@@ -2373,6 +2471,10 @@ def run_gui(args):
         # -- 定时拉数据 --
         def on_tick(self):
             data = source.read(65536)
+            if getattr(source, "error", None) and self._source_notice is None:
+                self._source_notice = source.error
+                self._log("! %s" % source.error)
+                self._set_commands_enabled(False)
             if isinstance(transport, MailboxTransport):
                 # 用户常常先开 GUI 再复位板子：banner 的 `# MB ...` 就在这数据里。
                 transport.observe(data)
@@ -2397,10 +2499,15 @@ def run_gui(args):
                 for line in model.ovf_events:
                     self._log("! %s" % line)
                 model.ovf_events = []
-            if model.stat_seen:
+            if self._stat_revision != model.stat_revision:
+                self._stat_revision = model.stat_revision
                 self._sync_panel_from_stream()
             if frames:
                 self._update_frame(frames[-1])
+            if getattr(source, "finished", False) and self._source_notice is None:
+                self._source_notice = ("回放结束，共 %d 帧" % model.frames_ok
+                                       if model.frames_ok else "抓包中没有可显示的帧")
+                self._log(self._source_notice)
             now = time.time()
             if now - self._last_status > 0.25:
                 self._last_status = now
@@ -2476,7 +2583,11 @@ def run_gui(args):
 
         def _update_status(self):
             self._update_stat_label()
-            self.lbl_status.setText(status_line(model, transport.describe()))
+            message = status_line(model, transport.describe())
+            if self._source_notice:
+                message = "%s  ·  %s" % (self._source_notice, message)
+            self.lbl_status.setText(message)
+            self.lbl_status.setToolTip(message)
             if model.ovf_frames or model.ovf_stat:
                 # 溢出时整条状态栏标红：真板 flags=0x04 以前界面上完全看不到
                 self.lbl_status.setStyleSheet(
@@ -2528,21 +2639,27 @@ def run_gui(args):
             self._send("STOP")
 
         def on_trg(self, checked):
-            self.btn_trg.setText("TRG 1" if checked else "TRG 0")
+            self._show_trigger(checked)
             self._set_badge("TRG", "设")
             self._send("TRG", 1 if checked else 0)
 
+        def _show_trigger(self, enabled):
+            self.btn_trg.setText("触发开关 · %s" % ("开" if enabled else "关"))
+
         def on_edge(self):
-            cur = "R" if self.btn_edge.text().endswith("R") else "F"
-            nxt = "F" if cur == "R" else "R"
-            self.btn_edge.setText("EDGE %s" % nxt)
-            self._send("EDGE", nxt)
+            next_edge = "F" if self.trigger_edge == "R" else "R"
+            if self._send("EDGE", next_edge):
+                self.trigger_edge = next_edge
+                self.btn_edge.setText("触发边沿 · %s" % EDGE_LABELS[next_edge])
 
         def on_env(self):
             self.env_mode = not self.env_mode
-            self.btn_env.setText("ENV 1" if self.env_mode else "ENV 0")
+            self._show_envelope()
             self._set_badge("ENV", "设")
             self._send("ENV", 1 if self.env_mode else 0)
+
+        def _show_envelope(self):
+            self.btn_env.setText("包络显示 · %s" % ("开" if self.env_mode else "关"))
 
         def on_cmd_enter(self):
             text = self.cmd_edit.text().strip()
@@ -2580,7 +2697,7 @@ def run_gui(args):
             else:
                 base.update({
                     "trigger": 1 if self.btn_trg.isChecked() else 0,
-                    "edge": "R" if self.btn_edge.text().endswith("R") else "F",
+                    "edge": self.trigger_edge,
                     "level": self.spins["LVL"].value(),
                     "fclk": model.fclk,
                     "meta_src": "panel",
@@ -2588,17 +2705,24 @@ def run_gui(args):
             return base
 
         def on_export(self):
-            frames = model.captured
+            frames = list(model.captured)
             if not frames:
                 self._log("没有数据可导出（先 CAP 或等几帧）")
                 return
-            path = os.path.join(args.out_dir,
+            path = os.path.join(self._export_dir,
                                 "scope_capture_%s.csv" % timestamp())
+            meta = self._export_meta()
+            fs = model.fs
+            if desktop:
+                path = self._save_path("导出波形", path, "CSV 文件 (*.csv)", ".csv")
+                if not path:
+                    return
             try:
-                meta = self._export_meta()
-                rows, fmt = write_csv(path, frames, meta, fs=model.fs)
+                rows, fmt = write_csv(path, frames, meta, fs=fs)
             except Exception as exc:
                 self._log("导出失败：%s" % exc)
+                if desktop:
+                    QtWidgets.QMessageBox.warning(self, "导出失败", str(exc))
                 return
             self._log("导出 %d 帧 / %d 行 (%s) -> %s  [元数据来源 %s]"
                       % (len(frames), rows, fmt, path, meta.get("meta_src")))
@@ -2622,15 +2746,40 @@ def run_gui(args):
                       % (peak_f, peak_a, self.fs))
 
         def on_shot(self):
-            ensure_dir(args.out_dir)
-            path = os.path.join(args.out_dir, "scope_shot_%s.png" % timestamp())
-            ok = self.grab().save(path)
+            path = os.path.join(self._export_dir, "scope_shot_%s.png" % timestamp())
+            picture = self.grab()
+            if desktop:
+                path = self._save_path("保存截图", path, "PNG 图片 (*.png)", ".png")
+                if not path:
+                    return
+            ok = ensure_dir(os.path.dirname(path)) and picture.save(path, "PNG")
             self._log("截图 %s -> %s" % ("成功" if ok else "失败", path))
+            if desktop and not ok:
+                QtWidgets.QMessageBox.warning(self, "截图失败", "无法保存到 %s" % path)
+
+        def _save_path(self, title, suggested, file_filter, suffix):
+            dialog = QtWidgets.QFileDialog(self, title, os.path.dirname(suggested), file_filter)
+            dialog.setAcceptMode(QtWidgets.QFileDialog.AcceptSave)
+            dialog.setDefaultSuffix(suffix.lstrip("."))
+            dialog.selectFile(os.path.basename(suggested))
+            if not dialog.exec():
+                return None
+            path = dialog.selectedFiles()[0]
+            self._export_dir = os.path.dirname(path)
+            return path
 
         def on_clear(self):
             model.captured = []
+            self.frame = None
+            self._y = []
             self.curve.setData([], [])
             self._set_env_visible(False)
+            self.trg_line.hide()
+            self.fft_plot.hide()
+            self.meas.setText("游标：等待波形")
+            self.meas.setToolTip("")
+            self.plot.setTitle("")
+            self._wave_title_shown = None
             self._log("清空已捕获数据")
 
         def closeEvent(self, event):
@@ -2641,7 +2790,6 @@ def run_gui(args):
                 source.close()
             event.accept()
 
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     win = ScopeWindow()
     win.show()
 
@@ -2653,7 +2801,9 @@ def run_gui(args):
             print("[shot] 游标:   %s" % win.meas.text())
             ok = bool(win.grab().save(path))
             print("[shot] 截图 %s -> %s" % ("成功" if ok else "失败", path))
-            if args.autoquit:
+            if not ok:
+                app.exit(1)
+            elif args.autoquit:
                 win.close()
 
         QtCore.QTimer.singleShot(int(max(0.0, args.shot_delay) * 1000), _grab)

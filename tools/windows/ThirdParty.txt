@@ -1,0 +1,19 @@
+EES331 Scope runtime components
+
+EES331 host software is distributed under the MIT license (EES331-MIT.txt).
+Qt and Qt for Python (PySide6-Essentials and shiboken6) 6.8.3 are distributed
+under the GNU LGPL v3. They are loaded from separate libraries in _internal.
+You can replace the libraries with compatible rebuilt versions. You may
+reverse engineer the application for debugging modifications to these libraries.
+The GPL v3 and LGPL v3 texts are included in this directory.
+
+Corresponding Qt source, release 6.8.3:
+https://download.qt.io/archive/qt/6.8/6.8.3/single/
+Corresponding PySide6 and shiboken6 source, release 6.8.3:
+https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.8.3
+Qt copyright and third-party notices:
+https://doc.qt.io/qt-6.8/licenses-used-in-qt.html
+
+Python, NumPy, pyqtgraph, pySerial, colorama and the PyInstaller bootloader
+are redistributed under the terms in their respective license files here.
+PyInstaller's bootloader is provided with its distribution exception.
