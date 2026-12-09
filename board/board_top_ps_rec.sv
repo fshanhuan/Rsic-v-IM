@@ -94,7 +94,14 @@
 module board_top_ps_rec #(
     parameter IROM_WORDS = 16384,
     parameter DRAM_WORDS = 32768,
-    parameter IROM_INIT  = "prog.hex",
+    /* ★ v1.7.0：IROM 固化的镜像从 `prog.hex`（145 字 stub）换成 `prog_dispatch.hex`
+     *   （1280 字常驻分派器，= `RVLOAD dispatch` 灌进去的那份，逐字相同）。
+     *   效果：**上电就开始跑分派器**，软核启动不再依赖 PS/ARM 灌镜像；
+     *   `RVLOAD dispatch` 因此变成"带版本校验的冗余动作"（保留无害、判据仍在），
+     *   `RVLOAD deep` 照旧可用（IROM 的 B 口在 cpu_hold 期间仍归 PS 写窗口）。
+     *   生成器：`sim/gen_rv_dispatch.py`（产出 `sim/prog_dispatch.hex`）；
+     *   构建脚本 `fpga/build_min.tcl` 把它拷进工程源目录。 */
+    parameter IROM_INIT  = "prog_dispatch.hex",
     parameter IROM_BOOT  = 0,
     parameter int CLK_HZ  = 36_111_000,   // = PS FCLK_CLK0 实测值（JTAG 启动档）
     parameter int POLL_HZ = 115_740       // = CLK_HZ/312（整数除法正好 312；W3 起只算默认值）

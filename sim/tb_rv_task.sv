@@ -441,7 +441,7 @@ module tb_rv_task;
         $display("       (idx81 read = 0x%08x; T2 提交时 = 0x0000_0D03、T4 起 = 0x0000_0D0B、core_v14 = 0x0000_0E0B)", rdv);
         chk("F bit0 (deep trigopen)", (rdv >> 0) & 1, 1);
         chk("F bit1 (RV task mailbox)", (rdv >> 1) & 1, 1);
-        chk("F core number [15:8]", (rdv >> 8) & 32'hFF, 15);
+        chk("F core number [15:8]", (rdv >> 8) & 32'hFF, 16);
 
         case_done("F RTL_CAPS bit1 set");
     endtask
@@ -475,7 +475,7 @@ module tb_rv_task;
         /* idx81 RTL_CAPS：T4 起 bit3 也置 1；core_v14 把 core 号从 13 升到 14 */
         cpu_read(7'd81, rdv);
         $display("       (idx81 via CPU view = 0x%08x; core_v14 整字 = 0x0000_0E0B)", rdv);
-        chk("G idx81 RTL_CAPS via CPU view", rdv, 32'h0000_0F1B);
+        chk("G idx81 RTL_CAPS via CPU view", rdv, 32'h0000_101B);
         chk("G bit3 = CPU read port extended", (rdv >> 3) & 1, 1);
         chk("G bit2 = 0 (R14 not done in this bitstream)", (rdv >> 2) & 1, 0);
 

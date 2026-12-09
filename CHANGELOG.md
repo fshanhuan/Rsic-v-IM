@@ -3,6 +3,54 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.7.0] - 2026-12-09
+
+**换颗新位流：把常驻分派器固化进 IROM，软核上电即跑，启动不再依赖 PS/ARM 灌镜像。**
+这是第一次真正更换位流（`core_v15` → **`core_v16`**）。
+
+### 变更
+
+- **`board/board_top_ps_rec.sv`**：`IROM_INIT` 缺省 `"prog.hex"`（145 字 stub）→
+  **`"prog_dispatch.hex"`（1280 字常驻分派器）**。
+- **`fpga/build_min.tcl`**：构建时把 `sim/prog_dispatch.hex` 拷进工程源目录（`prog.hex` 照拷，
+  供历史配置/回退用）。
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核心号 **15 → 16** ⇒ 读回 `0x0000_101B`；
+  两个断言核心号的台子跟着改：`sim/tb_rv_task.sv`（`F core number`）、
+  `sim/tb_deep_trigopen.sv`（`T7 core number`）。
+  ★ 这不是"顺手改一下"：核心号一变，这两条判据立刻红（`0x10` vs 期望 `0x0f`）——
+  **是判据把改动抓住了**，而不是靠人记得去改。
+- **`scripts/build_fw.ps1` / `scripts/board_regress.ps1`**：缺省位流标签 `core_v15` → `core_v16`。
+
+### 为什么改动这么小：镜像本来就是同一份
+
+`sim/prog_dispatch.hex` 与 `RVLOAD dispatch` 灌进去的 `sw/ps/rv_dispatch_prog.h`
+**1280 字逐字相同**（本版实测比对）。所以这一步不是换程序，只是把同一份程序
+**从"每次开机由 ARM 灌"改成"开机就在 ROM 里"**。
+
+### 效果（上板实测，`fw=1.7.0 bit=core_v16`）
+
+- **一个 `RVLOAD` 都没发**时：`# STAT … featver=0x46540003 … denv=dispatch/0 … plseq=6702580`，
+  两次相隔的 `STAT` 里 `plseq` **6,702,580 → 6,874,828** 在涨 —— 软核确实从 IROM 直接跑分派器。
+- 产品门槛 **17/17 PASS**、段 F **3/3 PASS**、门禁 **47 项 PASS**、宿主 **485 ok**。
+- 位流：sha256 `38FE081F214F1A418D3A22D3951F45A3D23E0865FD9F7EEC460736FF1710D19A`，
+  WNS **2.709** / WHS **0.026**（真实 3.009 / 0.126）、DRC **0 Error**、LUT 38,314 / BRAM 114.5。
+  ★ 比 `core_v15` 的 1.388 高 1.3 ns **不是设计变快**（RTL 只改了常量与 BRAM 初值），
+  是同设计不同次布局布线的正常波动，别写成"优化成果"。
+
+### 边界（不要误读）
+
+- **"启动不依赖 ARM" ≠ "干活不依赖 ARM"**：分派器上电即在跑，但它是空转等人下任务的 ——
+  `idx79` 任务字仍由 ARM 写。要让软核独立干活，得固化一个"有活自己干"的程序（本版没做）。
+- `RVLOAD dispatch` **保留**（现在是带版本校验的冗余动作，判据仍用它验链路）；
+  `RVLOAD deep` 照旧可用（IROM 的 B 口在 `cpu_hold` 期间仍归 PS 写窗口）。
+- `PS_HOLD_INIT` 仍是 0（**不要**改回 1）。
+
+### 未做
+
+- **没有加 A.0 门禁**："上电即跑分派器"目前是人工一次抓包（`上板记录 §30.2`）。
+  建议下一轮把它做成 `board_regress` 的固定判据（会让上板条数 17→18）。
+- 冻结的 DAC 链一行没动；`FEATX` 走任务字（M.3）、门禁减重（M.4）、F.2 相位敏感仍待办。
+
 ## [v1.6.0] - 2026-12-09
 
 **范围收窄：DAC 整条链冻结。** 产品是**示波器**（看外部信号），不是"自己发信号"的仪器。

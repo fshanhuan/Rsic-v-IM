@@ -341,6 +341,19 @@ if {$SRCSET in {core all mod}} {
     }
 }
 
+# prog_dispatch.hex（v1.7.0）：常驻分派器镜像（1280 字，= RVLOAD dispatch 灌的那份）。
+#   `board_top_ps_rec` 的 IROM_INIT 缺省已改成它 ⇒ 上电即跑分派器，启动不依赖 PS 灌镜像。
+#   生成器：sim/gen_rv_dispatch.py（无参数时写这里）。
+if {$SRCSET in {core all mod}} {
+    set _dhex [file join $ROOT sim prog_dispatch.hex]
+    if {[file exists $_dhex]} {
+        file copy -force $_dhex [file join $SRC_DIR prog_dispatch.hex]
+        puts "==> prog_dispatch.hex → $SRC_DIR"
+    } else {
+        puts "WARN: 没有 $ROOT/sim/prog_dispatch.hex —— 先跑 python sim\\gen_rv_dispatch.py"
+    }
+}
+
 #   每次都是干净的一张图（不区分 -stage）：BD/IP 打包这类东西一旦留旧状态，
 #   症状会是"改了源文件但位流没变"，比重建慢更糟。
 foreach _d [list $PROJ $IP_PROJ $IP_REPO] {

@@ -445,7 +445,8 @@ $purposeMap = @{
     'core_v11'  = 'v1.1.0：J1 全深度包络（软核读口）；v1.2.0 是纯固件、位流未变'
     'core_v12'  = 'v1.3.0：P2-5 整环 + J2 PL 扫频器 + AWG 两级流水'
     'core_v13'  = 'v1.3.2：A1 深存储真触发（`idx65.bit3`）+ `idx81 RTL_CAPS` + B1 地基（`idx79/80` 邮箱）'
-    'core_v15'  = 'v1.4.0–v1.5.0（位流未变）：常驻分派器 + T4 读口扩展 + `RTL_CAPS.bit4` —— v1.5.0 交付位流'
+    'core_v15'  = 'v1.4.0–v1.6.0（位流未变）：常驻分派器 + T4 读口扩展 + `RTL_CAPS.bit4`；IROM 固化 145 字 stub'
+    'core_v16'  = 'v1.7.0：IROM 固化常驻分派器（1280 字，与 `RVLOAD dispatch` 逐字相同）⇒ 软核上电即跑；`RTL_CAPS` 核心号 16（`0x0000_101B`）—— 当前板上这颗'
 }
 $evidenceMap = @{
     'core_e5'   = '上板记录 §10–§14'
@@ -457,6 +458,7 @@ $evidenceMap = @{
     'core_v12'  = '上板记录 §21'
     'core_v13'  = '上板记录 §23'
     'core_v15'  = '上板记录 §24 + §25 + §26 + §28'
+    'core_v16'  = '上板记录 §30'
 }
 
 if ($PrintRow) {

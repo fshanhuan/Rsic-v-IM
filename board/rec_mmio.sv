@@ -415,7 +415,7 @@ module rec_mmio (
  *   字段必须是 **5 位**；写成 `4'b1_1011` 会被截断成 `1011`，bit4 **静默消失**
  *   （iverilog 只给一句 `extra digits ... truncated to 4 bits` 的警告，
  *   读回 0x0F0B 而不是 0x0F1B —— `tb_rv_task` 就是这么抓到的）。 */
-localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd15, 3'h0, 5'b1_1011};  // = 0x0000_0F1B（core_v15）
+localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd16, 3'h0, 5'b1_1011};  // = 0x0000_101B（core_v16）
 
     /* ------------------------------ S2：DAC / XADC ------------------------------
      * ★ 读 ADC_DATA 只是"窥视队头"，不会弹出 —— 和其它只读寄存器一致。
