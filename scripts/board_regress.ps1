@@ -37,6 +37,13 @@
 .PARAMETER KeepGoing
     某一步失败后继续跑后面的（默认失败即停）。
 
+.PARAMETER SkipFrozen
+    **v1.6.0 起的产品门槛**：跳过 B / C / E 三段 —— 三者都依赖 DAC
+    （B 与 E 要 PL 扫频器驱动 DAC，C 要 AWG 自产信号给 ETS 做自证）。
+    跳过**不是删除**：`-Only B` / `-Only C` / `-Only E` 仍可整跑，代码、RTL、判据全留在"冻结区"
+    （见 `docs/冻结_DAC_v1.6.0.md`）。
+    产品门槛因此 = A5 + D5 + G7 = **17 条**（段 F 仍单独 `-Only F` 跑 3 条）。
+
 .EXAMPLE
     powershell -NoProfile -File scripts\board_regress.ps1
     powershell -NoProfile -File scripts\board_regress.ps1 -Only C
@@ -49,7 +56,8 @@ param(
     [string] $Ps7 = 'artifacts\core_v15\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
     [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G')][string] $Only = '',
     [string] $BitTag = 'core_v15',
-    [switch] $KeepGoing
+    [switch] $KeepGoing,
+    [switch] $SkipFrozen
 )
 
 $ErrorActionPreference = 'Stop'
@@ -168,9 +176,20 @@ if (($Only -eq '' -or $Only -eq 'A') -and -not $stop) {
 }
 
 # ==================================================================================
+# 冻结区（v1.6.0）：B / C / E 都依赖 DAC，已移出产品门槛（`-SkipFrozen` 跳过）。
+#   保留不删的理由与解冻成本见 docs/冻结_DAC_v1.6.0.md。
+# ==================================================================================
+$frozenSkip = ($SkipFrozen -and $Only -eq '')
+if ($frozenSkip) {
+    Say ''
+    Say '[FREEZE] 跳过 B（PL 扫频）/ C（ETS+AWG）/ E（跨模式 BODE）—— 三者都要 DAC。' 'DarkGray'
+    Say '[FREEZE] 要整跑冻结区：-Only B / -Only C / -Only E（代码与判据都还在，不算产品门槛）' 'DarkGray'
+}
+
+# ==================================================================================
 # B. PL 自主扫频：BODE 256 auto -> 轮询 -> 取表 -> 校验
 # ==================================================================================
-if (($Only -eq '' -or $Only -eq 'B') -and -not $stop) {
+if (($Only -eq '' -or $Only -eq 'B') -and -not $stop -and -not $frozenSkip) {
     Say ''
     Say '[B] PL 自主扫频（BODE 256 auto，arm 立即返回 => done => 取表）' 'Cyan'
     try {
@@ -234,7 +253,7 @@ if (($Only -eq '' -or $Only -eq 'B') -and -not $stop) {
 #   **这不是回归**：同一条命令在历史的 12 次抓包里过了 6 次、红了 6 次。
 #   现在先问一次 STAT 拿 fshw，再按 hz = fshw/4 发 AWG ⇒ inc 必然正好是 2^30。
 #   换掉的只是"魔数"，判据（p=4 / period_bins=1024 / awg=1 / vpp 落域）一个字没松。
-if (($Only -eq '' -or $Only -eq 'C') -and -not $stop) {
+if (($Only -eq '' -or $Only -eq 'C') -and -not $stop -and -not $frozenSkip) {
     Say ''
     Say '[C] ETS 回归（AWG hz=fs_conv/4 => inc=2^30 => p=4 / period_bins=1024）' 'Cyan'
     try {
@@ -429,7 +448,7 @@ if (($Only -eq '' -or $Only -eq 'D') -and -not $stop) {
 # BODE 口径写 idx22，两条路径第一次可比 ⇒ 现在可以互相对拍。
 # ★ 必须要求 C6 是 **[PASS]**，不能只看退出码：C6 的 SKIP 不改变退出码
 #   （没有可比数据 = 这条门禁没判），而"频点表整体错档"会走 SKIP 而不是 FAIL。
-if (($Only -eq '' -or $Only -eq 'E') -and -not $stop) {
+if (($Only -eq '' -or $Only -eq 'E') -and -not $stop -and -not $frozenSkip) {
     Say ''
     Say '[E] 跨模式数值一致性（BODE 256 ARM vs BODE 256 auto）' 'Cyan'
     try {
