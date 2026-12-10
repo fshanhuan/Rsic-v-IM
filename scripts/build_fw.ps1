@@ -134,11 +134,12 @@ if (-not $FwVer)  { $FwVer  = [string]$env:FW_VER }
 if (-not $FwVer)  { $FwVer  = Get-GitTagVersion }
 if (-not $FwVer)  { $FwVer  = '1.0.0' }
 if (-not $BitTag) { $BitTag = [string]$env:BIT_TAG }
-# ★ v1.7.0：缺省位流标签 = **当前发行态**（`core_v16` —— IROM 固化常驻分派器那颗）。
+# ★ v1.11.0：缺省位流标签 = **当前发行态**（`core_v17` —— T3 存储收缩那颗：
+#   IROM 16384→8192、DRAM 32768→8192，约 28 块 BRAM36 归还；`RTL_CAPS` 核心号 17）。
 #   以前缺省是 `core_w5ai`：不带 -BitTag 编出来的固件会印 `bit=core_w5ai`，
 #   与板上那颗对不上 —— 而 `fw=/bit=` 这串正是"三件套同源"的自证（见 docs/位流与构建清单 §4）。
-#   要编历史固件仍可显式 `-BitTag core_v15`（或设 `$env:BIT_TAG`）。
-if (-not $BitTag) { $BitTag = 'core_v16' }
+#   要编历史固件仍可显式 `-BitTag core_v16`（或设 `$env:BIT_TAG`）。
+if (-not $BitTag) { $BitTag = 'core_v17' }
 if (-not $XdcVer) { $XdcVer = [string]$env:XDC_VER }
 if (-not $XdcVer) { $XdcVer = 'v1' }
 

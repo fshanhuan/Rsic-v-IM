@@ -3,6 +3,77 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.11.0] - 2026-12-10
+
+**第一次为"深存储扩容"腾 BRAM**：T3 把 `board_top_ps_rec.sv` 的默认参数
+`IROM_WORDS` 16384→**8192**、`DRAM_WORDS` 32768→**8192**（逻辑一行没动），
+BRAM **114.5→82.5（−32.0 块，81.8%→58.9%）**；`RTL_CAPS` 核心号 16→17（`0x0000_111B`）。
+同时 T4 清掉仓库 **49 个零引用文件 / 525,007 B**（跟踪文件 861→812）。
+**判据一条没动**：离线门禁 47 项、host 485 ok、上板 13+3 全部照旧。
+
+### 变更
+
+- **`board/board_top_ps_rec.sv`**：只改两个默认参数，`IROM_WORDS` 16384→**8192**、
+  `DRAM_WORDS` 32768→**8192**；`board/board_top.sv` 的默认值保持 16384/32768（仿真台子不受影响）。
+  **IROM 为什么不能收 2048**：软核的 RVZ 压缩程序把块残差暂存区定在 IROM word **4096..4127**
+  （`sim/gen_rv_zip.py` 的 `STAGING_WORD=4096`）；产品固件 `-ProdMin` 只关 `SCOPE_NO_RVZ`/
+  `SCOPE_NO_RVLOAD`，`SCOPE_RVZIP_EN` 仍 = 1 ⇒ 每帧照旧投 `RV_TASK_RVZ`，软核照旧写 4096..4127。
+  IROM < 4128 字时 `sync_mem_dp` 地址位回卷 ⇒ 4096 落到 word 0，**静默改写 dispatcher 代码**。
+  8192 是同时容纳代码(0..206)/CRC 表(1024..1279)/暂存区(4096..4127) 的最小安全值。
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核心号 16→17，整字 **`0x0000_111B`**（低 5 位能力位不变）。
+- **`sim/tb_rv_task.sv` / `sim/tb_deep_trigopen.sv`**：核心号断言 16→17、整字 0x101B→0x111B 同步。
+- **T4 仓库清理（49 文件 / 525,007 B，全部零门禁/CI/产品构建引用）**：
+  A 未综合 `.sv` 4 个 / 46,822 B；B `sw/app/` 7 个 / 46,202 B；C SD/FAT 栈 30 个 / 366,568 B
+  （**保留** `sw/ps/start_ps_sd.S` 产品固件源与 `sw/ps/sd_cd.c`）；D ILA/旧工具 8 个 / 65,415 B。
+  跟踪文件数 **861→812**。
+- **`scripts/build_fw.ps1`**：缺省 `-BitTag` = `core_v17`。
+- **`scripts/board_regress.ps1`**：缺省 `-Bit` / `-Ps7` / `-BitTag` 全部 `core_v17`。
+- **`scripts/release.ps1`**：purpose / evidence 映射表加 `core_v17`（evidence = 上板记录 §34）。
+
+### 现场证据（`fw=1.11.0 bit=core_v17`，产品构建）
+
+```text
+# VER fw=1.11.0 bit=core_v17 xdc=v1
+[PASS] A.1 VER 位流标签 = core_v17
+[PASS] A.2 上电即跑分派器（featver=0x46540003，未 RVLOAD）
+[PASS] A.3 记录区 = 131072 点 / 128 帧
+[PASS] A.4 DEEP_ENV 桶数/分组正确
+[PASS] A.5 逐桶比对 1024/1024
+[PASS] D.2 收尾行 n=3072 / frames=3 / mode=t  (# DEEP n=3072 frames=3 trig=15099 mode=t)
+[PASS] D.4 force 模式照样回一份完整记录 (# DEEP n=3072 frames=3 trig=8681 mode=f)
+[PASS] G.1 plseq 连续增长（软核没被复位）(8915071 -> 13896280 -> 18879825 -> 23863822 -> 24016680)
+== board_regress: PASS (13 checks) ==
+[PASS] F.1 整环触发记录 n=131072 / 128 帧 / mode=t (# DEEP n=131072 frames=128 trig=59914 mode=t)
+== board_regress: PASS (3 checks) ==
+```
+
+- 段 F：`F.2 整环接缝上是真跨越（pre=130048 ±2）`、`F.3 FMT 6 吃的就是这份触发式记录（逐桶 1024/1024）`。
+- 完整 21 条整跑：见上板记录 §34 的补记（本篇写时只实测了产品门槛 13 条 + 段 F 3 条）。
+
+### 验证
+
+- 产品固件：编过、**零告警**；ELF sha256 `7307E1F2E398C6D5289812558FC128A8FF94B2F23FE8C48F2B7559247B80A38A`（220,892 B）
+- 测试固件（`-Host`）：**485 ok / 0 fail**
+- 上板产品门槛 **13 / 13**、段 F **3 / 3**
+- 离线门禁 **47 项 PASS**（T4 删除未触及任何判据）
+- TB：`tb_rv_task` **7/7**、`tb_deep_trigopen` **6/6** PASS
+- 时序：WNS **1.846** / WHS **0.018**（真实 **2.146 / 0.118**，R1 UU 0.300/0.100 已扣）；
+  DRC **73 条全 Warning / 0 Error**；资源 LUT 38,276 / FF 30,462 / BRAM 82.5 / DSP 15
+
+### ELF 身份数字更正（v1.10.0 的旧数作废）
+
+v1.10.0 交接 / 结项里写的 ELF 身份（**228,580 B、`text 55,796 / bss 46,528`**）是**从 v1.9.0 抄来的旧数**。
+本版用 `-ProdMin -FwVer 1.10.0 -BitTag core_v16` 逐字节复现了 v1.10.0 产品 ELF：
+sha256 仍是 `E654282032156FB538CE9A0CE7ED3467E993A1CFCFE6323A313F2BC48AD73407`（**sha 对**），
+但文件其实是 **220,892 B、`text 47,840 / data 76 / bss 46,288`**。
+⇒ **身份只认 sha256**；大小/text/bss 换版本必须重新读。v1.11.0 起 `docs/位流与构建清单.md` §4 以新数为准。
+
+### 未做
+
+- **T4b**：T4 删除后悬空的纯手工工具（`sw/build_ps_sd.ps1`、`tools/ps/*`、`sw/mkapp.py` 等）留到下一轮。
+- **深存储 2^18 扩容**：BRAM 余量 57.5 块恰好等于扩容所需 57 块（理论刚好、零富裕），**本版没有做**，另开一轮 place 试算。
+- **IROM 2048**：要等产品不投 RVZ 任务（`-DSCOPE_RVZIP_EN=0`）或删 `rv_zip.sv` 之后才能走，本版无收益。
+
 ## [v1.10.0] - 2026-12-10
 
 **“从 PS 灌程序”这条设计撤掉了**：`RVLOAD` 从产品固件里移除（回 `404 no_such_cmd`）。

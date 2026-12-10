@@ -52,11 +52,11 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Bit = 'artifacts\core_v16\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
+    [string] $Bit = 'artifacts\core_v17\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit',
     [string] $Elf = 'sw\build\v1\scope_v1.elf',
-    [string] $Ps7 = 'artifacts\core_v16\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
+    [string] $Ps7 = 'artifacts\core_v17\min_proj\min_proj.gen\sources_1\bd\soc_min\ip\soc_min_processing_system7_0_0\ps7_init.tcl',
     [ValidateSet('', 'A', 'B', 'C', 'D', 'E', 'F', 'G')][string] $Only = '',
-    [string] $BitTag = 'core_v16',
+    [string] $BitTag = 'core_v17',
     [switch] $KeepGoing,
     [switch] $SkipFrozen
 )
