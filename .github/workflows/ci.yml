@@ -85,6 +85,15 @@ jobs:
     #   CI 必须跑完整 47 项），别直接删步骤。
     timeout-minutes: 40
 
+    # ★ 2026-12-10（v1.11.0）：Windows runner 的 Python 默认按 cp1252 输出 stdio，
+    #   而 tools/ 下的判据自测会打印中文/箭头 ⇒ `UnicodeEncodeError: 'charmap'
+    #   codec can't encode ...`，job 在 `verify_deep_trig.py --selftest` 这一步就红，
+    #   后面 10 多个步骤（含末尾完整门禁）全被跳过。v1.9.0/v1.10.0/v1.11.0 三次
+    #   push 都是同一个死法，与代码无关。统一在 job 级设 UTF-8，一劳永逸；
+    #   单步里原有的 `$env:PYTHONIOENCODING = 'utf-8'` 保留（无害）。
+    env:
+      PYTHONIOENCODING: utf-8
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
