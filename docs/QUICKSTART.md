@@ -1,4 +1,4 @@
-# QUICKSTART —— 三条命令上手（v1.11.0）
+# QUICKSTART —— 三条命令上手（v1.12.0）
 
 > 目标：**5 分钟内看到波形**，或者在没有板子的机器上**确认仓库是绿的**。
 > 细节都指向别的文档，这里只给最短路径。文档地图见 [`README.md`](README.md)。
@@ -40,8 +40,8 @@ cd ees331_scope2
 ```powershell
 # 先看它会做什么（不碰板子、不写文件）
 python tools\board_flash.py --dry
-# 真下载：位流 + ELF + ps7_init 一条龙（v1.11.0 的交付位流是 core_v17，显式给路径）
-python tools\board_flash.py --bit artifacts\core_v17\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit
+# 真下载：位流 + ELF + ps7_init 一条龙（v1.12.0 的交付位流是 core_v18，显式给路径）
+python tools\board_flash.py --bit artifacts\core_v18\min_proj\min_proj.runs\impl_1\soc_min_wrapper.bit
 # 或者用 capture.py 一条命令：flash + 预置命令 + 抓串口
 #   ★ capture.py **没有默认位流**：不给 --bit 只列出现有位流并 exit 2；
 #     --elf / --ps7 也都要给，少一个就会静默烧错东西
@@ -57,7 +57,7 @@ python tools\capture.py --cap 8 --cmds "VER,PLCHK,STAT,CAP"
 
 ```powershell
 python tools\jtag_shell.py --cmd "VER" --from-banner COM13
-#   期望： # VER fw=1.11.0 bit=core_v17 xdc=v1
+#   期望： # VER fw=1.12.0 bit=core_v18 xdc=v1
 python tools\scope_serial.py --port COM13 --baud 115200      # GUI（旋钮走 JTAG 邮箱）
 ```
 
@@ -101,6 +101,10 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 - 想改寄存器/RTL：先看 [`寄存器表_v1.md`](寄存器表_v1.md)（**新号必须先登记**）；
 - 想知道"现在到底成没成"：[`上板记录_v1.md`](上板记录_v1.md) + `../README.md` 的"当前状态"；
 - 接手上手：**先读 [`结项_最终交付.md`](结项_最终交付.md)**（交付物 + 四个数字 + 已知限制 + 接手 M 清单）；
-  下一轮的具体任务见 [`交接_v1.11.0_与_后续计划.md`](交接_v1.11.0_与_后续计划.md) §7。
+  下一轮的具体任务见 [`交接_v1.12.0_与_后续计划.md`](交接_v1.12.0_与_后续计划.md) §8
+  （CI 绿后观察 → T4c → M.3/M.7）。
+- ★ **上板要区分两种固件**（身份表见 [`位流与构建清单.md`](位流与构建清单.md) §4，共三个身份）：发版与产品门槛用产品固件（`build_fw.ps1 -ProdMin`，18 条命令）；完整 21 条整跑
+  与冻结区 B/C/E 用全量设备固件（`build_fw.ps1` 不带 `-ProdMin`，`board_regress.ps1 -Elf …`）。
+  产品固件里 `RVLOAD`/`BODE`/`FEATX` → `404 no_such_cmd`，`AWG`/`DAC` 保留。
 
 License: CC BY 4.0

@@ -153,7 +153,7 @@ v1 的尾部顺序是 `… fmt= env= [fsbad=1] dbg=…`。v2 在其后按**固�
 | 55 | `FEATVER` | R | 软核特征版本（#22 期望 `0x46540001`） | RTL（软核发布） |
 | 56 | `PLSEQ` | R | 软核发布帧序号（#20 要求递增） | RTL |
 | 57 | `RV_MAGIC` | R | 软核 magic（#19 期望 `0x53434f50`） | RTL |
-| 60–63 | IROM 窗口 | R/W | **已占号**：WDATA / ADDR / CMD / ST；CPU 复位向量 = **0x0**，IROM = 16384×32b = 64 KB（档案地址表与 `board_load.log` 实证）<br>★ **v1.11.0 起默认收缩为 8192×32b = 32 KB**（`board_top_ps_rec.sv` 的默认参数；旧位流 core_v16 及以前仍是 16384 字）。边界与安全值见 [`寄存器表_v1.md`](寄存器表_v1.md) §8.2 与 [`交接_v1.11.0_与_后续计划.md`](交接_v1.11.0_与_后续计划.md) 坑 #11 | RTL |
+| 60–63 | IROM 窗口 | R/W | **已占号**：WDATA / ADDR / CMD / ST；CPU 复位向量 = **0x0**，IROM = 16384×32b = 64 KB（档案地址表与 `board_load.log` 实证）<br>★ **v1.11.0 起默认收缩为 8192×32b = 32 KB；v1.12.0 起再收到 2048×32b = 8 KB**（`board_top_ps_rec.sv` 的默认参数 `IROM_WORDS`；旧位流 core_v17 及以前是 8192/16384 字）。**2048 能落地是因为 v1.12.0 起所有设备构建都定义 `SCOPE_RVZIP_EN=0`**（不再投 RVZ 任务、IROM staging 4096 不再使用）。边界与安全值见 [`寄存器表_v1.md`](寄存器表_v1.md) §8.2 与 [`交接_v1.12.0_与_后续计划.md`](交接_v1.12.0_与_后续计划.md) 坑 #11（已关闭）/#13 | RTL |
 
 - `AWG` 命令与 `idx22` 的对应：`AWG <hz> [amp] [off] [shape]` 写 `shape`/`div`/`amp`/`offset`
   并置 `en=1`（`shape` 缺省 0 = 正弦，也接受 `sin/tri/sq/saw`；判据 #11 要 `shape=1` 三角、

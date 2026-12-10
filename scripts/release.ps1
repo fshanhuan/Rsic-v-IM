@@ -447,7 +447,8 @@ $purposeMap = @{
     'core_v13'  = 'v1.3.2：A1 深存储真触发（`idx65.bit3`）+ `idx81 RTL_CAPS` + B1 地基（`idx79/80` 邮箱）'
     'core_v15'  = 'v1.4.0–v1.6.0（位流未变）：常驻分派器 + T4 读口扩展 + `RTL_CAPS.bit4`；IROM 固化 145 字 stub'
     'core_v16'  = 'v1.7.0：IROM 固化常驻分派器（1280 字，与 `RVLOAD dispatch` 逐字相同）⇒ 软核上电即跑；`RTL_CAPS` 核心号 16（`0x0000_101B`）'
-    'core_v17'  = 'v1.11.0：T3 存储收缩（IROM 16384→8192、DRAM 32768→8192，BRAM 114.5→82.5 = **−32.0 块**；IROM 仍容得下 RVZ staging 4096..4127 与 CRC 表）；`RTL_CAPS` 核心号 16→17（`0x0000_111B`）—— 当前板上这颗'
+    'core_v17'  = 'v1.11.0：T3 存储收缩（IROM 16384→8192、DRAM 32768→8192，BRAM 114.5→82.5 = **−32.0 块**；IROM 仍容得下 RVZ staging 4096..4127 与 CRC 表）；`RTL_CAPS` 核心号 16→17（`0x0000_111B`）'
+    'core_v18'  = 'v1.12.0：IROM 8192→2048（设备固件一律不编 W7 RVZ 任务 ⇒ 不再写 IROM staging）+ T5 产品固件裁掉 BODE/FEATX/RVLOAD（404；`AWG`/`DAC` 保留作 D 段激励）；`RTL_CAPS` 核心号 17→18（`0x0000_121B`）—— 当前板上这颗'
 }
 $evidenceMap = @{
     'core_e5'   = '上板记录 §10–§14'
@@ -461,6 +462,7 @@ $evidenceMap = @{
     'core_v15'  = '上板记录 §24 + §25 + §26 + §28'
     'core_v16'  = '上板记录 §30'
     'core_v17'  = '上板记录 §34'
+    'core_v18'  = '上板记录 §35'
 }
 
 if ($PrintRow) {

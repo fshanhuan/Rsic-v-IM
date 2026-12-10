@@ -3,6 +3,132 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.12.0] - 2026-12-11
+
+**把 v1.11.0 铺的地基花掉，并第一次"裁产品固件"**：`IROM_WORDS` 8192→**2048**
+（设备固件一律不再投 RVZ 任务 ⇒ staging 回卷风险消失），BRAM **82.5→76.5（−6.0 块）**，
+`RTL_CAPS` 核心号 17→**18**（`0x0000_121B`）；产品固件用编译开关裁掉 `BODE`/`FEATX`
+（→ `404 no_such_cmd`，**`AWG`/`DAC` 故意保留**，见下），T4b 退役 20 个悬空工具，
+T6 给三条相位敏感判据加"重采≤3 次"（判据不放松），M.4 把完整门禁墙钟从 ≈12 min 压到
+**9 min 50 s**；另修好 CI（补漏的 `rtl/sext.sv` + 钉死 iverilog **12.0**，待 GitHub Actions 复核）。
+**判据一条没动**：离线门禁 47 项、host 485 ok、上板产品门槛 13 + 段 F 3（完整 21）全部照旧。
+
+### 变更
+
+- **`board/board_top_ps_rec.sv`**：默认参数 `IROM_WORDS` 8192→**2048**（= 8 KB，32 b/字），
+  `DRAM_WORDS` 保持 **8192**；逻辑一行没动（`board/board_top.sv` 仿真默认值仍是 16384）。
+  资源：BRAM **82.5→76.5（−6.0 块，58.9%→54.6%）**，其它资源基本不动（LUT 38,276→**38,290**、
+  FF 30,462 不变、DSP 15 不变）。**2048 为什么这次安全了**：v1.11.0 不能收 2048 是因为软核
+  RVZ 程序的块残差暂存区在 IROM word **4096..4127**（`sim/gen_rv_zip.py` 的 `STAGING_WORD=4096`），
+  而当时产品固件仍投 `RV_TASK_RVZ` ⇒ `sync_mem_dp` 地址回卷会静默改写 dispatcher
+  （交接_v1.11.0 坑 #11）。v1.12.0 起**所有设备构建（凡非 `-Host`）都定义 `SCOPE_RVZIP_EN=0`**
+  ⇒ 产品/全量设备固件都不再投 RVZ 任务，4096 那一块**不再被写**；2048 字里只放
+  代码（0..206）+ CRC 表（1024..1279），够。
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核心号 17→18，整字 **`0x0000_121B`**（低 5 位能力位不变）。
+  `sim/tb_rv_task.sv` / `sim/tb_deep_trigopen.sv` 的核心号断言同步（两台实测 **7/7、6/6 PASS**）。
+- **`scripts/build_fw.ps1`**：缺省 `-BitTag` = `core_v18`；新增 `SCOPE_RVZIP_EN=0` 的统一定义
+  （凡非 `-Host` 构建），`-ProdMin` 现在 = `-NoRvz` + 不编 `RVLOAD`（`SCOPE_NO_RVLOAD`，
+  `FEATX` 随它缺省一起裁）+ `-NoBode` + `-NoRvzip`。**`-ProdMin` 故意不带 `-NoAwg`**：
+  上板产品门槛 D 段要 `AWG 1 200 128 sq` 当"确定沿"激励（没有 AWG 就没有可等的触发沿，
+  v1.12.0 第一版实测 D.2/D.3 空抓，见 §现场证据）；`-NoAwg` 开关仍存在，单测/换外部激励时可用。
+- **`sw/ps/scope_v1.c` / `.h`**：`SCOPE_NO_BODE` 把 `BODE` 整段（12 点档案表 / 253 档 Q16 频点表 /
+  ARM 扫频 / `auto` 取表 / `g_bode_line`）移出产品构建 ⇒ `BODE` → `404 no_such_cmd`；
+  `SCOPE_NO_FEATX`（缺省跟随 `SCOPE_NO_RVLOAD`）⇒ `FEATX` → `404`；**`AWG`/`DAC` 不裁**。
+  产品固件命令表 **18 条**（21 条里 `RVLOAD`/`BODE`/`FEATX` 三条不在）。
+- **T4b 仓库清理**：退役 20 个悬空手工工具（SD/FAT 手工工具、`sw/app` 容器脚本、ILA 生成器、
+  2 个 shim 头），共 **106,269 B**；跟踪文件 **812→792**。全部零门禁/CI/产品构建引用。
+- **T6 相位敏感判据加固**：`D.3` / `D.5` / `F.2` 三条**判据一条没放松**（仍要
+  `verify_deep_trig` 返回 0），只允许**重采最多 3 次**（每次 `CAP t` 的触发落点自然不同），
+  PASS 行报"第 N 次 · trig=…"；计数不变（D 段 5、F 段 3）。本版实测三条都是**第 1 次即过**。
+- **M.4 门禁减重**：`tb_rv_deep_prog`（≈8.5 min）改为**最早编译 + 后台并行**，其余 46 项同时跑，
+  最后统一结算；**47 项判据/期望值/计数一个没变**。完整门禁墙钟 **≈12 min → 9 min 50 s**，
+  实测末行 `== offline_gate: PASS (47 checks) ==`。顺带记一条坑（见交接 #14）：
+  后台启动不能用 `Start-Process`（Windows PowerShell 5.1 会把环境变量名大小写拍平），
+  改用 .NET `System.Diagnostics.Process`。
+- **CI 修复（"钉死 iverilog 版本"的落地）**：根因两个 ——
+  ① `.github/workflows/ci.yml` 里 `tb_rv_prog` 的显式源清单**漏了 `rtl\sext.sv`**
+  （LSU 6 个 + WBU 2 个实例，本机可逐字复现 `Unknown module type: sext`）；
+  ② chocolatey 的 `iverilog` 包**只有 11.0**，11.0 解析不了 SV 隐式参数端口
+  （`module Reg #(WIDTH = 1)` ⇒ `rtl/Reg.sv:6: syntax error`），所以"钉 choco 的版本"修不好。
+  改为**固定 URL + SHA256** 安装官方 12.0（`https://bleyer.org/icarus/iverilog-v12-20220611-x64_setup.exe`，
+  sha256 `A614057374DFAED5DA0FE454CDEB410E54981FD85DBD28BD472F4CCB765DEB84`）并补 `sext.sv`；
+  本机用同一 12.0 逐套复跑 7 套 TB（**5/5/6/5/7/19/75**）全过。**CI 最终结论以 push 后 Actions 为准**
+  （文档口径："已修、待 CI 复核"）。
+- **`scripts/board_regress.ps1`**：缺省 `-Bit` / `-Ps7` / `-BitTag` 全部 `core_v18`；
+  `-Elf` 缺省仍是产品 ELF，完整 21 条整跑要显式传**全量设备固件** `-Elf sw\build\v1\scope_v1_full.elf`
+  （产品固件没有 B/C/E 段要的命令）。
+- **`scripts/release.ps1`**：purpose / evidence 映射表加 `core_v18`（evidence = 上板记录 §35）。
+
+### 现场证据（`fw=1.12.0 bit=core_v18`，产品构建）
+
+```text
+# VER fw=1.12.0 bit=core_v18 xdc=v1
+[PASS] A.1 VER 位流标签 = core_v18
+[PASS] A.2 上电即跑分派器（featver=0x46540003，未 RVLOAD）
+[PASS] A.3 记录区 = 131072 点 / 128 帧
+[PASS] A.4 DEEP_ENV 桶数/分组正确
+[PASS] A.5 逐桶比对 1024/1024
+[PASS] D.1 位流标签 = core_v18（CAP t 需要 RTL_CAPS.bit0）
+[PASS] D.2 收尾行 n=3072 / frames=3 / mode=t  (# DEEP n=3072 frames=3 trig=15939 mode=t)
+[PASS] D.3 接缝上是真跨越（第 1 次即过 · trig=15939）  (verify_deep_trig)
+[PASS] D.4 force 模式照样回一份完整记录（mode=f）  (# DEEP n=3072 frames=3 trig=8669 mode=f)
+[PASS] D.5 反面对照：force 的接缝不是跨越（第 1 次即过）  (verify_deep_trig)
+[PASS] G.1 plseq 连续增长（软核没被复位）  (8671746 -> 23864852)
+[PASS] G.2 三轮 FMT 6 都跑出了 1024 桶（邮箱每次都真的跑了任务）
+[PASS] G.3 三轮切换之后结果仍逐桶正确（1024/1024）  (verify_deep_env)
+== board_regress: PASS (13 checks) ==
+
+[PASS] F.1 整环触发记录 n=131072 / 128 帧 / mode=t  (# DEEP n=131072 frames=128 trig=60777 mode=t)
+[PASS] F.2 整环接缝上是真跨越（第 1 次即过 · trig=60777）  (verify_deep_trig)
+[PASS] F.3 FMT 6 吃的就是这份触发式记录（逐桶 1024/1024）  (verify_deep_env)
+== board_regress: PASS (3 checks) ==
+```
+
+- 段 F 与 D.3/D.5 的 `trig` 值：`D.2/D.3 trig=15939 mode=t`、`D.4 trig=8669 mode=f`、
+  `F.1/F.2 trig=60777 mode=t`（相位敏感判据的结论**必须**带 `trig`，见 T6）。
+- **完整 21 条整跑**（用全量设备固件 `-Elf sw\build\v1\scope_v1_full.elf`）：
+  **`== board_regress: PASS (21 checks) ==`**（A5+B4+C3+D5+E1+G3；B.4 第 1 次、
+  D.2/D.3 `trig=15951`、D.4 `trig=8669`、E.1 跨模式 `|Δa|/a ≤ 2.00%`、
+  G.1 `plseq 8,763,046 → 23,956,070`；原文见上板记录 §35.5）。
+- **产品固件 404 实机证据**：`BODE` / `FEATX` / `RVLOAD` 回 `# ERR 404 no_such_cmd (try HELP)`；
+  `AWG` / `DAC` 仍可用（`# OK AWG hz=1 … mode=fine`、`# OK DAC 128 dds=0`，
+  实机原文见上板记录 §35.6；`AWG` 保留是 D 段激励需要，见坑 #13）。
+
+### 三个固件身份（别混）
+
+| 身份 | 构建命令 | ELF sha256 | 大小 / 段 | 命令表 | 用途 |
+|---|---|---|---|---|---|
+| **产品固件** `fw=1.12.0 bit=core_v18 xdc=v1` | `build_fw.ps1 -ProdMin -FwVer 1.12.0 -BitTag core_v18` | `5791F6D2FDCBE026E753D6F1B96B381A3F81A4B3720000829B6A04DBAF7C97CD` | **185,428 B**；`text 39,128 / data 72 / bss 30,432`（总 69,632） | **18 条**（`RVLOAD`/`BODE`/`FEATX` → 404；`AWG`/`DAC` 保留） | 上板产品门槛 13 + 段 F 3、发版交付 |
+| **全量设备固件** | `build_fw.ps1 -FwVer 1.12.0 -BitTag core_v18`（**不带** `-ProdMin`） | `D387DCC186C258DF32891C0F91E7AFE2A20E699C1C57CD0D775010169A6FCFA1` | **215,280 B**；`text 52,512 / data 72 / bss 41,624` | 21 条 | **只用于板级冻结区回归（B/C/E 段）与完整 21 条整跑**；仍有 `RVLOAD`，但 IROM 只有 2048 字（>2048 字的装载会回卷）——**不要当真装载通道用** |
+| **测试固件** | `build_fw.ps1 -Host` | `BB56FAFAFCA432727A56A64585BD25156F9FFA96BD36EFAB1D2D6F424EE256E2` | —（host 侧可执行） | 21 条全量 | host 自测 **485 ok / 0 fail**（逐位保留；`-Host` 与 `-ProdMin`/`-NoRvz` 互斥） |
+
+对照 v1.11.0 产品固件（220,892 B）：本版产品 ELF **−35,464 B**（`text −8,712`、`bss −15,856`）。
+**身份只认 sha256**；大小/text/bss 换版本必须重新读（v1.10.0 抄旧数的教训见 v1.11.0 段）。
+
+### 验证
+
+- 产品固件：编过（`== build_fw: PASS (firmware) ==`）；sha256 / 大小见上表
+- 全量设备固件：编过；sha256 / 大小见上表（仅板级冻结区与完整 21 条用）
+- 测试固件（`-Host`）：**485 ok / 0 fail**
+- 上板产品门槛 **13 / 13**、段 F **3 / 3**；完整 21 条见 §35 补记
+- 离线门禁 **47 项 PASS**，墙钟 **≈9 min 50 s**（M.4）
+- 时序：WNS **2.461** / WHS **0.025**（真实 **2.761 / 0.125**，R1 UU 0.300/0.100 已扣）；
+  DRC **62 条全 Warning / 0 Error**；资源 LUT **38,290** / FF **30,462** / BRAM **76.5**
+  （RAMB36 76 + RAMB18 1）/ DSP **15**
+- 相对 `core_v17`：BRAM **82.5→76.5（−6.0 块）**、IROM 8192→**2048** 字（−192 Kb）、
+  DRAM 8192 不变；WNS 1.846→2.461（**布局布线波动，别当优化成果**）
+
+### 未做 / 决策
+
+- **"更长窗口"：已决策不做**（用户拍板）。理由：深存储本体 131,072 点已占 64 块 BRAM36
+  （2,048 样本/块），2^18 = 262,144 点还要 **+64 块**，而本颗余量只有 **57.5 块** ⇒ **差 6.5 块**；
+  两条"真路"（3×12bit 打包、写侧 2× 抽点）**都不做**。131,072 点维持不变。
+- 完整 21 条整跑已实测（用全量设备固件）：`PASS (21 checks)`，B/C/E 冻结区也给结论；
+  产品 404 实机原文已补（§35.5 / §35.6）。
+- **CI**：已修 + 已钉 iverilog 12.0，**最终结论等 push 后 Actions 复核**；在那之前 CI 仍只当"快子集"。
+- **T4c 剩余独立工具取舍**、**M.3 FEATX 任务字**、**M.7 板级切换延迟** 留到下一轮
+  （见 [`docs/交接_v1.12.0_与_后续计划.md`](docs/交接_v1.12.0_与_后续计划.md) §8）。
+
 ## [v1.11.0] - 2026-12-10
 
 **第一次为"深存储扩容"腾 BRAM**：T3 把 `board_top_ps_rec.sv` 的默认参数
@@ -72,6 +198,8 @@ sha256 仍是 `E654282032156FB538CE9A0CE7ED3467E993A1CFCFE6323A313F2BC48AD73407`
 
 - **T4b**：T4 删除后悬空的纯手工工具（`sw/build_ps_sd.ps1`、`tools/ps/*`、`sw/mkapp.py` 等）留到下一轮。
 - **深存储 2^18 扩容**：BRAM 余量 57.5 块恰好等于扩容所需 57 块（理论刚好、零富裕），**本版没有做**，另开一轮 place 试算。
+  （★ 更正：v1.11.0 交接 §2.1 已把账算清 —— 2^18 = 128 块，需再 **+64 块**，余量 57.5 块 ⇒ **差 6.5 块、不可行**；
+  v1.12.0 已决策**不做更长窗口**，见 [`docs/交接_v1.12.0_与_后续计划.md`](docs/交接_v1.12.0_与_后续计划.md) §4。）
 - **IROM 2048**：要等产品不投 RVZ 任务（`-DSCOPE_RVZIP_EN=0`）或删 `rv_zip.sv` 之后才能走，本版无收益。
 
 ## [v1.10.0] - 2026-12-10
