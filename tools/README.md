@@ -4,7 +4,7 @@ Zynq-7020 台架示波器的 PC 侧两件套：
 
 ## Windows 安装版
 
-双击 `dist/EES331-Scope-Setup-1.0.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
+双击 `dist/EES331-Scope-Setup-1.13.0-x64.exe`，从开始菜单打开「EES331 示波器」。可以直接试用模拟演示、回放 `.bin` 抓包，或选择板卡的 COM 口和命令通道。操作步骤见 [Windows 使用指南](windows/UserGuide.txt)。
 
 重新构建需要 Windows x64、Python 3.12 x64 和 Inno Setup 6.7。使用 PowerShell 7 在仓库根目录运行以下命令。若编译器位于自定义目录，可用 `-InnoCompiler` 提供 `ISCC.exe` 路径。
 
@@ -82,8 +82,9 @@ $py = "C:\Users\14000\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\
 | `--xsdb PATH` | Vivado 2025.2 | mailbox 用的 xsdb（后台线程只起一个常驻进程） |
 | `--fs` | 115740 | 采样率，默认 `fclk/312` |
 | `--out-dir` | artifacts | CSV / 截图落盘目录 |
-| `--headless --frames N --out P` | — | 无界面抓取 |
-| `--autoquit 2` / `--shot P` / `--offscreen` | — | 演示与无头验证 |
+| `--headless --frames N --out P` | — | 无界面抓取（`--frames` 只在 headless 模式生效，GUI 忽略） |
+| `--autoquit 2` / `--shot P` / `--offscreen` | — | 演示与无头验证（`--shot` 会把状态栏、解出帧数/坏帧/CRC 打到 stdout） |
+| `--auto-cmd CMD` / `--auto-cmd-delay S` | 可重复 / 3.0 | **无人值守 GUI 联调**：窗口显示后自动经当前 transport 发命令（如 `--auto-cmd STAT --auto-cmd "PROD 1"`），不点按钮也能验证 mailbox 命令通道与出帧 |
 | `--selftest` | — | 无依赖自检 |
 
 ### 1.3 界面怎么用

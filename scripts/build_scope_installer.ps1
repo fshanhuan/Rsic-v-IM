@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+﻿# SPDX-License-Identifier: MIT
 [CmdletBinding()]
 param(
     [string] $Python = 'python',
@@ -46,6 +46,12 @@ try {
             $_ -and (Test-Path -LiteralPath $_ -PathType Leaf)
         } | Select-Object -First 1
     }
+    # Inno Setup 6.7.x 去哪拿（2026-03 起官方下载搬到 GitHub immutable release，
+    # files.jrsoftware.org/is/6/ 只剩 .issig 签名文件，直接下 .exe 会 404）：
+    #   https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
+    #   sha256 = 9C73C3BAE7ED48D44112A0F48E66742C00090BDB5BEF71D9D3C056C66E97B732（10,592,232 B）
+    # 静默装到当前用户（不要管理员/UAC）：
+    #   innosetup-6.7.3.exe /VERYSILENT /CURRENTUSER /NORESTART /SUPPRESSMSGBOXES
     if (-not $InnoCompiler) { throw 'Install Inno Setup 6.7 or provide -InnoCompiler.' }
 
     $build = (New-Item -ItemType Directory -Path $BuildDir -Force).FullName
@@ -56,11 +62,14 @@ try {
     if (-not (Test-Path -LiteralPath $py)) {
         Invoke-Checked $Python @('-m', 'venv', $venv)
     }
-    Invoke-Checked $py @('-c', 'import sys, sysconfig; assert sys.platform == "win32" and sysconfig.get_platform() == "win-amd64" and sys.version_info[:2] == (3, 12), "Use Windows x64 Python 3.12"')
+    # Windows PowerShell 5.1 会把原生命令参数里的双引号吃掉（`== "win32"` 会变成
+    # `== win32`，Python 报 NameError），所以 Python 代码里的字符串一律用**单引号**
+    # （在外层单引号字符串里写成两个单引号）。
+    Invoke-Checked $py @('-c', 'import sys, sysconfig; assert sys.platform == ''win32'' and sysconfig.get_platform() == ''win-amd64'' and sys.version_info[:2] == (3, 12), ''Use Windows x64 Python 3.12''')
     Invoke-Checked $py @('-m', 'pip', 'install', '--disable-pip-version-check',
                          '-r', (Join-Path $packaging 'requirements.txt'))
 
-    $version = (& $py -c 'import sys; sys.path.insert(0, "tools"); from scope_desktop import APP_VERSION; print(APP_VERSION)').Trim()
+    $version = (& $py -c 'import sys; sys.path.insert(0, ''tools''); from scope_desktop import APP_VERSION; print(APP_VERSION)').Trim()
     if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
         throw 'Cannot read APP_VERSION from scope_desktop.py.'
     }

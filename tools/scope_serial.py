@@ -2799,6 +2799,20 @@ def run_gui(args):
             ensure_dir(os.path.dirname(os.path.abspath(path)))
             print("[shot] 状态栏: %s" % win.lbl_status.text())
             print("[shot] 游标:   %s" % win.meas.text())
+            # 无人值守联调的证据：解出几帧、坏帧/CRC、最后一帧的 seq/ns 与首点。
+            # 「解出帧」本身就说明 CRC16 校验通过（校验不过的帧进 bad_crc，不当帧交上来）。
+            if model.captured:
+                last = model.captured[-1]
+                vals = last.get("values") or []
+                head = ",".join(str(v) for v in vals[:4])
+                print("[shot] 帧:     解出 %d 帧，坏帧 %d（CRC %d），最后一帧 "
+                      "seq=%s ns=%s 首点=%s；captured=%d"
+                      % (model.frames_ok, model.bad_frames, model.bad_crc,
+                         last.get("seq"), last.get("ns"), head,
+                         len(model.captured)))
+            else:
+                print("[shot] 帧:     解出 0 帧（坏帧 %d / CRC %d）—— 板子没出帧，"
+                      "或本条链路没发 CAP/PROD" % (model.bad_frames, model.bad_crc))
             ok = bool(win.grab().save(path))
             print("[shot] 截图 %s -> %s" % ("成功" if ok else "失败", path))
             if not ok:
@@ -2809,6 +2823,20 @@ def run_gui(args):
         QtCore.QTimer.singleShot(int(max(0.0, args.shot_delay) * 1000), _grab)
     if args.autoquit and args.autoquit > 0:
         QtCore.QTimer.singleShot(int(args.autoquit * 1000), win.close)
+
+    # 无人值守联调：不点按钮也能让 GUI 真的经 transport 发命令。
+    # 这是 "mailbox 命令通道在 GUI 里到底通不通" 的唯一可自动复现路径：
+    # GUI 本身不自动发 CAP/PROD（人不点就没有帧），headless 的 --frames 也不适用。
+    if args.auto_cmd:
+        def _auto_commands():
+            for text in args.auto_cmd:
+                parts = str(text).split()
+                if not parts:
+                    continue
+                print("[auto] 发送 %s" % " ".join(parts), flush=True)
+                win._send(parts[0].upper(), *parts[1:])
+        QtCore.QTimer.singleShot(int(max(0.0, args.auto_cmd_delay) * 1000),
+                                  _auto_commands)
     run = getattr(app, "exec", None) or getattr(app, "exec_")
     return run()
 
@@ -2827,6 +2855,8 @@ def parse_args(argv=None):
   python tools/scope_serial.py --port COM13 --transport mailbox --mb-from-capture cap.txt
   python tools/scope_serial.py --selftest
   python tools/scope_serial.py --sim --headless --frames 200
+  python tools/scope_serial.py --port COM13 --transport mailbox --offscreen \\
+      --auto-cmd STAT --auto-cmd "PROD 1" --autoquit 30 --shot artifacts/demo/mailbox.png
 """)
     src = p.add_argument_group("数据源")
     src.add_argument("--sim", action="store_true", help="用内置伪造帧源（无板演示）")
@@ -2884,7 +2914,8 @@ def parse_args(argv=None):
     act = p.add_argument_group("动作")
     act.add_argument("--selftest", action="store_true", help="无 Qt/无硬件自检")
     act.add_argument("--headless", action="store_true", help="不开界面跑 N 帧并导 CSV")
-    act.add_argument("--frames", type=int, default=200, help="headless 抓取帧数")
+    act.add_argument("--frames", type=int, default=200,
+                     help="headless 抓取帧数（GUI 模式忽略）")
     act.add_argument("--out", default=None, help="headless 输出 CSV 路径")
     act.add_argument("--in", dest="in_path", default=None, metavar="CAPTURE",
                      help="headless 的输入改用真板抓包（cap_*.bin/.txt，"
@@ -2893,6 +2924,17 @@ def parse_args(argv=None):
                      help="--in 模式的 CSV 路径（同 --out；走 write_csv()）")
     act.add_argument("--png", dest="png_path", default=None, metavar="OUT.PNG",
                      help="--in 模式额外出一张 PNG（交给 tools/plot_capture.py 画）")
+
+    auto = p.add_argument_group("无人值守 GUI 联调（offscreen/截图用）")
+    auto.add_argument("--auto-cmd", dest="auto_cmd", action="append", default=[],
+                      metavar="CMD",
+                      help="GUI 显示后自动经当前 transport 发送的命令（可重复给出："
+                           "--auto-cmd STAT --auto-cmd 'PROD 1'）。"
+                           "不按按钮也能验证 mailbox 命令通道与出帧，例如 "
+                           "--transport mailbox --auto-cmd CAP")
+    auto.add_argument("--auto-cmd-delay", type=float, default=3.0,
+                      help="自动命令在窗口 show() 后等多少秒再发（默认 3.0，"
+                           "给 xsdb/串口留时间）")
     return p.parse_args(argv)
 
 
