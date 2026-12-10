@@ -92,8 +92,22 @@
  *   顶层端口、BD、XDC **一个都没动**（全部端口在模块内部）。
  * ============================================================================= */
 module board_top_ps_rec #(
-    parameter IROM_WORDS = 16384,
-    parameter DRAM_WORDS = 32768,
+    /* ★ v1.11.0（T3 存储收缩）：`RVLOAD` 已从产品撤掉、IROM_INIT 只用 1280 字、
+     *   DRAM 只剩栈，所以 16384/32768 是纯浪费。收到 **8192/8192** 后
+     *   IROM 512 Kb→256 Kb、DRAM 1 Mb→256 Kb，**约 28 块 BRAM36 归还**（留给深存储扩容）。
+     *   ★ 为什么 IROM 不能收到 2048（**这条是上板踩出来的**）：软核的 W7 压缩程序
+     *   把"块残差暂存区"定在 IROM 窗口 **word 4096..4127**（`sim/gen_rv_zip.py` 的
+     *   `STAGING_WORD=4096`，CPU 地址 `0x0002_4000`）。产品固件虽然 `FMT 3` 回 501，
+     *   但 `SCOPE_RVZIP_EN` 仍=1 ⇒ 每个 1024 点取帧都会投一个 `RV_TASK_RVZ`，
+     *   软核照旧往 4096..4127 写。IROM<4128 字时 `sync_mem_dp` 的地址位会**回卷**
+     *   （按 `addr[12:2]`），4096 落到 word 0 ⇒ 静默改写 dispatcher 代码。
+     *   2048 这条路要等"产品彻底不投 RVZ 任务（`-DSCOPE_RVZIP_EN=0`）或删掉
+     *   `rv_zip.sv`"之后才能走。8192 是**同时容纳代码(0..206)/CRC 表(1024..1279)/
+     *   暂存区(4096..4127)** 的最小安全值。
+     *   只改默认参数，一行逻辑都不动；TB 里显式传参的尺寸不受影响
+     *   （board/board_top.sv 自己的默认值保持 16384/32768，仿真台子照旧）。 */
+    parameter IROM_WORDS = 8192,
+    parameter DRAM_WORDS = 8192,
     /* ★ v1.7.0：IROM 固化的镜像从 `prog.hex`（145 字 stub）换成 `prog_dispatch.hex`
      *   （1280 字常驻分派器，= `RVLOAD dispatch` 灌进去的那份，逐字相同）。
      *   效果：**上电就开始跑分派器**，软核启动不再依赖 PS/ARM 灌镜像；
