@@ -334,7 +334,17 @@ static u32 g_ets_busy;  /* 4 B  1 = ETS 相位扫描进行中（见 frame_grab �
  *   ≈ 114 s —— 远超任何命令超时，看起来就是"卡死"。BODE 只算 vpp/相位，**不看**压缩流，
  *   所以整段扫频跳过 W7；顺带每帧省 1.6 ms，也避开 pub_cnt(8 位) 在 512 次发布后回绕。
  *   与 g_ets_busy 一样：正常命令看到它恒为 0 ⇒ 行为逐字节不变。 */
+/* ★ v1.12.0（T5 / SCOPE_NO_BODE）：产品构建没有 BODE 扫频，这个"扫频期间别武装
+ *   W7 tap"的标志就没有人去写（fn_bode 整段不编）⇒ 变量一并裁掉，否则
+ *   `-Wall` 的 -Wunused-variable 会为它报一条 warning（本工程要求 0 warning）。
+ *   测试构建（-Host）不带 SCOPE_NO_BODE ⇒ 原样保留；W7 段用它时走下面的宏。 */
+#ifndef SCOPE_NO_BODE
 static u32 g_bode_busy; /* 4 B  1 = BODE 扫频进行中（见 frame_grab 的 W7 段） */
+#define BODE_BUSY() (g_bode_busy)
+#else
+/* 产品构建：BODE 命令不存在，扫频永远不会发生 ⇒ W7 段的判据恒"不在扫"。 */
+#define BODE_BUSY() 0U
+#endif
 static u32 g_prod;      /* 4 B  连续出帧：0=停 1=自由 2=触发门控（v2.1 起 2 还开块门控） */
 
 /* --- 1.4b v2.1：块门控影子（idx38.bit3 = ADC_CTL blk）---------------------
@@ -446,8 +456,18 @@ static u32 g_fft_us;         /* 4 B  最近一次 FFT 的纯计算耗时（µs�
  *   g_awg_inc  最近一次写进 idx51 的相位增量（0 = 交还软件 DAC，H4）
  * 没有这两个影子，`AWG 0` 就不知道该保留哪些位/清哪些位，`DAC n` 之后的
  * "DDS 到底还开不开"也无从判断。 */
+/* ★ v1.12.0（T5 / SCOPE_NO_AWG）：产品构建把冻结的 DAC/AWG 面整段裁掉，
+ *   这两个影子只有 AWG/DAC 命令与 BODE 扫频在写 ⇒ 一起不编（省 8 B .bss，
+ *   并避免 -Wunused-variable）。测试构建（-Host）不带 SCOPE_NO_AWG，原样保留。 */
+#ifndef SCOPE_NO_AWG
 static u32 g_awg_cfg;        /* 4 B */
 static u32 g_awg_inc;        /* 4 B */
+/* "DDS 是否拥有 DAC"（= AWG en 或细调字非 0）：ETS 收尾行 `awg=` 与"视图/命令
+ * 自洽闸门"用它。产品构建没有 AWG 命令 ⇒ 恒 0（= 外部信号，字段形状不变）。 */
+#define AWG_DDS_OWNED() ((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) ? 1U : 0U)
+#else
+#define AWG_DDS_OWNED() 0U
+#endif
 
 /* --- 1.9 v2.5：UART RX 诊断（STAT 的 urx=/urxe=/urxr= 与 v3.1 的 pux=/puxe=/puxr=）
  * -----------------------------------------------------------------------------
@@ -613,6 +633,11 @@ static int parse_hex32(const char *s, u32 *out)
  * 软核侧是 sim/gen_rv_prog.py 里的同一套无符号比较；TB（sim/tb_rv_prog.sv）
  * 用第三份实现交叉验证，所以"mismatch=0"不是自己证自己。
  * -------------------------------------------------------------------------- */
+/* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：这十项特征只服务 `FEATX` 命令（软核桥 v2.3），
+ *   而 FEATX 依赖 RVLOAD 载入的内置镜像 —— 产品构建 RVLOAD 已 404，FEATX 必然
+ *   501 ⇒ feat10() 与它的阈值常量一起裁掉（否则 -Wunused-function）。
+ *   测试构建（-Host）不带 SCOPE_NO_FEATX，原样保留（FEATX 的 485 条判据依赖它）。 */
+#ifndef SCOPE_NO_FEATX
 #define FEAT_THR    2048U
 #define FEAT_LO     1536U
 #define FEAT_HI     2560U
@@ -651,6 +676,7 @@ static void feat10(const u16 *s, u32 n, u32 *f)
     f[8] = almn;
     f[9] = (zcf != 0U) ? 1U : 0U;
 }
+#endif /* SCOPE_NO_FEATX */
 
 /* =============================================================================
  * 2c. W7：RVZ 编解码（**逐位**照 docs/规格_W7软核压缩.md §4/§5/§11）
@@ -3175,12 +3201,16 @@ static void uart_rx_poll(void)
  * 用循环计数）。**不碰 MMIO、不喂狗** —— 每次调用都是短等待（AWG 探测 1 ms、
  * BODE 单点 settle ≤51 ms，都 ≪ 2 s 看门狗超时）。BODE 整条命令 ≈9.4 s 的看门狗
  * 由 fn_bode() 的循环体**逐点**喂（见 §11.13），不是这里 —— 本函数永远不喂狗。 */
+/* ★ v1.12.0（T5 / SCOPE_NO_BODE）：wait_ms 的唯一用户是 BODE 的每点 settle；
+ *   产品构建裁掉 BODE ⇒ 一起不编（否则 -Wunused-function）。测试构建保留。 */
+#ifndef SCOPE_NO_BODE
 static void wait_ms(u32 ms)
 {
     u32 t0 = g_ms;
 
     while (elapsed_ms(t0) < ms) { tick_poll(); }
 }
+#endif /* SCOPE_NO_BODE */
 
 /* =============================================================================
  * 5b. 实测采样率 fshw + 实测 fclk（`STAT` 的 `fshw=` / `fclk=` **只能**来自这里）
@@ -4351,7 +4381,7 @@ static u32 frame_grab(u32 want)
         if (feat == (int)RVZ_FEAT_READY) {
             rvz_ack();
             if ((want == RV_ZIP_NS_REQUIRED) && (g_ets_busy == 0U)
-                && (g_bode_busy == 0U)) { rvz_try = 1U; }
+                && (BODE_BUSY() == 0U)) { rvz_try = 1U; }
             else { g_rvz_state = (u8)RVZ_ST_SKIP; }
         } else if (feat == (int)RVZ_FEAT_NOIMG) {
             rvz_ack();                       /* 只清握手；idx32 一笔都不写 */
@@ -4686,6 +4716,11 @@ static int frame_send(int trig_only)
  * ★ v3.4（W3）：分母从编译期 312 换成运行时 g_period —— DDS 相位**每个采样节拍
  *   推进一步**，而节拍就是 fclk/period。period=312（缺省）时逐位等于旧值 115,740；
  *   period=104 时 DDS 的转换节拍是 3 倍，`AWG 1000` 才仍然是 1 kHz（而不是 3 kHz）。 */
+/* ★ v1.12.0（T5 / SCOPE_NO_AWG）：awg_fs_conv/awg_div_for/awg_inc_coarse 只被
+ *   AWG 命令与 BODE 扫频用；产品构建（-ProdMin 定义 SCOPE_NO_AWG）不编这一段。
+ *   紧跟着的 frame_fs_hz() 是 MEAS/FFT/ETS **产品功能**共享的，必须留下 ——
+ *   所以这里只包函数、不包整节。测试构建（-Host）不带这个宏，代码原样保留。 */
+#ifndef SCOPE_NO_AWG
 static u32 awg_fs_conv(void)
 {
     u32 fclk = (g_fclk_meas != 0U) ? g_fclk_meas : (u32)SCOPE_FCLK_HZ;
@@ -4694,6 +4729,7 @@ static u32 awg_fs_conv(void)
 
     return (fs != 0U) ? fs : 1U;
 }
+#endif /* SCOPE_NO_AWG */
 
 /* 帧内有效采样率（FFT/BODE 用）：fs_frame = fclk/(period×rate)。
  * ★ v3.4（W3）：分母从编译期 SCOPE_FS_DEN(312) 换成**运行时** g_period（idx64）。
@@ -4708,6 +4744,8 @@ static u32 frame_fs_hz(void)
 }
 
 /* 最近的粗调分频：div = round(fs/(2·hz))，钳到 1..15（RTL 的 div 是 4 位）。 */
+/* v1.12.0（T5 / SCOPE_NO_AWG）：粗调律是 AWG/BODE 专属，产品构建不编。 */
+#ifndef SCOPE_NO_AWG
 static u32 awg_div_for(u32 hz, u32 fs)
 {
     u32 div;
@@ -4726,6 +4764,7 @@ static u32 awg_inc_coarse(u32 div)
     if ((div < AWG_DIV_MIN) || (div > AWG_DIV_MAX)) { div = AWG_DIV_MIN; }
     return 0x80000000UL / div;
 }
+#endif /* SCOPE_NO_AWG */
 
 /* =============================================================================
  * ★ v3.8（W5A 收尾，2026-12-01）：ETS 每一步该往 idx71 写多少相位
@@ -4758,6 +4797,10 @@ static u32 awg_inc_coarse(u32 div)
  * ========================================================================== */
 static u32 ets_eff_inc(void)
 {
+/* ★ v1.12.0（T5 / SCOPE_NO_AWG）：产品构建没有 AWG/DAC 命令 ⇒ g_awg_* 影子
+ *   整块不存在，这一支不编、恒按"没有 AWG"（外部信号）走；测试构建（-Host）
+ *   不带这个宏，照旧按影子算 —— 两条路径各自的回报见下面两个分支。 */
+#ifndef SCOPE_NO_AWG
     u32 inc = g_awg_inc;
 
     if (inc == 0U) {
@@ -4766,6 +4809,14 @@ static u32 ets_eff_inc(void)
         }
     }
     return inc;
+#else
+    /* ★ 产品构建：没有 AWG 命令 ⇒ 固件从不写 idx22/idx51，DDS 不归我们所有
+     *   （awg=0 外部信号）。返回 0 正是三个来源里的第 ③ 档"都没有"：
+     *   ets_step_for_awg() 回落到 SCOPE_ETS_STEP、delta=step、align_p=1，与
+     *   改造前"从没配过 AWG"的路径**逐位相同**。测试构建（-Host）不带这个宏，
+     *   仍然按影子算 —— ETS 的 485 条判据覆盖那条路。 */
+    return 0U;
+#endif /* SCOPE_NO_AWG */
 }
 
 static u32 ets_step_for_awg(void)
@@ -5001,6 +5052,10 @@ static u32 ets_k_of_phase(u32 phase)
 #endif /* SCOPE_HOST_TEST */
 
 /* 细调增量：inc = round(hz × 2^32 / fs)，四舍五入（+fs/2 再整除）。 */
+/* ★ v1.12.0（T5 / SCOPE_NO_AWG）：细调/反解/编程/关断（含 awg_program 与
+ *   awg_off）是 AWG 命令与 BODE 扫频的实现，产品构建整段不编。
+ *   测试构建（-Host）不带 SCOPE_NO_AWG ⇒ 原样保留（host 判据直接调这些函数）。 */
+#ifndef SCOPE_NO_AWG
 static u32 awg_inc_fine(u32 hz, u32 fs)
 {
     u64 num = (((u64)hz) << 32) + ((u64)fs / 2ULL);
@@ -5068,7 +5123,15 @@ static void awg_off(void)
     g_awg_cfg = cfg;
     g_awg_inc = 0U;
 }
+#endif /* SCOPE_NO_AWG */
 
+/* v1.12.0（T5）：位流 AWG 探测只服务 BODE 的 501 判据（fn_bode 调它）。
+ * 产品构建同时定义 SCOPE_NO_AWG 与 SCOPE_NO_BODE ⇒ 探测/等待/调试输出整段不编；
+ * 测试构建两个宏都没有 ⇒ 原样保留（BODE 判据依赖它）。
+ * 为什么条件是"两个都不是"而不是只看 NO_BODE：正常 build 两者同开，但单独
+ * -NoAwg 时 BODE 仍在（fn_bode 要调 awg_probe）；单独 -NoBode 时探测没人调用，
+ * 留着会被 -Wunused-function 抓住 —— 所以两个条件都要写。 */
+#if !defined(SCOPE_NO_AWG) && !defined(SCOPE_NO_BODE)
 /* -----------------------------------------------------------------------------
  * "位流里到底有没有 AWG" —— BODE 的 501 判据（AWG 命令自己**不**判，
  * 见 fn_awg 头注释：它只写两个只写寄存器，老位流上写了也是丢弃，回 OK 不撒谎 ——
@@ -5256,6 +5319,7 @@ static int awg_probe(void)
     awg_off();                                /* 复原：DAC 交还软件 */
     return ok;
 }
+#endif /* !SCOPE_NO_AWG && !SCOPE_NO_BODE */
 
 /* =============================================================================
  * 11. 命令处理
@@ -5336,8 +5400,12 @@ static int fn_pre(int argc, char **argv);
 static int fn_prod(int argc, char **argv);
 
 /* ---- 11.8 DAC / AWG ----------------------------------------------------- */
+/* ★ v1.12.0（T5 / SCOPE_NO_AWG）：冻结的 DAC/AWG 面在产品构建里不编（命令 404），
+ *   所以处理函数的前向声明也一起裁。测试构建（-Host）不带这个宏，原样保留。 */
+#ifndef SCOPE_NO_AWG
 static int fn_dac(int argc, char **argv);
 static int fn_awg(int argc, char **argv);
+#endif
 
 /* ---- 11.9 PLCHK（PL 活着没：SYS_ID/SYS_VER + 采集链三件套）-------------- */
 static int fn_plchk(int argc, char **argv);
@@ -5350,13 +5418,21 @@ static int fn_meas(int argc, char **argv);
 static int fn_fft(int argc, char **argv);
 
 /* ---- 11.13 BODE（v2.1 新增的第 19 条；依赖 AWG，实现放在 fft_run 之后）--- */
+/* ★ v1.12.0（T5 / SCOPE_NO_BODE）：BODE 是冻结区，产品构建不编（命令 404）。 */
+#ifndef SCOPE_NO_BODE
 static int fn_bode(int argc, char **argv);
+#endif
 
 /* ---- 11.14/11.15 RVLOAD / FEATX（v2.3 的第 20/21 条，软核桥）------------ */
 #ifndef SCOPE_NO_RVLOAD
 static int fn_rvload(int argc, char **argv);
 #endif
+/* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：FEATX 只服务 RVLOAD 载入的内置镜像，
+ *   产品构建 RVLOAD 已 404 ⇒ 它必然 501，整个命令与 feat10() 一并裁掉
+ *   （SCOPE_NO_FEATX 在 scope_v1.h 里缺省跟随 SCOPE_NO_RVLOAD）。 */
+#ifndef SCOPE_NO_FEATX
 static int fn_featx(int argc, char **argv);
+#endif
 
 /* -----------------------------------------------------------------------------
  * 命令表：**表驱动，v1 = 16 条，v2.0 = 18 条，v2.1 = 19 条**（docs/协议_v1.md
@@ -5402,13 +5478,22 @@ static const struct cmd CMDS[] = {
     { "FFT",  -1, "[128|256|512|1024] fixed-point FFT peak/thd", fn_fft },
     { "PRE",   1, "<0..127> frames; 0 = wait trigger, one frame", fn_pre  },
     { "PROD", -1, "<0|1|2> frames; 2 = trig + block gating",  fn_prod },
+    /* ★ v1.12.0（T5）：冻结区命令在**产品极简构建**里整行不编（输入它们 = 404
+     *   no_such_cmd，与 RVLOAD 在 v1.10.0 的处理同一种做法）；HELP 也随之只列
+     *   产品真正有的命令。测试构建（-Host）不带任何产品开关 ⇒ 21 条原样保留。 */
+#ifndef SCOPE_NO_AWG
     { "DAC",   1, "<0..255> software DAC (clears REC_DDS+en)", fn_dac  },
     { "AWG",  -1, "<hz> [amp] [off] [0-3|sin|tri|sq|saw]",    fn_awg  },
+#endif
+#ifndef SCOPE_NO_BODE
     { "BODE", -1, "[4..256] ARM sweep, 12 default OR <n> auto + auto (PL)", fn_bode },
+#endif
 #ifndef SCOPE_NO_RVLOAD
     { "RVLOAD", -1, "[hex...] load IROM + start the RV soft core", fn_rvload },
 #endif
+#ifndef SCOPE_NO_FEATX
     { "FEATX",  0, "compare 10 softcore features with ARM (mismatch)", fn_featx },
+#endif
 };
 
 /* 别名：不占命令表位（v1 硬上限 16 条），但用户输入的这三个名字都要能用。
@@ -5489,6 +5574,9 @@ static char *fmt_num(char *p, u32 v)
 
 /* 有符号十进制（BODE 的 re/im 可以为负；幅度 ≤ 2.1e6，不会碰到 INT32_MIN 的
  * "取负溢出"边界）。与 fmt_num 一样只往调用者的缓冲里写，不发串口。 */
+/* ★ v1.12.0（T5 / SCOPE_NO_BODE）：只有 BODE 的 re=/im= 用有符号打印；产品构建
+ *   不编 BODE ⇒ 这里也不编，否则 -Wunused-function 会报一条（测试构建保留）。 */
+#ifndef SCOPE_NO_BODE
 static char *fmt_snum(char *p, s32 v)
 {
     if (v < 0) {
@@ -5497,6 +5585,7 @@ static char *fmt_snum(char *p, s32 v)
     }
     return fmt_num(p, (u32)v);
 }
+#endif /* SCOPE_NO_BODE */
 
 /* 固定 8 位小写十六进制（**不带** 0x）：给 STAT/FEATX 的尾字段缓冲用。
  * 需要 0x 前缀的地方由调用者自己拼（uart_put_hex 是直接发串口的版本）。 */
@@ -7147,7 +7236,7 @@ static int ets_capture(void)
      *   awg=0 是外部信号，期望周期未知 ⇒ 保持旧行为（原样报测量值、pb_exp=0）。
      * ★ 5% 容差：step 是 inc/256 的整数商，2^32/step 与真实周期差 ≤1 bin
      *   （4194340 ⇒ 1023.9999），不该因此判 0。 */
-    if ((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) && (step != 0U)) {
+    if ((AWG_DDS_OWNED() != 0U) && (step != 0U)) {
         exp_bins = (u32)(4294967296ULL / (u64)step);
         if ((exp_bins != 0U) && (period_bins != 0U)) {
             u32 diff = (period_bins > exp_bins) ? (period_bins - exp_bins)
@@ -7178,7 +7267,7 @@ static int ets_capture(void)
     uart_puts(" zero=");
     uart_put_u32(zc);
     uart_puts(" awg=");
-    uart_put_u32((((g_awg_cfg & AWG_CFG_EN) != 0U) || (g_awg_inc != 0U)) ? 1U : 0U);
+    uart_put_u32(AWG_DDS_OWNED());
     /* ★ v3.8：本帧用的两个相位量（都是相位 LSB，诊断用）：
      *   step  = inc/256（每步 1/256 个采样间隔）；
      *   delta = step − 1024·inc（扣掉"帧起点晚了 1024 个采样"）。
@@ -7389,6 +7478,10 @@ static int fn_prod(int argc, char **argv)
 }
 
 /* -------------------------------- 11.8 DAC / AWG ------------------------ */
+/* ★ v1.12.0（T5 / SCOPE_NO_AWG）：DAC/AWG 是冻结区 —— 产品构建里这两条命令
+ *   整段不编（命令 404），处理函数/影子/频率律/探测一并裁掉。
+ *   测试构建（-Host）不带 SCOPE_NO_AWG ⇒ 本文件这一段与 host 判据原样保留。 */
+#ifndef SCOPE_NO_AWG
 static int fn_dac(int argc, char **argv)
 {
     u32 v;
@@ -7417,6 +7510,7 @@ static int fn_dac(int argc, char **argv)
     uart_nl();
     return 0;
 }
+#endif /* SCOPE_NO_AWG */
 
 /* AWG — 硬件波形发生器（v2.1 起**真的有硬件**：board/awg_dds.sv + idx22/idx51）
  *
@@ -7453,6 +7547,10 @@ static int fn_dac(int argc, char **argv)
  */
 /* 大小写不敏感比较。命令名在分派时已被转成大写，但**参数**保持用户输入的原样，
  * 所以 shape 的名字（sin/tri/sq/saw）必须自己忽略大小写。 */
+/* ★ v1.12.0（T5）：str_eq_ci 有两个用户 —— AWG 的 shape 名与 BODE 的 `auto`
+ *   子模式。产品构建两个都裁 ⇒ 这里也不编；只要还有一个用户就保留。
+ *   （正常 build 两者同开，写复合条件是为了单独 -NoAwg/-NoBode 也不出 warning。） */
+#if !defined(SCOPE_NO_AWG) || !defined(SCOPE_NO_BODE)
 static int str_eq_ci(const char *a, const char *b)
 {
     while ((*a != '\0') && (*b != '\0')) {
@@ -7462,9 +7560,12 @@ static int str_eq_ci(const char *a, const char *b)
     }
     return (*a == '\0') && (*b == '\0');
 }
+#endif /* !SCOPE_NO_AWG || !SCOPE_NO_BODE */
 
 /* AWG 的 shape 参数：接受 0..3 或名字 sin/tri/sq/saw（大小写不敏感）。
  * 名字↔数字的映射与 board/awg_dds.sv 的 shape_raw() 一一对应。 */
+/* v1.12.0（T5 / SCOPE_NO_AWG）：shape 解析与 fn_awg 同属冻结面，产品构建不编。 */
+#ifndef SCOPE_NO_AWG
 static int parse_awg_shape(const char *s, u32 *out)
 {
     u32 v;
@@ -7557,6 +7658,7 @@ static int fn_awg(int argc, char **argv)
     uart_nl();
     return 0;
 }
+#endif /* SCOPE_NO_AWG */
 
 /* -------------------------------- 11.9 PLCHK ----------------------------
  * 一句话：**PL 到底在不在**。
@@ -8164,10 +8266,15 @@ static void fft_prepare_from(const u16 *src, u32 n)
     }
 }
 
+/* ★ v1.12.0（T5 / SCOPE_NO_BODE）：fft_prepare() 只是"从 g_samp 取数"的
+ *   BODE 专用薄包装（fn_fft 直接调 fft_prepare_from）；BODE 裁掉后没人用它
+ *   ⇒ 包装不编，但 fft_prepare_from()/fft_run() **两个产品 FFT 都要用**，保留。 */
+#ifndef SCOPE_NO_BODE
 static void fft_prepare(u32 n)
 {
     fft_prepare_from(g_samp, n);
 }
+#endif /* SCOPE_NO_BODE */
 
 static int fn_fft(int argc, char **argv)
 {
@@ -8329,6 +8436,15 @@ static int fn_fft(int argc, char **argv)
  * 任务上限 100 ms ⇒ N=1024 只用掉 5.6%，余量 ~18×。 */
 
 
+/* ★ v1.12.0（T5 / SCOPE_NO_BODE）：BODE 是冻结区 —— 产品构建把**整个 11.13 段**
+ *   裁掉（命令 404）：12 点档案表 / 253 档 Q16 频点表 / 扫频循环 / ARM+PL 两条
+ *   路径 / 6,176 B 单行缓冲 / 2 KB 方案表全部不编：
+ *   ★ 共享部分**没有**被包进来：`fft_prepare_from()`/`fft_run()` 在上一段（fn_fft
+ *   用）、`est_*` 估计器在 estim.c（MEAS/FFT 用）、`frame_fs_hz()` 在 §10c
+ *   （MEAS/FFT/ETS 用）—— 产品功能一个都不受影响。BODE 专用的薄包装
+ *   `fft_prepare()` 与 `wait_ms()` 分别随 BODE 一起裁（见各自定义处）。
+ *   ★ 测试构建（-Host）不带 SCOPE_NO_BODE ⇒ 本段原样保留，BODE 的判据照跑。 */
+#ifndef SCOPE_NO_BODE
 /* =============================================================================
  * 11.13 BODE —— 扫频幅频/相频（v2.1 第 19 条命令；契约 docs/SPEC_v2_增量.md §2.3）
  * -----------------------------------------------------------------------------
@@ -9042,6 +9158,7 @@ static int fn_bode(int argc, char **argv)
     uart_nl();
     return 0;
 }
+#endif /* SCOPE_NO_BODE */
 
 
 
@@ -9071,7 +9188,12 @@ static int fn_bode(int argc, char **argv)
 
 #define RV_SPIN 200000UL       /* 每 1 次 = 一次 MMIO 读；AXI 上约 30~60 ns */
 
+/* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：FEATX 的请求序号只服务 FEATX 命令，
+ *   FEATX 在产品构建里整条裁掉 ⇒ 这个变量一起不编（否则 -Wunused-variable）。
+ *   测试构建（-Host）保留。 */
+#ifndef SCOPE_NO_FEATX
 static u32 g_featx_seq;        /* FEATX 请求序号（1..0xFFFF 循环） */
+#endif
 
 /* 轮询 idx 的某些位（返回 0 = 命中，-1 = 超时） */
 static int rv_wait_mask(u32 idx, u32 mask, u32 want)
@@ -9500,6 +9622,12 @@ static int fn_rvload(int argc, char **argv)
 }
 #endif /* SCOPE_NO_RVLOAD */
 
+/* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：FEATX 的 IROM 信箱协议只有 `RVLOAD` 载入的
+ *   内置镜像（featver 0x46540001）实现；产品构建 RVLOAD 已 404 ⇒ FEATX 必然
+ *   回 501，处理函数与 feat10()/g_featx_seq 一起裁掉（命令 404）。
+ *   测试构建（-Host）不带 SCOPE_NO_FEATX（它是缺省跟随 SCOPE_NO_RVLOAD 的）⇒
+ *   FEATX 命令与它的判据原样保留。 */
+#ifndef SCOPE_NO_FEATX
 static int fn_featx(int argc, char **argv)
 {
     u32 n, i, f[RV_ITEM_COUNT], st, seq, v, mism, items, spin;
@@ -9600,6 +9728,7 @@ static int fn_featx(int argc, char **argv)
     uart_nl();
     return 0;
 }
+#endif /* SCOPE_NO_FEATX */
 
 
 /* =============================================================================

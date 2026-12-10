@@ -93,7 +93,19 @@ param(
 
     # ★ v1.10.0：产品极简构建。同时定义 SCOPE_NO_RVZ 与 SCOPE_NO_RVLOAD：
     #   从 PS 灌程序的能力（`RVLOAD`）与 RVZ 表面一并从产品固件里去掉（软核镜像已固化进 IROM）。
-    [switch] $ProdMin
+    # ★ v1.12.0（T5）：还要把冻结区（AWG/BODE/DAC）与 W7 RVZ 路径也从产品固件里去掉，
+    #   详见下面的 -NoAwg / -NoBode / -NoRvzip 三个开关。
+    [switch] $ProdMin,
+
+    # ★ v1.12.0（T5）：把**冻结区**整段移出产品固件（测试构建照旧保留全部代码/判据）。
+    #   -NoAwg   -> SCOPE_NO_AWG   ：`AWG`/`DAC` 命令 404，DAC 影子/频率律/探测不编
+    #   -NoBode  -> SCOPE_NO_BODE  ：`BODE` 命令 404，扫频/频点表/跨模式不编
+    #   -NoRvzip -> SCOPE_RVZIP_EN=0：整条 W7 RVZ 路径不编（产品 `FMT 3` 早已 501）
+    #   ★ -NoRvzip 是 v1.12.0 把 IROM 收到 2048 的**前提**：产品不再投 RV_TASK_RVZ，
+    #     软核就不会写 IROM 的 RVZ staging（word 4096..4127，见交接坑 #11）。
+    [switch] $NoAwg,
+    [switch] $NoBode,
+    [switch] $NoRvzip
 )
 
 $ErrorActionPreference = 'Continue'
@@ -134,12 +146,13 @@ if (-not $FwVer)  { $FwVer  = [string]$env:FW_VER }
 if (-not $FwVer)  { $FwVer  = Get-GitTagVersion }
 if (-not $FwVer)  { $FwVer  = '1.0.0' }
 if (-not $BitTag) { $BitTag = [string]$env:BIT_TAG }
-# ★ v1.11.0：缺省位流标签 = **当前发行态**（`core_v17` —— T3 存储收缩那颗：
-#   IROM 16384→8192、DRAM 32768→8192，约 28 块 BRAM36 归还；`RTL_CAPS` 核心号 17）。
+# ★ v1.12.0：缺省位流标签 = **当前发行态**（`core_v18` —— IROM 2048 那颗：
+#   IROM 8192→2048、DRAM 8192 不变、`RTL_CAPS` 核心号 18；产品/设备构建一律不编
+#   W7 RVZ 任务路径，所以产品不再写 IROM staging（交接坑 #11））。
 #   以前缺省是 `core_w5ai`：不带 -BitTag 编出来的固件会印 `bit=core_w5ai`，
 #   与板上那颗对不上 —— 而 `fw=/bit=` 这串正是"三件套同源"的自证（见 docs/位流与构建清单 §4）。
-#   要编历史固件仍可显式 `-BitTag core_v16`（或设 `$env:BIT_TAG`）。
-if (-not $BitTag) { $BitTag = 'core_v17' }
+#   要编历史固件仍可显式 `-BitTag core_v17`（或设 `$env:BIT_TAG`）。
+if (-not $BitTag) { $BitTag = 'core_v18' }
 if (-not $XdcVer) { $XdcVer = [string]$env:XDC_VER }
 if (-not $XdcVer) { $XdcVer = 'v1' }
 
@@ -168,6 +181,44 @@ if ($NoRvz) {
 if ($ProdMin) {
     $verDefs += '-DSCOPE_NO_RVLOAD'
     Write-Output '[build_fw] rvload: OFF (SCOPE_NO_RVLOAD — no PS-side image loading; dispatcher is baked in IROM)'
+}
+
+# ★ v1.12.0（T5）：冻结区与 W7 RVZ 路径也走编译开关。产品构建全开、测试构建全留。
+# ★ v1.12.0：`-ProdMin` **不关 AWG/DAC** —— 上板产品门槛 D 段（深存储真触发）用
+#   `AWG 1 200 128 sq` 当**确定沿**的激励源：产品固件没有 AWG，就没有可等的触发沿，
+#   `CAP t` 会空抓到超时（v1.12.0 第一版实测：D.2/D.3 无 `# DEEP` 收尾行）。
+#   DAC/AWG 留在产品固件里，符合 v1.6.0 冻结口径（命令仍在、可用、不作承诺）。
+#   `-NoAwg` 开关仍保留（单测/将来换外部激励时用），只是 `-ProdMin` 不带它。
+if ($ProdMin) { $NoBode = $true; $NoRvzip = $true }
+# ★ v1.12.0：IROM 收到 2048 后，**所有设备构建**（凡非 -Host）都必须关掉 W7 RVZ 任务路径
+#   —— 它在运行期会写 IROM 的 staging（word 4096..4127），2048 字时 sync_mem_dp 地址回卷
+#   会把 dispatcher 代码 word 0..31 静默改写（交接坑 #11）。板上路径本来就不需要它
+#   （v1.9.0 起产品 `FMT 3` 已 501、v1.10.0 起 `RVLOAD` 已 404）；RVZ 只作为 host 侧
+#   历史编解码回归保留（`-Host` 的 485 条判据，SCOPE_HOST_TEST 下 RVZIP_EN 仍=1）。
+if (-not $WithHostTest) { $NoRvzip = $true }
+if ($NoAwg) {
+    if ($WithHostTest) {
+        Write-Output '[build_fw] error: -NoAwg/-ProdMin 与 -Host 互斥（测试构建必须保留全部判据）'
+        exit 2
+    }
+    $verDefs += '-DSCOPE_NO_AWG'
+    Write-Output '[build_fw] awg/dac: OFF (SCOPE_NO_AWG — frozen DAC surface left out of the product build; AWG/DAC -> 404)'
+}
+if ($NoBode) {
+    if ($WithHostTest) {
+        Write-Output '[build_fw] error: -NoBode/-ProdMin 与 -Host 互斥（测试构建必须保留全部判据）'
+        exit 2
+    }
+    $verDefs += '-DSCOPE_NO_BODE'
+    Write-Output '[build_fw] bode: OFF (SCOPE_NO_BODE — frozen BODE surface left out of the product build; BODE -> 404)'
+}
+if ($NoRvzip) {
+    if ($WithHostTest) {
+        Write-Output '[build_fw] error: -NoRvzip/-ProdMin 与 -Host 互斥（测试构建必须保留全部判据）'
+        exit 2
+    }
+    $verDefs += '-DSCOPE_RVZIP_EN=0'
+    Write-Output '[build_fw] rvzip: OFF (SCOPE_RVZIP_EN=0 — no RV_TASK_RVZ from the product firmware; IROM staging untouched)'
 }
 
 $defaultArmGcc = 'D:\tools\arm-none-eabi\bin\arm-none-eabi-gcc.exe'

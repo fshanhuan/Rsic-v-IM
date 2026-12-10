@@ -502,6 +502,33 @@ typedef signed long long   s64;
 #define SCOPE_RVZIP_EN     1             /* 编译开关：0 = 整条 W7 路径不编进镜像 */
 #endif
 
+/* ---- v1.12.0（T5）：冻结区裁剪开关（`scripts/build_fw.ps1 -ProdMin` 注入）-------
+ * 三个开关只做一件事：把**冻结区**（AWG/DAC/BODE/FEATX）从产品固件里整段裁掉，
+ * 产品构建 `-ProdMin` 同时定义 SCOPE_NO_AWG / SCOPE_NO_BODE（外加既有的
+ * SCOPE_NO_RVZ / SCOPE_NO_RVLOAD / SCOPE_RVZIP_EN=0）；测试构建 `-Host`
+ * **一个都不带** ⇒ 冻结区代码与 485 条判据原样保留（脚本拒绝把两者混用）。
+ *   SCOPE_NO_AWG   ：不编 `AWG`/`DAC` 命令、DAC 影子/频率律/探测（hw 仍在，命令 404）
+ *   SCOPE_NO_BODE  ：不编 `BODE` 命令、频点表/ARM 扫频 + PL 扫频器入口
+ *   SCOPE_NO_FEATX ：不编 `FEATX`（它只服务 RVLOAD 载入的内置镜像）
+ * ★ SCOPE_NO_FEATX **默认跟随 SCOPE_NO_RVLOAD**：FEATX 的 IROM 信箱协议只有
+ *   `RVLOAD` 载入的镜像（featver 0x46540001）实现；v1.10.0 起产品构建的
+ *   RVLOAD 已经 404，FEATX 在产品上必然回 501 "needs RVLOAD builtin image"，
+ *   留着只是死代码。仍允许单独 `-DSCOPE_NO_FEATX` 做实验（不是 build 脚本的参数，
+ *   手搓编译时才用）。测试构建两个宏都没有 ⇒ FEATX 与其判据照旧。 */
+#if defined(SCOPE_NO_RVLOAD) && !defined(SCOPE_NO_FEATX)
+#define SCOPE_NO_FEATX
+#endif
+
+/* ★ SCOPE_NO_AWG **隐含** SCOPE_NO_BODE：BODE 的每个频点都先用 `awg_program()`
+ *   把 DDS 配到该频点再去测（fn_bode 的循环第一行），AWG 面裁掉之后 BODE 不可能
+ *   独立成立。反过来不成立 —— 只裁 BODE（-NoBode）时 AWG/DAC 命令仍然可用，
+ *   测试构建里两条命令各有判据。
+ *   `-ProdMin` 本来就同时定义两者；这条映射是为了单独 `-NoAwg` 的手搓构建也
+ *   能编过（否则 fn_bode 会引用已被裁掉的 awg_* 函数，直接编译错误）。 */
+#if defined(SCOPE_NO_AWG) && !defined(SCOPE_NO_BODE)
+#define SCOPE_NO_BODE
+#endif
+
 /* idx32 RV_RES_ST 的位（规格 §2） */
 #define RV_RES_ST_TAP_READY 0x1U   /* 冻结缓冲里有一整帧等软核压 */
 #define RV_RES_ST_RES_DONE  0x2U   /* 软核已发布结果，等 PS 应答 */
