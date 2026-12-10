@@ -18,9 +18,13 @@ check_ps1.py — `.ps1` 的「BOM + 能被 PowerShell 解析」门禁。
         必须在这里就红，不能等到 `powershell -File` 的调用方那里才炸。
 
 检查范围（`--selftest` 之外）：
-  仓库根目录 `*.ps1`、`scripts/` 与 `tools/` 下**递归**所有 `*.ps1`。
-  递归是故意的：`tools/ps/` 下就有一批 .ps1（sd_session 等），只扫一层会漏。
-  将来在 `scripts/`、`tools/` 里新加 .ps1 会自动进入检查，不需要改这里。
+  **所有被 git 跟踪的 `*.ps1`**（`git ls-files -z -- '*.ps1'`），不再用目录白名单。
+  v1.13.0（M.6）改的：以前只 glob 仓库根 + `scripts/` + `tools/`，于是
+  `sim/run_msim.ps1`、`sim/run_mem.ps1`、`sw/build_ps_app.ps1` 这些同样会被
+  `powershell -File` 执行的文件从来没进过检查。扫描面 = "git 跟踪的集合" 才
+  跟得上仓库形状：新加 .ps1（无论在哪个目录）自动进入检查，删掉的自动退出。
+  回退：git 不可用（或树里没有 .git）时退回"整树 glob（跳过 .git/）"，并在
+  输出里明说走的是回退路径 —— 不允许静默只扫一半。
 
 两条规则的细节：
   BOM  ：只在文件里出现 CJK 字符（`[\\u3400-\\u4DBF\\u4E00-\\u9FFF]`）时才要求 BOM。
@@ -64,26 +68,93 @@ PS_TIMEOUT = 60          # 单个文件的解析超时（秒）；spec 定的 60
 MAX_MESSAGES = 20        # 单文件最多带回多少条 PS 错误，防止输出被刷屏
 
 
-def discover(root):
-    """仓库根 `*.ps1` + `scripts/**/*.ps1` + `tools/**/*.ps1`，去重排序。"""
-    patterns = [
-        "*.ps1",
-        os.path.join("scripts", "**", "*.ps1"),
-        os.path.join("tools", "**", "*.ps1"),
-    ]
-    seen = set()
+def _git_candidates():
+    """可能的 git 可执行文件，按优先级去重。
+
+    为什么不止 `shutil.which('git')`：本机 PATH 上的 `E:\\Git\\cmd\\git.exe` 在
+    **Python 子进程**里会以 0xC0000135（DLL not found）退出（PowerShell 里同一条
+    命令却正常），而仓库文档指定的 `D:\\tools\\MinGit\\cmd\\git.exe` 在子进程里能跑。
+    所以按"环境变量 -> PATH -> 本仓默认安装"逐个试，第一个能跑通的算数；
+    全都不行才回退整树 glob —— 这样 CI（Linux，git 在 PATH）和本机都走同一条
+    "git 跟踪集合"路径。
+    """
+    seen, result = set(), []
+    for cand in (os.environ.get("DSH_GIT"), os.environ.get("GIT"),
+                 shutil.which("git"), r"D:\tools\MinGit\cmd\git.exe"):
+        if not cand:
+            continue
+        key = cand.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cand)
+    return result
+
+
+def _run_git_list(root):
+    """`git -C <root> ls-files -z -- '*.ps1'` → 绝对路径列表；一个 git 都跑不通返回 None。
+
+    用 -z + NUL 分隔：中文/空格路径不需要引号约定，直接 split(b'\\0')。
+    **不用 `git ls-files` 的默认输出**：它会对非 ASCII 路径加引号转义。
+    """
+    for git in _git_candidates():
+        if not os.path.exists(git):
+            continue
+        try:
+            proc = subprocess.run(
+                [git, "-C", root, "ls-files", "-z", "--", "*.ps1"],
+                capture_output=True, timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        found = []
+        for raw in proc.stdout.split(b"\x00"):
+            if not raw:
+                continue
+            rel = raw.decode("utf-8", errors="surrogateescape")
+            found.append(os.path.abspath(os.path.join(root, rel)))
+        return found, git
+    return None
+
+
+def _glob_everything(root):
+    """回退：整树 glob `**/*.ps1`（跳过 .git/），与旧版"(根+scripts+tools)"不同。"""
     found = []
-    for pattern in patterns:
-        for path in glob.glob(os.path.join(root, pattern), recursive=True):
-            full = os.path.abspath(path)
-            if ".git" in full.split(os.sep):
-                continue
-            if full in seen:
-                continue
-            seen.add(full)
-            found.append(full)
-    found.sort(key=lambda p: os.path.relpath(p, root).lower())
+    for path in glob.glob(os.path.join(root, "**", "*.ps1"), recursive=True):
+        full = os.path.abspath(path)
+        if ".git" in full.split(os.sep):
+            continue
+        found.append(full)
     return found
+
+
+def discover(root):
+    """所有被 git 跟踪的 `*.ps1`（回退整树 glob），去重排序。
+
+    返回 (files, mode)，mode 是 "git:<path>" 或 "glob"。
+    """
+    got = _run_git_list(root)
+    used_git = got is not None
+    if got is None:
+        found = _glob_everything(root)
+        mode = "glob"
+    else:
+        found = got[0]
+        mode = "git:" + got[1]
+    seen = set()
+    filtered = []
+    for full in found:
+        full = os.path.abspath(full)
+        if ".git" in full.split(os.sep):
+            continue
+        if full in seen:
+            continue
+        seen.add(full)
+        filtered.append(full)
+    filtered.sort(key=lambda p: os.path.relpath(p, root).lower())
+    return filtered, mode
 
 
 def read_text(path):
@@ -265,9 +336,13 @@ def main(argv):
         return selftest()
 
     root = ROOT
-    files = discover(root)
+    files, mode = discover(root)
     print("check_ps1: repo %s" % root)
     print("  规则: 含中文必须有 UTF-8 BOM; 每个 .ps1 必须能被 PowerShell 解析")
+    if mode == "glob":
+        print("  范围: 回退整树 glob（git 不可用）：**/*.ps1")
+    else:
+        print("  范围: git ls-files -- '*.ps1'（被跟踪的全部 .ps1；%s）" % mode[4:])
     print("")
 
     if not files:
