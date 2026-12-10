@@ -3,6 +3,47 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.10.0] - 2026-12-10
+
+**“从 PS 灌程序”这条设计撤掉了**：`RVLOAD` 从产品固件里移除（回 `404 no_such_cmd`）。
+软核镜像自 v1.7.0 起就**固化在 IROM**（上电即跑分派器），PS 侧装载已无必要。
+同样用编译开关：`build_fw.ps1 -ProdMin` ⇒ 定义 `SCOPE_NO_RVZ` + `SCOPE_NO_RVLOAD`；
+**测试固件不带开关 ⇒ 485 条判据零损失**。
+
+### 变更
+
+- **`sw/ps/scope_v1.c`**：`SCOPE_NO_RVLOAD` 下不编 `fn_rvload`、命令表里那一行，
+  以及只服务于它的辅助函数（`rv_release_forget` / `parse_hex32` / `rvz_feat_forget`）。
+  **保留** `rv_irom_word` / `rv_hold_enter` / `rv_hold_exit`：`FMT 6` 在**没有 bit4 的老位流上
+  仍要自己装一次深包络镜像**（core_v16 有 bit4，走任务字，不用它们）。
+- **`scripts/build_fw.ps1`**：新增 `-ProdMin`（= `-NoRvz` + 不编 `RVLOAD`）；与 `-Host` 互斥。
+- **`scripts/board_regress.ps1`**：
+  - `A.2` 从“`RVLOAD deep` 装载”改成 **“上电即跑分派器”**（未发任何加载命令时 `featver=0x46540003`、`denv=dispatch`）；
+  - `G.1`（`RVLOAD dispatch`）删除，G 段剩 **3 条**（`plseq` 单调 / 三轮 1024 桶 / 逐桶正确）；
+  - A/G/F 三段的命令行里去掉 `RVLOAD`（F 段也不再需要先装深包络镜像）。
+- 产品门槛 **14 → 13 条**（A5 + D5 + G3）；完整跑法 **22 → 21 条**；段 F 仍 3 条。
+
+### 现场证据（`fw=1.10.0 bit=core_v16`，`-ProdMin` 构建）
+
+```text
+[RVLOAD]
+# ERR 404 no_such_cmd (try HELP)          ← 命令已不存在
+# VER fw=1.10.0 bit=core_v16 xdc=v1
+# STAT … featver=0x46540003 denv=dispatch/0 …   ← 一个加载命令都没发，分派器已在跑
+```
+
+### 验证
+
+- 产品固件：编过、**零告警**；`RVLOAD` → 404 实机实测
+- 测试固件（`-Host`）：**485 ok / 0 fail**
+- 上板产品门槛 **13 / 13**、段 F **3 / 3**
+- 离线门禁 **47 项 PASS**
+
+### 未做
+
+- `RVLOAD` 的**代码仍在**（开关化），测试构建里仍用它做“镜像装载”路径的回归。
+- `FMT 6` 的“老位流自装镜像”分支保留（core_v16 不走到，但 core_v13/v14 需要）。
+
 ## [v1.9.0] - 2026-12-10
 
 **T2 落地：产品固件只保留包络 —— 用编译开关，而不是删代码。**

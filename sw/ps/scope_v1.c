@@ -577,6 +577,7 @@ static int parse_u32(const char *s, u32 *out)
 }
 
 /* 8 位十六进制（可带 0x 前缀）。RVLOAD 的 `<hex...>` 参数用它。 */
+#ifndef SCOPE_NO_RVLOAD
 static int parse_hex32(const char *s, u32 *out)
 {
     u32 v = 0U;
@@ -599,6 +600,7 @@ static int parse_hex32(const char *s, u32 *out)
     *out = v;
     return 0;
 }
+#endif /* SCOPE_NO_RVLOAD */
 
 /* -----------------------------------------------------------------------------
  * v2.3 Tier2：FEATX 的十项特征（ARM 侧与 RISC-V 程序必须**逐位一致**）
@@ -4146,11 +4148,13 @@ static int rvz_feature(void)
  *   "先 RVLOAD deep、再 RVLOAD 别的"会一直拿着旧结论：前者白白慢 222 ms/帧，后者
  *   则永远 arm 不上 tap（rvz 永远是 skip）—— 两种都是"缓存没失效"的病。
  * ★ 模式（g_rvz_mode）必须一起清：它和 g_rvz_feat 是同一份判定。 */
+#ifndef SCOPE_NO_RVLOAD
 static void rvz_feat_forget(void)
 {
     g_rvz_feat = (u8)RVZ_FEAT_UNKNOWN;
     g_rvz_mode = 0U;
 }
+#endif /* SCOPE_NO_RVLOAD */
 
 #ifdef SCOPE_HOST_TEST
 /* ★ v1.4.2（J.1）：host 侧造一份"真 zip 镜像"的读数 —— `featver 0x46540001` **且**
@@ -5349,7 +5353,9 @@ static int fn_fft(int argc, char **argv);
 static int fn_bode(int argc, char **argv);
 
 /* ---- 11.14/11.15 RVLOAD / FEATX（v2.3 的第 20/21 条，软核桥）------------ */
+#ifndef SCOPE_NO_RVLOAD
 static int fn_rvload(int argc, char **argv);
+#endif
 static int fn_featx(int argc, char **argv);
 
 /* -----------------------------------------------------------------------------
@@ -5399,7 +5405,9 @@ static const struct cmd CMDS[] = {
     { "DAC",   1, "<0..255> software DAC (clears REC_DDS+en)", fn_dac  },
     { "AWG",  -1, "<hz> [amp] [off] [0-3|sin|tri|sq|saw]",    fn_awg  },
     { "BODE", -1, "[4..256] ARM sweep, 12 default OR <n> auto + auto (PL)", fn_bode },
+#ifndef SCOPE_NO_RVLOAD
     { "RVLOAD", -1, "[hex...] load IROM + start the RV soft core", fn_rvload },
+#endif
     { "FEATX",  0, "compare 10 softcore features with ARM (mismatch)", fn_featx },
 };
 
@@ -9276,6 +9284,7 @@ static int rv_task_run(u32 task, u32 k_frames, u32 timeout_ms)
  *   · 先 RVLOAD deep、再 RVLOAD zip：缓存还是 NOIMG ⇒ **永远不 arm**，rvz 一直 skip。
  * 为什么连失败路径（写不 done / 回读不符）也要清：那时 IROM 里**同样**已经换成了
  *   半新半旧的程序，旧结论一律不可信。宁可多读两次 MMIO，不许拿着过期结论跑。 */
+#ifndef SCOPE_NO_RVLOAD
 static void rv_release_forget(void)
 {
     rv_hold_exit();
@@ -9283,7 +9292,9 @@ static void rv_release_forget(void)
     rvz_feat_forget();
 #endif
 }
+#endif /* SCOPE_NO_RVLOAD */
 
+#ifndef SCOPE_NO_RVLOAD
 static int fn_rvload(int argc, char **argv)
 {
     u32 n, i, v, first, last, hdr, st, cnt = 0U, featver = 0U, magic = 0U;
@@ -9487,6 +9498,7 @@ static int fn_rvload(int argc, char **argv)
     }
     return 0;
 }
+#endif /* SCOPE_NO_RVLOAD */
 
 static int fn_featx(int argc, char **argv)
 {

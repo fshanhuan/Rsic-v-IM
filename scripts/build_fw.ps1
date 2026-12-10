@@ -89,7 +89,11 @@ param(
     #   `FMT 3`（RVZ）一律 501、`STAT` 不再报 rvz* 五个字段。命令表仍是 21 条
     #   （`RVLOAD` 保留：它是装载/调试通道，不属于 RVZ 功能）。
     #   测试构建（-Host）不要带这个开关：485 条判据必须原样保留。
-    [switch] $NoRvz
+    [switch] $NoRvz,
+
+    # ★ v1.10.0：产品极简构建。同时定义 SCOPE_NO_RVZ 与 SCOPE_NO_RVLOAD：
+    #   从 PS 灌程序的能力（`RVLOAD`）与 RVZ 表面一并从产品固件里去掉（软核镜像已固化进 IROM）。
+    [switch] $ProdMin
 )
 
 $ErrorActionPreference = 'Continue'
@@ -151,13 +155,18 @@ $verDefs = @(
 
 # ★ v1.9.0（T2）：产品构建只保留包络 —— 加 -NoRvz 时定义 SCOPE_NO_RVZ。
 #   只有设备侧编译带它；`-Host` 的测试构建**绝不能**带（485 条判据要原样保留）。
+if ($ProdMin) { $NoRvz = $true }
 if ($NoRvz) {
     if ($WithHostTest) {
-        Write-Output '[build_fw] error: -NoRvz 与 -Host 互斥（测试构建必须保留 RVZ 判据）'
+        Write-Output '[build_fw] error: -NoRvz/-ProdMin 与 -Host 互斥（测试构建必须保留全部判据）'
         exit 2
     }
     $verDefs += '-DSCOPE_NO_RVZ'
     Write-Output '[build_fw] rvz: OFF (SCOPE_NO_RVZ — product build keeps envelope only; FMT 3 -> 501)'
+}
+if ($ProdMin) {
+    $verDefs += '-DSCOPE_NO_RVLOAD'
+    Write-Output '[build_fw] rvload: OFF (SCOPE_NO_RVLOAD — no PS-side image loading; dispatcher is baked in IROM)'
 }
 
 $defaultArmGcc = 'D:\tools\arm-none-eabi\bin\arm-none-eabi-gcc.exe'
