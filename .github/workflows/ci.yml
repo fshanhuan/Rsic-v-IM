@@ -75,7 +75,8 @@ jobs:
   windows:
     name: windows-checks
     runs-on: windows-latest
-    # 20 分钟是历史值，2026-12-07 起**不再"由 choco 装 Icarus 主导"**：
+    # 20 分钟是历史值，2026-12-07 起**不再"由装 Icarus 主导"**（2026-12-10 起
+    # 那个安装步骤已经是固定 URL + SHA256 的 12.0，约 15 s，见下面的安装步骤）：
     # 末尾那个 `gate: scripts/offline_gate.ps1` 本机实测就要 ~12 分钟
     # （其中 tb_rv_deep_prog 约 8.5 分钟），加上 tb_rv_dispatch_prog 85 s，
     # 2 核 runner 上很可能压线。
@@ -394,11 +395,77 @@ jobs:
           }
           Write-Host "v2 fixture gate OK: 9 PASS / $skip SKIP / 0 FAIL, ids = $got"
 
-      - name: Install Icarus Verilog
+      # ★ 2026-12-10（v1.11.0）：**钉死 Icarus 版本**，不要退回 `choco install iverilog`。
+      #
+      #   为什么不能用 choco：chocolatey 的 `iverilog` 包**只有 11.0 一个版本**
+      #   （community.chocolatey.org v2 API，2026-12-10 查：`choco install -y` 装的就是
+      #   11.0，没有 12.x 可选）。而 11.x 的解析器不认 SystemVerilog 的隐式参数端口
+      #   `module Reg #(WIDTH = 1, RESET_VAL = 0)` ⇒ runner 上 tb_rv_prog 在解析阶段就
+      #   `rtl/Reg.sv:6: syntax error`，根本走不到 "Unknown module type: sext" 那一步。
+      #   （本机用 bleyer v11-20210204 那个构建逐字复现该 syntax error；同一份 Reg.sv
+      #   在 12.0 下 rc=0。所以"钉 choco 的版本"修不好这条红，必须换 12.0。）
+      #
+      #   为什么是 bleyer.org 的 v12-20220611：它是 Icarus 的官方 Windows 发行版
+      #   （http://bleyer.org/icarus/），本机 `D:\eda_tools\iverilog` 就是同一构建
+      #   `12.0 (devel) (s20150603-1539-g2693dd32b)` —— 本机 7 套 TB 的 5/5/6/5/7/19/75
+      #   pass 证据因此对 runner 同样成立。URL 固定 + SHA256 校验 + 版本断言，
+      #   不跟随 latest：bleyer 哪天重传同名文件也会被 hash 拦住，宁可红也不静默换编译器。
+      #
+      #   装完把 bin 写进 $env:GITHUB_PATH，**后续步骤**的 `iverilog`/`vvp` 才解析到它；
+      #   本步骤内校验必须用绝对路径（GITHUB_PATH 要到下一步才生效）。
+      - name: Install Icarus Verilog 12.0 (pinned build)
         if: hashFiles('board/rec_mmio.sv') != '' || hashFiles('sim/tb_axil_slave_ps.sv') != '' || hashFiles('sim/tb_acq_engine.sv') != '' || hashFiles('sim/tb_trig_gate.sv') != '' || hashFiles('sim/tb_rec_mmio_cap.sv') != ''
         continue-on-error: false
         shell: pwsh
-        run: choco install iverilog -y --no-progress
+        run: |
+          $url    = 'https://bleyer.org/icarus/iverilog-v12-20220611-x64_setup.exe'
+          $sha256 = 'A614057374DFAED5DA0FE454CDEB410E54981FD85DBD28BD472F4CCB765DEB84'
+          $setup  = Join-Path $env:RUNNER_TEMP 'iverilog-v12-setup.exe'
+          $dir    = Join-Path $env:RUNNER_TEMP 'iverilog-v12'
+          $ProgressPreference = 'SilentlyContinue'
+
+          # bleyer.org is the only pinned source; retry a transient failure instead
+          # of turning the whole job red.
+          $downloaded = $false
+          for ($i = 1; $i -le 3; $i++) {
+            try {
+              Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup -TimeoutSec 300
+              $downloaded = $true
+              break
+            } catch {
+              Write-Host "Icarus download attempt $i failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds 5
+            }
+          }
+          if (-not $downloaded) { throw "could not download $url" }
+
+          $got = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+          if ($got -ne $sha256) {
+            throw "Icarus setup SHA256 is $got, expected $sha256 -- refusing to install an unpinned build"
+          }
+          Write-Host "Icarus setup SHA256 OK: $got"
+
+          # Inno Setup: /VERYSILENT + /DIR. Do not rely on the installer's own PATH
+          # edit; the bin dir is published through GITHUB_PATH below.
+          $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir")
+          if ($p.ExitCode -ne 0) { throw "Icarus installer exited $($p.ExitCode)" }
+
+          $bin = Join-Path $dir 'bin'
+          $iv  = Join-Path $bin 'iverilog.exe'
+          if (-not (Test-Path -LiteralPath $iv)) { throw "Icarus Verilog missing at $iv after install" }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+
+          # Do NOT pipe this into `Select-Object -First 1`: that closes the pipe
+          # and can leave $LASTEXITCODE = -1, which the Actions pwsh wrapper
+          # (`exit $LASTEXITCODE`) would turn into a red step. Collect all lines.
+          $verLines = @(& $iv -V 2>&1)
+          $ver = "$($verLines[0])"
+          Write-Host "installed: $ver"
+          if ($ver -notmatch 'Icarus Verilog version 12\.0') {
+            throw "installed Icarus is '$ver', expected 12.0 (11.x crashes on rtl/Reg.sv:6)"
+          }
+          $global:LASTEXITCODE = 0
 
       - name: Compile board/rec_mmio.sv
         if: hashFiles('board/rec_mmio.sv') != ''
@@ -531,6 +598,12 @@ jobs:
         run: |
           $tb = 'tb_rv_prog'
           $exe = Join-Path $env:RUNNER_TEMP "$tb.vvp"
+          # ★ 显式清单：谁被 myCPU/board_top 例化，谁就必须在这里。漏一个就是
+          #   elaboration 阶段的 "Unknown module type"（2026-12-10 就漏过
+          #   rtl\sext.sv —— LSU 6 个 + WBU 2 个实例，本机可逐字复现）。
+          #   注意 tb_rv_prog 只在 CI 里跑、offline_gate 不跑它，所以这份清单
+          #   没有第二份可对照：门禁里同族的 tb_rv_zip_prog / tb_rv_dispatch_prog
+          #   是用 Get-ChildItem rtl 全量收源，漏文件只会在 CI 这一步暴露。
           $srcs = @(
             'sim\tb_rv_prog.sv',
             'rtl\add.sv', 'rtl\ALU.sv', 'rtl\Branch_Predictor.sv', 'rtl\CSR.sv',
@@ -538,7 +611,7 @@ jobs:
             'rtl\ICache.sv', 'rtl\IDU.sv', 'rtl\IFU.sv', 'rtl\LSU.sv',
             'rtl\MDU_pipelined.sv', 'rtl\myCPU.sv', 'rtl\para.sv', 'rtl\plic_lite.sv',
             'rtl\clint.sv', 'rtl\Reg.sv', 'rtl\Reg_Stack.sv', 'rtl\RegisterFile.sv',
-            'rtl\soc_map.sv', 'rtl\WBU.sv',
+            'rtl\soc_map.sv', 'rtl\WBU.sv', 'rtl\sext.sv',
             'board\board_top.sv', 'board\rv_bridge.sv', 'board\rec_mmio.sv',
             'board\axil_slave.sv', 'board\soc_bus.sv', 'board\sync_mem.sv',
             'board\sync_mem_dp.sv', 'board\dram_shared.sv', 'board\reset_sync.sv',
