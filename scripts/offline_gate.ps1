@@ -4,9 +4,12 @@
 #
 #   usage:  powershell -NoProfile -File scripts\offline_gate.ps1
 #           powershell -NoProfile -File scripts\offline_gate.ps1 -SkipSlow
-#             `-SkipSlow` 跳过 `tb_rv_deep_prog`（本机 ~8.5 min / 全套 ~12 min 的大头），
+#             `-SkipSlow` 跳过 `tb_rv_deep_prog`（本机 ~8.5 min，是剩下 46 项的 2 倍多），
 #             只给"改一行看一眼"的迭代用：它记成 **SKIP（不算 PASS）**，
 #             发版前必须跑不带该开关的完整 47 项。
+#             ★ v1.12.0（M.4）：完整跑法现在把 `tb_rv_deep_prog` **后台并行**执行
+#             （其余 46 项同时跑），墙钟从 ~12 min 降到 **~9 min**（下限就是该台子
+#             自己的 8.5 min）；判据/期望值/计数 47 一个没变。
 #
 # What it checks (nothing here needs the board):
 #   * the python self-tests and the offline accept.py transports;
@@ -241,6 +244,92 @@ function Invoke-Sim {
     Add-Pass -Name $Name -Last ([string]$result[0])
 }
 
+# --- v1.12.0 (M.4): async variant, used for the ONE expensive bench -----------
+# tb_rv_deep_prog 独占整套门禁的 ~8.5 min（其余 46 项合计 ~3.5 min）。把它从"串行"
+# 改成"先编译、后台跑 vvp"，让它的 8.5 min 与其余 46 项重叠；判据/计数/期望值
+# 一个都不变（结果仍然要 RESULT 行 + '0 fail'）。整套门禁因此从 ~12 min 降到
+# ~9 min（下限就是这套台子自己的 8.5 min）。
+function Start-SimAsync {
+    param(
+        [string] $Name,
+        $Iverilog,
+        $Vvp,
+        [string[]] $Sources
+    )
+    if (-not $Iverilog) { Add-Skip -Name $Name -Reason 'iverilog: missing'; return $null }
+    if (-not $Vvp) { Add-Skip -Name $Name -Reason 'vvp: missing'; return $null }
+    $safeName = $Name -replace '[^A-Za-z0-9_]', '_'
+    $vvpPath = Join-Path $env:TEMP ('offline_gate_' + $safeName + '.vvp')
+    $outPath = Join-Path $env:TEMP ('offline_gate_' + $safeName + '.out.txt')
+    $errPath = $outPath + '.err'
+    [void]$script:tempFiles.Add($vvpPath)
+    [void]$script:tempFiles.Add($outPath)
+    [void]$script:tempFiles.Add($errPath)
+
+    $compiled = @(& $Iverilog '-g2012' '-o' $vvpPath @Sources 2>&1)
+    $compileRc = $LASTEXITCODE
+    if ($compileRc -ne 0) {
+        Add-Fail -Name $Name -Rc ([string]$compileRc) `
+            -Last ('compile: ' + (Get-LastLine -Output $compiled))
+        return $null
+    }
+    # ★ 不能用 `Start-Process`：Windows PowerShell 5.1 的 Start-Process 会把环境变量
+    #   枚举进一个**大小写不敏感**的字典，而本机环境里同时存在 `NO_PROXY` 与 `no_proxy`
+    #   （代理软件/DSH 注入），于是它自己抛
+    #   `ArgumentException: Item has already been added. Key in dictionary: 'NO_PROXY'`。
+    #   （v1.12.0 第一版实测踩到：async 句柄拿不到，门禁误报 timeout。）
+    #   这里用 .NET Process 直接起 `cmd /c "vvp <file> > <log> 2>&1"`：不经过 cmdlet
+    #   的环境字典，stdout/stderr 直接落在文件里，vrs/vvp 都不占管道缓冲。
+    $cmdLine = '/c ""{0}" "{1}" > "{2}" 2>&1"' -f $Vvp, $vvpPath, $outPath
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = $cmdLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    # ★ 用 Write-Host 而不是 Write-Output：Write-Output 会进函数的**返回值流**，
+    #   调用方 `$script:slowSim = Start-SimAsync ...` 就会拿到 @(消息, 句柄) 数组，
+    #   后面 `$Handle.Proc` 变 null（v1.12.0 第一版实测踩到：门禁 3:53 就报 timeout）。
+    Write-Host ('  [async] ' + $Name + ' 已在后台启动（与其余项并行）')
+    return [pscustomobject]@{ Name = $Name; Proc = $proc; Out = $outPath; Err = $errPath }
+}
+
+function Complete-SimAsync {
+    param($Handle)
+    if (-not $Handle -or -not $Handle.Proc) {
+        Add-Fail -Name 'tb_rv_deep_prog' -Rc '0' -Last 'async handle missing (gate bug, not a bench failure)'
+        return
+    }
+    # 上限 15 min：比该台子本机 8.5 min 留足余量；真超时按 FAIL（不是 SKIP）。
+    $finished = $Handle.Proc.WaitForExit(900000)
+    if (-not $finished) {
+        try { $Handle.Proc.Kill() } catch { }
+        Add-Fail -Name $Handle.Name -Rc 'timeout' -Last 'did not finish within 15 min'
+        return
+    }
+    $rc = $Handle.Proc.ExitCode
+    $ran = @(Get-Content -LiteralPath $Handle.Out -ErrorAction SilentlyContinue)
+    $last = Get-LastLine -Output $ran
+    if ($rc -ne 0) {
+        Add-Fail -Name $Handle.Name -Rc ([string]$rc) -Last ('run: ' + $last)
+        return
+    }
+    $result = @($ran | ForEach-Object { [string]$_ } |
+                Where-Object { $_ -match 'RESULT:' } | Select-Object -Last 1)
+    if ($result.Count -eq 0) {
+        Add-Fail -Name $Handle.Name -Rc '0' `
+            -Last ('no RESULT line; last output: ' + $last)
+        return
+    }
+    if ($result[0] -notmatch '0 fail') {
+        Add-Fail -Name $Handle.Name -Rc '0' -Last ([string]$result[0])
+        return
+    }
+    Add-Pass -Name $Handle.Name -Last ([string]$result[0])
+}
+
 # --- resolve the toolchain once ----------------------------------------------
 $python = Resolve-Tool -EnvNames @('DSH_PYTHON', 'PYTHON') -DefaultPath $defaultPython -CommandName 'python.exe'
 $iverilog = Resolve-Tool -EnvNames @('IVERILOG') -DefaultPath $defaultIverilog -CommandName 'iverilog.exe'
@@ -258,6 +347,27 @@ Write-Output ('   iverilog: ' + $(if ($iverilog.Path) { $iverilog.Path } else { 
 Write-Output ('   vvp    : ' + $(if ($vvp.Path) { $vvp.Path } else { 'MISSING' }))
 Write-Output ('   arm gcc: ' + $(if ($armGcc.Path) { $armGcc.Path } else { 'MISSING' }))
 Write-Output ''
+
+# --- v1.12.0 (M.4): 最早启动最慢的台子，与其余 46 项并行 ---------------------
+# `tb_rv_deep_prog` 真 CPU 跑 5 个向量（含整环 131072），本机 ≈8.5 min，是整套门禁的
+# 大头；其余 46 项合计 ≈3.5 min。这里在跑任何其它项之前就编译+后台启动它，
+# 结果在 check_doc_counts 之前统一 join（见文末 Complete-SimAsync）——
+# **判据、期望值、计数 47 都不变**，只是墙钟从 ~12 min 降到 ~9 min。
+# `-SkipSlow` 仍然把它记成 SKIP（迭代用），SKIP 不算 PASS。
+$deepProgSources = @('-I', 'rtl', 'sim\tb_rv_deep_prog.sv',
+    'board\board_top.sv', 'board\rv_bridge.sv', 'board\rv_deep.sv',
+    'board\rec_mmio.sv', 'board\axil_slave.sv', 'board\soc_bus.sv',
+    'board\sync_mem.sv', 'board\sync_mem_dp.sv', 'board\dram_shared.sv',
+    'board\reset_sync.sv', 'board\ps_ctrl.sv', 'board\uart_tx.sv',
+    'board\uart_rx.sv', 'board\trigger_unit.sv', 'board\awg_dds.sv',
+    'board\dac0832.sv', 'board\xadc_sampler.sv', 'board\boot_loader.sv')
+$deepProgSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
+                      ForEach-Object { $_.FullName })
+$script:slowSim = $null
+if (-not $SkipSlow) {
+    $script:slowSim = Start-SimAsync -Name 'tb_rv_deep_prog' `
+        -Iverilog $iverilog.Path -Vvp $vvp.Path -Sources $deepProgSources
+}
 
 # --- python tools -------------------------------------------------------------
 Invoke-Check -Name 'protocol.py' -Exe $python.Path -SkipReason $pythonSkip `
@@ -637,24 +747,16 @@ Invoke-Sim -Name 'tb_rv_deep' -Iverilog $iverilog.Path -Vvp $vvp.Path `
 # rv_deep + a behavioural deep_mem and compares all 1024 buckets byte for byte
 # against sim/deep_env_ref.hex over 5 vectors (n up to the full 131072 ring),
 # plus the "PS steals idx17 on the very cycle the CPU samples it" case.
-$deepProgSources = @('-I', 'rtl', 'sim\tb_rv_deep_prog.sv',
-    'board\board_top.sv', 'board\rv_bridge.sv', 'board\rv_deep.sv',
-    'board\rec_mmio.sv', 'board\axil_slave.sv', 'board\soc_bus.sv',
-    'board\sync_mem.sv', 'board\sync_mem_dp.sv', 'board\dram_shared.sv',
-    'board\reset_sync.sv', 'board\ps_ctrl.sv', 'board\uart_tx.sv',
-    'board\uart_rx.sv', 'board\trigger_unit.sv', 'board\awg_dds.sv',
-    'board\dac0832.sv', 'board\xadc_sampler.sv', 'board\boot_loader.sv')
-$deepProgSources += @(Get-ChildItem (Join-Path $root 'rtl') -Filter '*.sv' |
-                      ForEach-Object { $_.FullName })
+#
+# ★ v1.12.0 (M.4)：这套台子已经在文件开头 `Start-SimAsync` 里后台跑起来了，
+#   这里只处理 `-SkipSlow`（记 SKIP）与说明；结果在 check_doc_counts 之前 join。
 if ($SkipSlow) {
     # v1.4.3：只给"改一行看一眼"的迭代用。SKIP **不算 PASS**，门禁照实打印，
     # 所以发版前必须跑不带 -SkipSlow 的完整 47 项（见 docs\发版检查单.md）。
     Add-Skip -Name 'tb_rv_deep_prog' -Reason ('-SkipSlow (iteration only; ' +
-        'run the full gate before release -- this TB is ~8.5 min of the ~12 min)')
+        'run the full gate before release -- this TB is ~8.5 min of the ~9 min)')
 } else {
-    Invoke-Sim -Name 'tb_rv_deep_prog' -Iverilog $iverilog.Path -Vvp $vvp.Path `
-        -IverilogSkip $iverilogSkip -VvpSkip $vvpSkip `
-        -Sources $deepProgSources
+    Write-Output '  [async] tb_rv_deep_prog 的 RESULT 在 check_doc_counts 之前统一结算'
 }
 
 # --- J2: the PL sweep engine (idx72..78) ---------------------------------------
@@ -908,6 +1010,11 @@ if (-not $python.Path) {
         Add-Fail -Name 'gen_drift' -Rc '1' -Last $last
     }
 }
+
+# --- v1.12.0 (M.4): join 后台的 tb_rv_deep_prog（必须在 check_doc_counts 之前）
+# check_doc_counts 是自包含的（$script:total+1），所以这里必须先把这个 PASS/FAIL 记完，
+# 否则文档里的门禁项数会少 1。
+if ($script:slowSim) { Complete-SimAsync -Handle $script:slowSim }
 
 # --- v1.4.2 (M.8): the documented counts must match the real ones --------------
 # The gate count has drifted four times (35 -> 37 -> 41 -> 42 -> 43 -> 46), always
