@@ -103,6 +103,7 @@ module tb_rv_dispatch_prog;
     localparam logic [15:0] TASK_IDLE    = 16'h0000;
     localparam logic [15:0] TASK_ZIP     = 16'h0001;
     localparam logic [15:0] TASK_DEEP    = 16'h0002;
+    localparam logic [15:0] TASK_FEATX   = 16'h0003;    // v1.13.0 / M.3
 
     // idx80 RV_ACK bits
     localparam logic [31:0] ACK_BUSY = 32'h0100_0000;    // bit24
@@ -680,6 +681,7 @@ module tb_rv_dispatch_prog;
     logic [31:0] ref_deep [0:N_DEEP_REF-1];
     logic [31:0] ref_zip  [0:N_ZIP_REF-1];
     logic [31:0] ref_g1   [0:BUCKETS-1];     // 深包络 k=1 的参考（单样本桶）
+    logic [31:0] res_featx [0:9];            // FEATX 结果区读回的十项（task 3）
     logic [15:0] code_g1;
     integer ref_zip_n;
     logic [31:0] zip_run1 [0:BUCKETS-1];     // 第一次 RVZ 的结果（第三次逐位比）
@@ -1059,6 +1061,84 @@ module tb_rv_dispatch_prog;
         push_at[5]  = n_push29;
 
         /* =====================================================================
+         * ★ v1.13.0（M.3）：切换 4 —— task=3 {epoch 11} FEATX 走任务字
+         * ---------------------------------------------------------------------
+         * body（gen_rv_prog.build_featx_body）读**冻结的 tap 帧**（idx26 = 地址,
+         * idx27 = {16'h0, tap[a]}），算十项特征，推进 rv_zip 结果区
+         * （idx28=0 → idx29 十次 → idx30=10 发布）。台子就按这个顺序钉：
+         *   · PS 先 arm tap（idx32），再写任务字；
+         *   · ACK 顺序 busy → done 与 RVZ 一致；
+         *   · 结果区 len=10、res_done=1；
+         *   · 十个特征字 == TB 里**第三份独立实现**（下面的 featx_check 块），
+         *     所以"软核算对了"不是拿软核自己的输出对照自己；
+         *   · 只写 1 次 idx28（没有第二次"取帧"）。
+         * ================================================================== */
+        $display("");
+        $display("---- switch 4: idx79 = {k=0, epoch=11, task=3} (FEATX ten features) ----");
+        ps_write(7'd32, 32'h1);                     // PS 武装 tap 帧（同 RVZ）
+        repeat (2) @(posedge clk);
+        send_task(task_word(TASK_FEATX, 8'd11, 8'd0), t0);
+        wait_ack(TASK_FEATX, 8'd11, 1'b0, t0, LAT_LIMIT, cyc_ack, ok_ack);
+        check($sformatf("切换4(Featx) 认下: ACK{id=3,epoch=11,busy=1}，%0d 拍 (< 1 ms)", cyc_ack),
+              ok_ack && (cyc_ack <= LAT_LIMIT));
+        wait_ack(TASK_FEATX, 8'd11, 1'b1, t0, JOB_LIMIT, cyc_done, ok_done);
+        check("切换4(Featx) 完成: ACK{id=3,epoch=11,done=1,busy=0}", ok_done);
+        $display("       认下 %0d 拍 / 跑完 %0d 拍 (%0.3f ms)；ACK=0x%08x",
+                 cyc_ack, cyc_done, cyc_done * 1000.0 / 36324338.0, u_rv.ack_r);
+        repeat (2) @(posedge clk);                  // 等监视器把 done 事件记账落下来
+        check("FEATX 跑完 ACK done 事件 +1", n_done_ev == 32'd6);
+
+        ps_read(7'd30, dat);
+        ps_read(7'd32, dat2);
+        $display("       FEATX res_len=%0d  idx32.res_done=%0b  pub_cnt=%0d  pushes=%0d",
+                 dat, dat2[1], pub_cnt, n_push29);
+        check("FEATX 发布 res_len=10 且 idx32.res_done=1（结果区）",
+              (dat == 32'd10) && (dat2[1] === 1'b1));
+
+        /* 第三份特征实现（不借软核、也不借 ARM 的 C 代码） */
+        begin : featx_check
+            integer jj, fbad;
+            logic [31:0] vv, pv, fmn, fmx, fsum, fzcf, fzcl, fab, fal;
+            logic [31:0] ref_featx [0:9];
+
+            vv = (tap[0] >> 4);
+            fmn = vv; fmx = vv; fsum = 0; fzcf = 0; fzcl = 0; fab = 0; fal = 0;
+            pv  = vv;
+            for (jj = 0; jj < 1024; jj = jj + 1) begin
+                vv = (tap[jj] >> 4);
+                if (vv < fmn) fmn = vv;
+                if (vv > fmx) fmx = vv;
+                fsum = fsum + vv;
+                if (vv > 32'd2048) fab = fab + 1;
+                if ((vv < 32'd1536) || (vv > 32'd2560)) fal = fal + 1;
+                if (jj != 0) begin
+                    if ((pv < 32'd2048) && (vv >= 32'd2048)) fzcf = fzcf + 1;
+                    if ((pv >= 32'd2048) && (vv < 32'd2048)) fzcl = fzcl + 1;
+                end
+                pv = vv;
+            end
+            ref_featx[0] = fmn;  ref_featx[1] = fmx;  ref_featx[2] = fsum;
+            ref_featx[3] = fzcf + fzcl; ref_featx[4] = fzcf; ref_featx[5] = fzcl;
+            ref_featx[6] = fab;  ref_featx[7] = (fal != 0) ? 32'd1 : 32'd0;
+            ref_featx[8] = fal;  ref_featx[9] = (fzcf != 0) ? 32'd1 : 32'd0;
+            for (jj = 0; jj < 10; jj = jj + 1) begin
+                ps_write(7'd28, jj);                // PS 结果区读地址
+                ps_read(7'd29, dat);                // 该字
+                res_featx[jj] = dat;
+                $display("       featx[%0d] got %08x  ref %08x  %s", jj, dat,
+                         ref_featx[jj],
+                         (dat === ref_featx[jj]) ? "ok" : "BAD");
+            end
+            fbad = 0;
+            for (jj = 0; jj < 10; jj = jj + 1)
+                if (res_featx[jj] !== ref_featx[jj]) fbad = fbad + 1;
+            check("FEATX 十项特征逐字 == TB 独立参考（同一 tap 帧）", fbad == 0);
+        end
+        check("FEATX 只写 1 次 idx28（取走这一帧）", n_w28 == 32'd6);
+        push_at[5] = n_push29;                      // 后面非法请求的"不跑任何体"基线
+        plseq_at[5] = u_rv.plseq_r;
+
+        /* =====================================================================
          * 非法 k / 不认识的 task：err，且不跑任何体
          * ================================================================== */
         $display("");
@@ -1103,9 +1183,9 @@ module tb_rv_dispatch_prog;
 
         repeat (20000) @(posedge clk);
         check("四次非法请求都没有跑任何功能体（push/w28/dp_done/pub 全不动）",
-              (n_push29 == push_at[5]) && (n_w28 == 32'd5) &&
-              (n_dp_done == 32'd2) && (pub_cnt == 8'd3));
-        check("四次非法请求没有产生 done 事件", n_done_ev == 32'd5);
+              (n_push29 == push_at[5]) && (n_w28 == 32'd6) &&
+              (n_dp_done == 32'd2) && (pub_cnt == 8'd4));
+        check("四次非法请求没有产生 done 事件", n_done_ev == 32'd6);
 
         /* ---- 空闲 task=0 ---- */
         $display("       idle task=0 ...");
@@ -1164,7 +1244,7 @@ module tb_rv_dispatch_prog;
          * 口径见上面 `tw_armed/lat_*` 的注释：每个"认下"事件 = 写 idx79 →
          * ACK 首条 busy/done。均值按整数除（总和/个数，向下取整）。
          * µs = 拍数 × 1e6 / 36.326e6（= 拍数 / 36.326），保留到 0.01 µs。
-         * ★ 本台子全程 5 次"认下"（RVZ x3 + 重请求 RVZ + 深包络 k=1，都是一次
+         * ★ 本台子全程 6 次"认下"（RVZ x3 + 重请求 RVZ + 深包络 k=1 + FEATX，都是一次
          *   PS 写 idx79 后软核的 busy=1 响应）：前 4 个正好就是本文件里 4 条
          *   "…认下"判据打印的 40/42/41/37 拍（口径同源，可以逐条对上），第 5 个
          *   （深包络 k=1，紧跟在上一个 body 之后发）实测 49 拍 —— 旧的"只报
@@ -1185,7 +1265,7 @@ module tb_rv_dispatch_prog;
         check("★ ACK[31:27] 全程恒 0", ack_resv_bad == 32'd0);
         check("整个测试里 CPU 读了 idx79 很多次（分派器真的在转）",
               n_poll79 > 32'd10000);
-        check("跑完的 done 事件总数 = 5（RVZ x3 + 深包络 x2）", n_done_ev == 32'd5);
+        check("跑完的 done 事件总数 = 6（RVZ x3 + 深包络 x2 + FEATX x1）", n_done_ev == 32'd6);
 
         $display("");
         $display("== RESULT: %0d pass / %0d fail ==", pass_cnt, fail_cnt);

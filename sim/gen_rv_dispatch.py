@@ -17,25 +17,31 @@ half of it: **load once, then switch functions by writing one word**.
                     comes back ACK "done"
     [body_zip]      the RVZ-v2 compressor body from sim/gen_rv_zip.py
     [body_deep]     the MIN/MAX envelope body from sim/gen_rv_deep.py
+    [body_featx]    the ten-feature body from sim/gen_rv_prog.py (v1.13.0 / M.3)
     [1024..1279]    the RVZ CRC32 table (word 1024, absolute -- the zip body
                     hard-codes 0x0002_1000 today, so it must stay there)
 
-The two bodies are *not* copies.  `gen_rv_zip.build_body()` and
-`gen_rv_deep.build_body()` emit them from the same program text that produces
-`sim/prog_zip.hex` / `sim/prog_deep.hex`; the differences are (a) no identity
-publication (the dispatcher owns idx55/57/59), (b) no tap/descriptor poll (the
-task word is the trigger), (c) the envelope body takes **n in s4** as a *runtime*
-input instead of reading IROM descriptor word 16375, and (d) the trailing
-`j loop` becomes a `dispatch_park: j dispatch_park` sentinel that this file
-patches into `j <dispatcher done label>` once the body's final address is known.
-Both bodies are position independent: every internal branch/jump is PC-relative
-and the only `lui`s are *data* addresses (0x2_xxxx staging / 0x1000_0000 MMIO),
-so placing a body at a nonzero word offset needs no relocation pass -- just the
-one patch.
+The bodies are *not* copies.  `gen_rv_zip.build_body()`,
+`gen_rv_deep.build_body()` and `gen_rv_prog.build_featx_body()` emit them from
+the same program text that produces the standalone images; the differences are
+(a) no identity publication (the dispatcher owns idx55/57/59), (b) no
+tap/descriptor poll (the task word is the trigger), (c) the envelope body takes
+**n in s4** as a *runtime* input instead of reading IROM descriptor word 16375,
+(d) FEATX reads the frozen rv_zip tap frame through idx26/27 instead of the IROM
+frame buffer (the IROM is 2048 words since v1.12.0 -- word 8192 would alias onto
+word 0 and overwrite this very image) and publishes its ten words to the rv_zip
+result area (idx28/29/30) instead of the IROM feature block, and (e) the
+trailing `j loop` becomes a `dispatch_park: j dispatch_park` sentinel that this
+file patches into `j <dispatcher done label>` once the body's final address is
+known.  All bodies are position independent: every internal branch/jump is
+PC-relative and the only `lui`s are *data* addresses (0x2_xxxx staging /
+0x1000_0000 MMIO), so placing a body at a nonzero word offset needs no
+relocation pass -- just the one patch.
 
 Task word  (`idx79 RV_TASK`, PS write / soft-core read via the second read view)
 -------------------------------------------------------------------------------
     idx79[15:0]   task id   0x0001 = RVZ compress, 0x0002 = deep envelope,
+                             0x0003 = FEATX ten features (v1.13.0 / M.3),
                             0x0000 = idle (acknowledged, nothing runs)
     idx79[23:16]  **epoch**  PS increments it on every request (8 bit, wraps).
                             It is what makes "the same task again" a NEW request:
@@ -48,8 +54,25 @@ Task word  (`idx79 RV_TASK`, PS write / soft-core read via the second read view)
                             (writing that needs HOLD=1 = the reload we remove).
                             The dispatcher turns it into n and puts it in **s4**,
                             the register the envelope body already uses for n.
+                            Task 0x0003 takes **no k** (its frame is the 1024
+                            samples of the frozen tap; k != 0 -> err).
 
     `RV_TASK_WORD(task, epoch, k)` in sw/ps/rv_dispatch_prog.h builds this word.
+
+The FEATX result area (task 0x0003, v1.13.0 / M.3)
+--------------------------------------------------
+The body rewrites the rv_zip result area through the CPU view and the PS reads
+it back through the usual PS view (idx28 = word address, idx29 = that word):
+
+    idx28 = 0    start writing at word 0 and "I took the frozen tap frame"
+    idx29 = x    push one of the ten features
+    idx30 = 10   publish: idx30 reads back 10, idx32.res_done = 1
+
+Feature order (frozen; the PS `feat10()` uses the same ten words in the same
+order): min, max, sum, zc(zcf+zcl), zcf, zcl, above, alm, almn, trig.
+The body only **publishes** them; the mismatch count is computed by the PS
+(that way one wrong published word shows up as a mismatch instead of being
+hidden by the soft core's own comparison).
 
 ACK word  (`idx80 RV_ACK`, soft-core write / PS read)
 -----------------------------------------------------
@@ -152,6 +175,9 @@ MM_WORDS   = IDX_RV_WORDS * 4    # 0x0EC
 TASK_IDLE  = 0x0000
 TASK_ZIP   = 0x0001
 TASK_DEEP  = 0x0002
+TASK_FEATX = 0x0003              # v1.13.0 / M.3: FEATX through the task word
+
+FEATX_ITEMS = 10                 # result area words the FEATX body publishes
 
 TASK_EPOCH_SHIFT = 16            # idx79[23:16]
 TASK_K_SHIFT     = 24            # idx79[31:24]
@@ -263,6 +289,8 @@ def _dispatcher_asm():
     a("beq t1, t2, take_zip")
     a("li t2, %d" % TASK_DEEP)
     a("beq t1, t2, take_deep")
+    a("li t2, %d" % TASK_FEATX)
+    a("beq t1, t2, take_featx")
     a("j ack_err")                               # unknown task id
 
     # ---- RVZ: no n, so idx79[31:24] must be 0 -----------------------------
@@ -283,6 +311,14 @@ def _dispatcher_asm():
     a("lui t2, 0x1000")                          # bit24 busy
     a("jal ra, ack_wr")
     a("j body_deep")
+
+    # ---- FEATX (v1.13.0 / M.3): no n either, frame = frozen tap -----------
+    a.label("take_featx")
+    a("srli t3, t0, %d" % TASK_K_SHIFT)          # k
+    a("bnez t3, ack_err")                        # FEATX 不带 n
+    a("lui t2, 0x1000")                          # bit24 busy
+    a("jal ra, ack_wr")
+    a("j body_featx")
 
     # ---- idle: acknowledged with all flags 0, nothing runs -----------------
     a.label("ack_idle")
@@ -338,28 +374,33 @@ def build_dispatcher(ext=None):
 
 
 def build_image():
-    """dispatcher + RVZ body + envelope body + 0 fill to 1024 + CRC table."""
-    # -- the two bodies (position independent; park sentinel at the end) ------
+    """dispatcher + RVZ body + envelope body + FEATX body + 0 fill to 1024 + CRC table."""
+    # -- the bodies (position independent; park sentinel at the end) ----------
     zip_words, zip_park = gzip_.build_body()
     deep_words, deep_park = gdeep.build_body()
+    featx_words, featx_park = grp.build_featx_body()
     _check_body_register_discipline("body_zip", gzip_._LAST_ASM)
     _check_body_register_discipline("body_deep", gdeep._LAST_ASM)
+    _check_body_register_discipline("body_featx", grp._LAST_FEATX_ASM)
 
     # -- pass 1: the dispatcher's size does not depend on the jump targets ----
     #    (any plausible values work; only the instruction count matters)
-    disp_words = build_dispatcher({"body_zip": 0, "body_deep": 4})
+    disp_words = build_dispatcher({"body_zip": 0, "body_deep": 4,
+                                   "body_featx": 8})
     disp_len = len(disp_words)
     zip_at = disp_len
     deep_at = zip_at + len(zip_words)
+    featx_at = deep_at + len(deep_words)
 
     # -- pass 2: assemble with the real absolute addresses -------------------
-    ext = {"body_zip": zip_at * 4, "body_deep": deep_at * 4}
+    ext = {"body_zip": zip_at * 4, "body_deep": deep_at * 4,
+           "body_featx": featx_at * 4}
     disp_words = build_dispatcher(ext)
     assert len(disp_words) == disp_len
     labels, _total = _dispatcher_asm()._layout()
     done_at = labels["done"]                 # byte offset (= absolute, word 0)
 
-    # -- patch the two park sentinels into `j done` --------------------------
+    # -- patch the three park sentinels into `j done` ------------------------
     def patch(words, park, at_word):
         assert words[park] == 0x0000006F, (
             "body park word is 0x%08x, expected `j .`" % words[park])
@@ -368,8 +409,10 @@ def build_image():
 
     patch(zip_words, zip_park, zip_at)
     patch(deep_words, deep_park, deep_at)
+    patch(featx_words, featx_park, featx_at)
 
-    code = list(disp_words) + list(zip_words) + list(deep_words)
+    code = (list(disp_words) + list(zip_words) + list(deep_words)
+            + list(featx_words))
     if len(code) > CRC_WORD:
         raise AssertionError("code is %d words, CRC table needs word %d"
                              % (len(code), CRC_WORD))
@@ -383,15 +426,20 @@ def build_image():
 def layout():
     zip_words, zip_park = gzip_.build_body()
     deep_words, deep_park = gdeep.build_body()
-    disp_len = len(build_dispatcher({"body_zip": 0, "body_deep": 4}))
+    featx_words, featx_park = grp.build_featx_body()
+    disp_len = len(build_dispatcher({"body_zip": 0, "body_deep": 4,
+                                     "body_featx": 8}))
     return {
         "disp_len": disp_len,
         "zip_at": disp_len,
         "zip_len": len(zip_words),
         "deep_at": disp_len + len(zip_words),
         "deep_len": len(deep_words),
+        "featx_at": disp_len + len(zip_words) + len(deep_words),
+        "featx_len": len(featx_words),
         "zip_park": zip_park,
         "deep_park": deep_park,
+        "featx_park": featx_park,
     }
 
 
@@ -404,6 +452,7 @@ def program_listing():
         (0, lay["disp_len"], "dispatcher"),
         (lay["zip_at"], lay["zip_at"] + lay["zip_len"], "body_zip"),
         (lay["deep_at"], lay["deep_at"] + lay["deep_len"], "body_deep"),
+        (lay["featx_at"], lay["featx_at"] + lay["featx_len"], "body_featx"),
     ]
     for i, w in enumerate(img):
         tag = ""
@@ -436,11 +485,16 @@ def write_header(path, words):
         % (lay["zip_at"], lay["zip_at"] + lay["zip_len"]),
         " *   [%d..%d) deep-envelope body   (gen_rv_deep.build_body)"
         % (lay["deep_at"], lay["deep_at"] + lay["deep_len"]),
+        " *   [%d..%d) FEATX ten-feature body (gen_rv_prog.build_featx_body;"
+        % (lay["featx_at"], lay["featx_at"] + lay["featx_len"]),
+        " *              reads the 1024-sample frozen rv_zip tap frame and",
+        " *              publishes its 10 features into the rv_zip result area)",
         " *   [1024..1280)   RVZ CRC32 table (word 1024 is absolute in the body)",
         " *",
         " * RVLOAD it ONCE, then switch functions by writing idx79:",
         " *   idx79 = (k << 24) | (epoch << 16) | task",
-        " *     task  0x0001 RVZ compress / 0x0002 deep envelope / 0x0000 idle",
+        " *     task  0x0001 RVZ compress / 0x0002 deep envelope /",
+        " *           0x0003 FEATX ten features (v1.13.0, M.3) / 0x0000 idle",
         " *     epoch PS request counter (8 bit, PS increments per request)",
         " *     k     n/1024 for task 0x0002 (1..128, n = 1024..131072); else 0",
         " *   idx80 = {reserved[31:27]=0, err[26], done[25], busy[24],",
@@ -448,6 +502,10 @@ def write_header(path, words):
         " * PS: write idx79, wait ACK[15:0]==task && ACK[23:16]==epoch && ACK[24]==1",
         " *     (taken), then ACK[25]==1 (results ready).  Same task + same epoch",
         " *     is a duplicate and does NOT run again; a new epoch does.",
+        " * FEATX (task 3) result area: the body writes idx28=0 (wptr=0) then pushes",
+        " *     10 words through idx29 and publishes idx30=10.  The PS reads them",
+        " *     through the PS view (write idx28=word, read idx29).  Order is",
+        " *     min,max,sum,zc,zcf,zcl,above,alm,almn,trig (== the PS's feat10).",
         " * The IROM head word at 16368 ({16'hA55A, words}) is written by RVLOAD.",
         " */",
         "#ifndef RV_DISPATCH_PROG_H",
@@ -460,6 +518,10 @@ def write_header(path, words):
         "#define RV_TASK_IDLE 0x%04XU" % TASK_IDLE,
         "#define RV_TASK_ZIP 0x%04XU" % TASK_ZIP,
         "#define RV_TASK_DEEP 0x%04XU" % TASK_DEEP,
+        "#define RV_TASK_FEATX 0x%04XU" % TASK_FEATX,
+        "",
+        "/* task 0x0003 (FEATX): result area holds this many 32-bit feature words */",
+        "#define RV_FEATX_ITEMS %dU" % FEATX_ITEMS,
         "",
         "/* idx79 field shifts / limits */",
         "#define RV_TASK_EPOCH_SHIFT %d" % TASK_EPOCH_SHIFT,
@@ -811,21 +873,26 @@ def selftest():
     img = build_image()
     lay = layout()
     print("== image: %d words ==" % len(img))
-    print("   dispatcher 0..%d, body_zip %d..%d, body_deep %d..%d, crc@1024"
+    print("   dispatcher 0..%d, body_zip %d..%d, body_deep %d..%d, "
+          "body_featx %d..%d, crc@1024"
           % (lay["disp_len"] - 1,
              lay["zip_at"], lay["zip_at"] + lay["zip_len"] - 1,
-             lay["deep_at"], lay["deep_at"] + lay["deep_len"] - 1))
+             lay["deep_at"], lay["deep_at"] + lay["deep_len"] - 1,
+             lay["featx_at"], lay["featx_at"] + lay["featx_len"] - 1))
     chk(len(img) == IMAGE_WORDS and IMAGE_WORDS < 4096,
         "image is %d words (< RV_CODE_MAX_WORDS 4096)" % len(img))
-    chk(lay["disp_len"] + lay["zip_len"] + lay["deep_len"] <= CRC_WORD,
+    chk(lay["disp_len"] + lay["zip_len"] + lay["deep_len"] + lay["featx_len"]
+        <= CRC_WORD,
         "all code fits below the CRC table at word 1024")
 
-    # -- the two patched park sentinels must be real jumps to `done` ---------
+    # -- the patched park sentinels must be real jumps to `done` -------------
     labels, _ = _dispatcher_asm()._layout()
     done_at = labels["done"]
     for name, at, park, words in (
             ("zip", lay["zip_at"], lay["zip_park"], img[lay["zip_at"]:lay["zip_at"] + lay["zip_len"]]),
-            ("deep", lay["deep_at"], lay["deep_park"], img[lay["deep_at"]:lay["deep_at"] + lay["deep_len"]])):
+            ("deep", lay["deep_at"], lay["deep_park"], img[lay["deep_at"]:lay["deep_at"] + lay["deep_len"]]),
+            ("featx", lay["featx_at"], lay["featx_park"],
+             img[lay["featx_at"]:lay["featx_at"] + lay["featx_len"]])):
         w = words[park]
         abs_pc = (at + park) * 4
         imm = (((w >> 31) & 1) << 20) | (((w >> 12) & 0xFF) << 12) | \
@@ -887,6 +954,34 @@ def selftest():
     chk(m.dp_done == 1, "idx19 DP done set by the envelope body")
     chk(m.pub_cnt == 1, "envelope's idx30 write is dropped (tap_busy=0), as on the board")
     chk(not m.ack_log[-1] & ACK_ERR, "valid k=3 is not rejected")
+
+    # -- 2b) task=3 {epoch 11} -> FEATX ten features (v1.13.0 / M.3) --------
+    #     The PS arms the tap frame before posting (fw: idx32), so the machine's
+    #     `tap_ready` is set; the body's idx28=0 then clears it and sets
+    #     tap_busy, which is what lets the final idx30=10 publish through.
+    vec = gzip_.vec_tri100()
+    m.tap_ready = 1
+    pub_before = m.pub_cnt
+    m.task = task_word(TASK_FEATX, epoch=11)
+    n = m.run_until(lambda mm: (mm.ack & 0xFFFF) == TASK_FEATX and (mm.ack >> 24) & 1,
+                    limit=5000, what="ack busy for task 3")
+    chk(n < 5000, "task=3 taken (busy=1) after %d instructions" % n)
+    m.run_until(lambda mm: (mm.ack & 0xFFFF) == TASK_FEATX and (mm.ack >> 25) & 1,
+                limit=400000, what="ack done for task 3")
+    f = ack_fields(m.ack)
+    chk(f["epoch"] == 11 and f["done"] == 1 and f["busy"] == 0,
+        "FEATX ACK echoes epoch 11 and done=1")
+    chk(m.res_len == FEATX_ITEMS,
+        "FEATX publishes len=%d (result area)" % FEATX_ITEMS)
+    chk(m.pub_cnt == pub_before + 1, "FEATX publishes exactly one frame")
+    got = []
+    for i in range(FEATX_ITEMS):
+        m.mmio[28] = i                    # PS view: result-area read address
+        got.append(m._mmio_read(29))
+    want_featx = grp.feat10_ref([t >> 4 for t in tap])
+    chk(got == want_featx,
+        "FEATX ten features == feat10_ref (got %r)" % (got,))
+    chk(m.res_err == 0, "FEATX did not overflow/push-error the result area")
 
     # -- 3) task=1 {epoch 3} -> bit-identical RVZ output --------------------
     m.task = task_word(TASK_ZIP, epoch=3)
@@ -954,6 +1049,7 @@ def selftest():
     expect_err(task_word(TASK_DEEP, epoch=6, k=0), "deep with k=0")
     expect_err(task_word(TASK_DEEP, epoch=7, k=129), "deep with k=129")
     expect_err(task_word(TASK_ZIP, epoch=8, k=2), "RVZ with k=2 (RVZ takes no n)")
+    expect_err(task_word(TASK_FEATX, epoch=12, k=1), "FEATX with k=1 (FEATX takes no n)")
     expect_err(task_word(0x0007, epoch=9), "unknown task 7")
 
     # -- 8) idle task 0 ------------------------------------------------------
@@ -1004,13 +1100,13 @@ def main(argv):
     hex_path = os.path.join(HERE, "prog_dispatch.hex")
     write_hex(hex_path, img)
     lay = layout()
-    print("sim/prog_dispatch.hex: %d words (%d dispatcher + %d zip + %d deep, "
-          "pad to %d, + %d CRC table) -> %s"
+    print("sim/prog_dispatch.hex: %d words (%d dispatcher + %d zip + %d deep + "
+          "%d featx, pad to %d, + %d CRC table) -> %s"
           % (len(img), lay["disp_len"], lay["zip_len"], lay["deep_len"],
-             CRC_WORD, len(gzip_.CRC_TABLE), hex_path))
-    print("featver=0x%08x  task ids: zip=0x%04x deep=0x%04x idle=0x%04x  "
+             lay["featx_len"], CRC_WORD, len(gzip_.CRC_TABLE), hex_path))
+    print("featver=0x%08x  task ids: zip=0x%04x deep=0x%04x featx=0x%04x idle=0x%04x  "
           "idx79 = {k,epoch,task}, idx80 = {err,done,busy,epoch,task}"
-          % (FEATVER_DISPATCH, TASK_ZIP, TASK_DEEP, TASK_IDLE))
+          % (FEATVER_DISPATCH, TASK_ZIP, TASK_DEEP, TASK_FEATX, TASK_IDLE))
     return 0
 
 

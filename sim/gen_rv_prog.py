@@ -464,6 +464,202 @@ def build_program(featver):
 
 
 # ---------------------------------------------------------------------------
+# 2b. FEATX **body** for the resident dispatcher (v1.13.0 / M.3)
+# ---------------------------------------------------------------------------
+"""
+Why a *body* and not the 145-word program above
+-----------------------------------------------
+`build_program()` is the standalone FEATX image: it publishes identity, watches
+the IROM request word {0xF00D, seq} and then compares ten features of the frame
+the ARM wrote into IROM word 8192 against the ARM's own ten words at 9232.
+That IROM data window does not exist any more: v1.12.0 cut the IROM to 2048
+words (`board/board_top_ps_rec.sv`), so word 8192 wraps onto word 0 and would
+overwrite the resident dispatcher -- exactly the v1.4.1 "FEATX clobbers the
+dispatcher" failure, just with a different mechanism.
+
+`build_featx_body()` is the same ten-feature arithmetic, wired to the **task
+word** (M.3): the ARM already arms the frozen frame in the rv_zip tap buffer
+(`idx32`) for every capture, so the body reads the *same* 1024 samples through
+the CPU view of the tap window (idx26 = address, idx27 = data), computes the ten
+features and pushes them into the rv_zip result area (idx28 = wptr, idx29 =
+push, idx30 = publish length 10).  The PS then compares them with its own.
+
+    idx26 tap address  -> idx27 {16'h0, tap[addr]}   (v << 4, 12-bit code >> 4)
+    idx28 = 0          -> wptr = 0 and "I took the frame" (tap_ready -> busy)
+    idx29 = feature    -> push, wptr++               (10 words, fixed order)
+    idx30 = 10         -> publish: res_len = 10, res_done = 1, tap_busy = 0
+
+Feature order (== the PS `feat10()` order, frozen):
+    min, max, sum, zc(zcf+zcl), zcf, zcl, above, alm, almn, trig
+
+Same contract as `gen_rv_zip.build_body()` / `gen_rv_deep.build_body()`:
+the body is position independent, carries **no** identity publication (the
+dispatcher owns idx55/57/59) and ends with a `dispatch_park: j dispatch_park`
+sentinel that `sim/gen_rv_dispatch.py` patches into `j <its done label>`.
+"""
+
+FEATX_NS = 1024                      # tap frame length (board/rv_zip.sv FRAME_N)
+
+
+def feat10_ref(samples):
+    """Reference for the ten features, in the frozen order.
+
+    Written from the spec independently of the RV32I text in
+    `build_featx_body()` (the TB has a third, SV implementation).  Same integer
+    semantics as the hard-coded FEATX image:
+      min/max  12-bit code
+      sum      mod 2^32 (n <= 1024 x 4095 -> never wraps in practice)
+      above    v > 2048
+      almn     v < 1536 or v > 2560        (alm = almn != 0)
+      zcf/zcl  prev < 2048 && v >= 2048 / prev >= 2048 && v < 2048
+      zc       zcf + zcl;  trig = zcf != 0
+    """
+    n = len(samples)
+    mn = samples[0]
+    mx = samples[0]
+    s = 0
+    above = 0
+    almn = 0
+    zcf = 0
+    zcl = 0
+    prev = samples[0]
+    for i, v in enumerate(samples):
+        if v < mn:
+            mn = v
+        if v > mx:
+            mx = v
+        s = (s + v) & 0xFFFFFFFF
+        if v > 2048:
+            above += 1
+        if (v < 1536) or (v > 2560):
+            almn += 1
+        if i != 0:
+            if prev >= 2048:
+                if v < 2048:
+                    zcl += 1
+            else:
+                if v >= 2048:
+                    zcf += 1
+        prev = v
+    return [mn, mx, s, (zcf + zcl) & 0xFFFFFFFF, zcf, zcl, above,
+            1 if almn else 0, almn, 1 if zcf else 0]
+
+
+_LAST_FEATX_ASM = None
+
+
+def build_featx_body():
+    """One-shot FEATX body for the resident dispatcher (sim/gen_rv_dispatch.py).
+
+    Returns (words, park_index).  `park_index` is the word index of the
+    `dispatch_park: j dispatch_park` sentinel; the dispatcher generator patches
+    it into `j <its done label>` when it places the body at its final address.
+    """
+    global _LAST_FEATX_ASM
+    a = Asm()
+
+    # ---- prologue: MMIO base + take the frozen frame ---------------------
+    a("lui s1, 0x10000")               # s1 = MMIO 0x1000_0000
+    # idx28 = 0: wptr = 0 and "I took the frame" (only accepted if tap_ready,
+    # which the PS armed before posting task 3); it also sets tap_busy, which
+    # is what makes the later idx30 publish go through (board/rv_zip.sv:292).
+    a("sw x0, 0x70(s1)")               # MM_RES_ADDR  = 28*4
+    a("mv s6, x0")                     # i = 0
+    a("mv s9, x0")                     # sum
+    a("mv s10, x0")                    # zcf (low -> high crossings)
+    a("mv s11, x0")                    # zcl (high -> low crossings)
+    a("mv a0, x0")                     # above (> 2048)
+    a("mv a1, x0")                     # almn  (< 1536 or > 2560)
+    a("li s2, %d" % FEATX_NS)          # loop bound (body-local, not dispatcher)
+    # ---- sample 0 --------------------------------------------------------
+    a("sw x0, 0x68(s1)")               # MM_TAP_ADDR = 26*4: addr = 0
+    a("lw a3, 0x6C(s1)")               # MM_TAP_DATA = 27*4: {16'h0, v<<4}
+    a("srli a3, a3, 4")                # 12-bit code
+    a("mv s7, a3")                     # min
+    a("mv s8, a3")                     # max
+    a("mv a2, a3")                     # prev
+    a("add s9, s9, a3")                # sum
+    # sample 0 is not special for above/alm (only for the zero-crossing test,
+    # which needs a previous sample) -- the standalone FEATX image counts it too
+    a("li t1, 2048")
+    a("bgeu t1, a3, featx_above0_ok")
+    a("addi a0, a0, 1")
+    a.label("featx_above0_ok")
+    a("li t1, 1536")
+    a("bltu a3, t1, featx_alm0_hit")
+    a("li t1, 2560")
+    a("bgeu t1, a3, featx_alm0_ok")
+    a.label("featx_alm0_hit")
+    a("addi a1, a1, 1")
+    a.label("featx_alm0_ok")
+    a("addi s6, s6, 1")
+    # ---- samples 1..1023 -------------------------------------------------
+    a.label("featx_loop")
+    a("beq s6, s2, featx_done")
+    a("sw s6, 0x68(s1)")               # idx26 = i
+    a("lw a3, 0x6C(s1)")               # idx27 = tap[i]
+    a("srli a3, a3, 4")                # 12-bit code
+    # min / max (unsigned: samples are 0..4095)
+    a("bltu s7, a3, featx_min_ok")     # min < v: not smaller -> skip
+    a("mv s7, a3")
+    a.label("featx_min_ok")
+    a("bltu s8, a3, featx_max_take")
+    a("j featx_max_ok")
+    a.label("featx_max_take")
+    a("mv s8, a3")
+    a.label("featx_max_ok")
+    a("add s9, s9, a3")                # sum (mod 2^32)
+    # above: v > 2048
+    a("li t1, 2048")
+    a("bgeu t1, a3, featx_above_ok")
+    a("addi a0, a0, 1")
+    a.label("featx_above_ok")
+    # alm window: v < 1536 or v > 2560
+    a("li t1, 1536")
+    a("bltu a3, t1, featx_alm_hit")
+    a("li t1, 2560")
+    a("bgeu t1, a3, featx_alm_ok")
+    a.label("featx_alm_hit")
+    a("addi a1, a1, 1")
+    a.label("featx_alm_ok")
+    # zero crossings around 2048 (i >= 1, so prev is always valid)
+    a("li t1, 2048")
+    a("bltu a2, t1, featx_prev_low")
+    a("bgeu a3, t1, featx_zc_done")    # prev high, v high: no crossing
+    a("addi s11, s11, 1")              # falling
+    a("j featx_zc_done")
+    a.label("featx_prev_low")
+    a("bltu a3, t1, featx_zc_done")    # prev low, v low: no crossing
+    a("addi s10, s10, 1")              # rising
+    a.label("featx_zc_done")
+    a("mv a2, a3")
+    a("addi s6, s6, 1")
+    a("j featx_loop")
+    # ---- derived flags + publish the ten words ---------------------------
+    a.label("featx_done")
+    a("add t2, s10, s11")              # zc = zcf + zcl
+    a("mv t1, x0")                     # alm = (almn != 0)
+    a("beq a1, x0, featx_alm_flag_done")
+    a("addi t1, x0, 1")
+    a.label("featx_alm_flag_done")
+    a("mv t3, x0")                     # trig = (zcf != 0)
+    a("beq s10, x0, featx_trig_flag_done")
+    a("addi t3, x0, 1")
+    a.label("featx_trig_flag_done")
+    # push order == feat10() order (frozen): min,max,sum,zc,zcf,zcl,above,alm,almn,trig
+    for reg in ("s7", "s8", "s9", "t2", "s10", "s11", "a0", "t1", "a1", "t3"):
+        a("sw %s, 0x74(s1)" % reg)     # MM_RES_DATA = 29*4
+    a("li t4, 10")
+    a("sw t4, 0x78(s1)")               # MM_RES_LEN = 30*4: publish len = 10
+    # ---- park: the dispatcher patches this into `j <done>` ---------------
+    a.label("dispatch_park")
+    a("j dispatch_park")
+    _LAST_FEATX_ASM = a
+    labels, _total = a._layout()
+    return a.assemble(), labels["dispatch_park"] // 4
+
+
+# ---------------------------------------------------------------------------
 # 3. Emit
 # ---------------------------------------------------------------------------
 
