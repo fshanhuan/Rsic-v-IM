@@ -1681,6 +1681,61 @@ static u32 host_deep_serve(void)
     return 1U;
 }
 
+/* ★ v1.13.0（M.3）：假"FEATX 软核" —— 任务字 3 的 body。
+ * 真 body（sim/gen_rv_prog.build_featx_body）读 rv_zip 的冻结 tap 帧（idx26/27）、
+ * 算十项特征、推进结果区（idx28/29/30，len=10）。本模型照同一套顺序：
+ *   · 只有 "帧已冻结、正等任务字"（g_host_zip_pending）才受理 —— 与真 body 的
+ *     idx28=0 只在 tap_ready 时才被 RTL 受理 等价；不 pending ⇒ 什么都不做，
+ *     固件那边必须判 hw_fail，而不是拿到上一轮的旧结果；
+ *   · 独立实现十项特征（不调 ARM 的 feat10()）：错一个字 ⇒ mismatch 非 0；
+ *   · g_host_rv_bad 仍然注入"软核看到的第 0 个样本被改"，用来证明 mismatch 真在算。 */
+static void host_featx_serve(void)
+{
+    u32 i, v, prev, mn, mx, sum, zcf = 0U, zcl = 0U, above = 0U, almn = 0U;
+    u32 ft[RV_ITEM_COUNT];
+
+    if ((g_host_zip_pending == 0U) || (g_host_tap_ready == 0U)) { return; }
+    g_host_zip_pending = 0U;
+    g_host_tap_ready   = 0U;                 /* CPU 的 idx28=0 取走了这一帧 */
+    g_host_res_err     = 0U;
+    g_host_res_wptr    = 0U;
+
+    v = (g_host_tap[0] >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK;
+    if (g_host_rv_bad != 0U) { v = (v + 1U) & SCOPE_ADC_MASK; }
+    mn = v; mx = v; prev = v; sum = 0U;
+    for (i = 0U; i < HOST_ZIP_TAP_N; i++) {
+        v = (g_host_tap[i] >> SCOPE_ADC_SHIFT) & SCOPE_ADC_MASK;
+        if ((i == 0U) && (g_host_rv_bad != 0U)) { v = (v + 1U) & SCOPE_ADC_MASK; }
+        if (v < mn) { mn = v; }
+        if (v > mx) { mx = v; }
+        sum += v;
+        if (v > FEAT_THR) { above++; }
+        if ((v < FEAT_LO) || (v > FEAT_HI)) { almn++; }
+        if (i != 0U) {
+            if ((prev < FEAT_THR) && (v >= FEAT_THR)) { zcf++; }
+            if ((prev >= FEAT_THR) && (v < FEAT_THR)) { zcl++; }
+        }
+        prev = v;
+    }
+    ft[0] = mn;
+    ft[1] = mx;
+    ft[2] = sum;
+    ft[3] = zcf + zcl;
+    ft[4] = zcf;
+    ft[5] = zcl;
+    ft[6] = above;
+    ft[7] = (almn != 0U) ? 1U : 0U;
+    ft[8] = almn;
+    ft[9] = (zcf != 0U) ? 1U : 0U;
+    for (i = 0U; i < RV_ITEM_COUNT; i++) {
+        g_host_res[i] = ft[i];               /* idx29 push */
+    }
+    g_host_res_wptr = RV_ITEM_COUNT;
+    g_host_res_len  = (u32)RV_FEATX_ITEMS;   /* idx30 发布 */
+    g_host_res_done = 1U;
+    g_host_pub_cnt++;
+}
+
 /* 1 = 现在是"分派器模式"（镜像 3 且邮箱够得着）：冻结之后要**等任务字**才压。
  * 与固件那份判据（rv_img_zip_mode 的 2 号模式）**独立写**：固件错、模型对，
  * 判据才有意义。 */
@@ -1721,6 +1776,13 @@ static void host_rv_task_serve(u32 word)
         if ((k >= 1U) && (k <= 128U) && (g_host_dp_present != 0U)) {
             host_deep_scan(k * SCOPE_NS_MAX);
         }
+        g_host_rv_ack = base | RV_ACK_DONE;
+    } else if (task == RV_TASK_FEATX) {
+        /* ★ v1.13.0（M.3）：FEATX 走任务字。k 必须是 0（任务约定）；帧就是
+         * 冻结的 tap 帧，结果写 rv_zip 结果区（见 host_featx_serve）。 */
+        g_host_rv_ack = base | RV_ACK_BUSY;
+        g_host_task_runs++;
+        if (k == 0U) { host_featx_serve(); }
         g_host_rv_ack = base | RV_ACK_DONE;
     } else {
         /* task 0（idle）与未知任务：真分派器对未知任务回 err；这里只处理 idle。 */
@@ -4309,6 +4371,22 @@ static int rvz_fetch(u32 *st_out, u32 spin_max)
 }
 #endif /* SCOPE_RVZIP_EN */
 
+/* ---- v1.13.0（M.3）：FEATX 取帧时**同时**武装 rv_zip 的 tap ---------------
+ * 为什么需要这个开关：FEATX 的十项特征必须算在**同一帧**上（ARM 一份、软核
+ * 一份）。旧实现把这一帧写进 IROM 8192 让软核读；v1.12.0 起 IROM 只有 2048 字，
+ * 写 word 8192 会回卷到 word 0，把常驻分派器镜像当场写死。现在改成：
+ *   frame_grab() 在**同一个**取帧动作里 arm tap（idx32）⇒ 软核任务字 3 的 body
+ *   从 idx26/27 读到的就是 ARM 收进 g_samp[] 的那 1024 点（与 RVZ 路径完全同一
+ *   套 arm→drain 对齐，真板已实证 rvz=ok）。
+ * 只在 fn_featx 的 frame_grab 调用期间置 1；一次性命令，没有别的调用者。
+ * 产品构建（SCOPE_NO_FEATX）没有 FEATX ⇒ 宏恒 0，连变量都不编（-Wunused）。 */
+#ifndef SCOPE_NO_FEATX
+static u32 g_featx_tap;
+#define FEATX_TAP_ACTIVE() (g_featx_tap != 0U)
+#else
+#define FEATX_TAP_ACTIVE() 0
+#endif
+
 /* ---- v1.4.1（B.1）：任务字投递/等完（定义在 §11.14，frame_grab 在它之前用）----
  * 这里是**唯一**的 Early 声明：frame_grab() 里 RVZ 的"投递 → 等完"夹着 fifo_drain，
  * 所以这两个函数必须能被 §11.7 之前的代码看见。 */
@@ -4375,7 +4453,7 @@ static u32 frame_grab(u32 want)
      * ★ 2026-12-02 上板（BODE 卡死）：BODE 扫频期间（g_bode_busy）**同样不武装**。
      *   见 g_bode_busy 的声明注释（那条补丁保留：它是"别在扫频里做无用帧处理"的
      *   策略，与上面那条"镜像不在就别 arm"的正确性判据互不替代）。 */
-    {
+    if (!FEATX_TAP_ACTIVE()) {
         int feat = rvz_feature();
 
         if (feat == (int)RVZ_FEAT_READY) {
@@ -4404,8 +4482,26 @@ static u32 frame_grab(u32 want)
             g_rvz_st       = 0U;
             g_rvz_drc      = 0U;
         }
+    } else {
+        /* ★ v1.13.0（M.3）：FEATX 这一次取帧用的是 tap 帧（任务字 3），
+         * 不压 RVZ。`rvz=` 尾字段诚实地记 skip —— 这一帧确实没有压缩流。 */
+        rvz_try = 0U;
     }
 #endif
+    if (FEATX_TAP_ACTIVE()) {
+        /* FEATX（task 3）：先应答上一帧发布并解锁 tap（与 rvz_ack 同一条理由：
+         * res_done 挂着时采样器只置 tap_drop，新帧永远冻不住）；再在后面 arm。
+         * 产品构建没有 FEATX ⇒ FEATX_TAP_ACTIVE() 恒 0，这段被折掉。 */
+        mmio_wr(IDX_RV_RES_LEN, 0U);
+#if SCOPE_RVZIP_EN
+        g_rvz_state    = (u8)RVZ_ST_SKIP;
+        g_rvz_words_n  = 0U;
+        g_rvz_crc      = 0U;
+        g_rvz_frac1000 = 0U;
+        g_rvz_st       = 0U;
+        g_rvz_drc      = 0U;
+#endif
+    }
     mmio_wr(IDX_GCTL, GCTL_RUN);
     g_run = 1U;
 
@@ -4441,6 +4537,12 @@ static u32 frame_grab(u32 want)
      * （判据 ⑤：一个字节都不多碰；镜像不在时那一笔只会换来 222 ms 白等）。 */
     if (rvz_try != 0U) { rvz_arm(); }
 #endif
+    if (FEATX_TAP_ACTIVE()) {
+        /* ★ v1.13.0（M.3）：给 FEATX body（task 3）武装 tap。顺序与 RVZ 逐字
+         * 相同：**flush 之后、drain 之前** —— 早了录进陈旧样本、晚了整帧都弹完
+         * 一个点也没录到。值任意，RTL 只看"PS 写了 idx32"。 */
+        mmio_wr(IDX_RV_RES_ST, 1U);
+    }
 #ifdef SCOPE_HOST_TEST
     host_frame_arm();                    /* 假模型没有时间基：排空后补一帧当前波形 */
 #endif
@@ -7749,6 +7851,9 @@ static int fn_plchk(int argc, char **argv)
  *   # PLCLK TICK begin ms=<g_ms>
  *   # PLCLK TICK end dtms=<n> dgt=0x<counts>
  */
+#define PLCLK_RT_SPIN 200000U   /* PLCLK RT 每次投递的轮询上限（与 RV_SPIN 同量级；
+                                 * 定义在这里是因为 RV_SPIN 在 §11.14 才出现） */
+
 static int fn_plclk(int argc, char **argv)
 {
     u32 clk, lvl, rst;
@@ -7785,6 +7890,114 @@ static int fn_plclk(int argc, char **argv)
         uart_put_u32(elapsed_ms(ms0));
         uart_puts(" dgt=");
         uart_put_hex((u32)(gt_read() - gt0));
+        uart_nl();
+        return 0;
+    }
+
+    /* PLCLK RT —— 板上"写 idx79 → 读到 ACK"的往返实测（v1.13.0 / M.7）----------
+     * 为什么需要它：台子给的切换延迟 1.02–1.35 µs（37..42 拍 @36.326 MHz）只是
+     *   **仿真**值，板级串口分辨率只有 1 ms，量不到 µs。本子命令用 A9 的 Global
+     *   Timer（CPU/2 = 333.33 MHz ⇒ 1 个 GT 计数 = 3.0 ns）在 **PS 侧**夹住一次
+     *   完整的任务投递，不需要任何外部仪器（示波器/GPIO 那套不做）。
+     * ★ 指标定义（报告里必须原样写，别混口径）：
+     *   起点 t0 = mmio_wr(IDX_RV_TASK) 之前；
+     *   taken   = 第一次读到 {task,epoch} 对上且 busy|done 的 ACK；
+     *   done    = 第一次读到同一 {task,epoch} 且 done=1 的 ACK。
+     *   ⇒ 这是 **PS 写 1 个字 + 轮询 ACK 的往返**：含 AXI 写/读、软核轮询周期，
+     *     done 那段还含**任务体本身的执行时间**。**不是** PL 内部"任务字锁存、到
+     *     软核取到"的纯延迟（那一段台子/示波器才能单独量）。
+     *   任务取 task 2（k=1）：台子实测体 23,722 拍 ≈ 0.65 ms；RVZ 体 51,020 拍
+     *   （1.4 ms）⇒ 取快的那个，尽量少让"干活时间"盖住投递本身。
+     * N = 200 次；输出 min/avg/max（ns）。host 没有时基（g_time_src != 1）⇒
+     *   src=none、三个数全 0：确定性回包（host 判据只钉"能回、格式对"）。
+     * 不改命令表条数（PLCLK 本来就是 argc=-1）、不改任何既有判据。 */
+    if ((argc >= 2) && (str_eq(argv[1], "RT"))) {
+        const u32 n_rt = 200U;
+        u32 i, spin, ep;
+        u32 ns_t_min = 0xFFFFFFFFUL, ns_t_max = 0U;
+        u32 ns_d_min = 0xFFFFFFFFUL, ns_d_max = 0U;
+        u64 sum_t = 0ULL, sum_d = 0ULL, d_t, d_d;
+        u32 gw0 = 0U, gw1 = 0U, gwd = 0U;  /* 0 = GT 没读（host / 时基不可用） */
+
+        if ((mmio_rd(IDX_FEATVER) != RV_DISPATCH_FEATVER)
+            || ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) == 0U)) {
+            err_reply(ERR_NOT_IMPL,
+                      "not_impl (PLCLK RT needs the resident dispatcher + RV_TASK reachable)");
+            return ERR_NOT_IMPL;
+        }
+        for (i = 0U; i < n_rt; i++) {
+            u32 word, ack = 0U;
+            u32 got_t = 0U, got_d = 0U;
+
+            g_rv_epoch = (g_rv_epoch + 1U) & 0xFFU;
+            if (g_rv_epoch == 0U) { g_rv_epoch = 1U; }
+            ep   = g_rv_epoch;
+            word = RV_TASK_WORD(RV_TASK_DEEPENV, ep, 1U);   /* task 2, k=1 -> n=1024 */
+            gw0 = (g_time_src == 1U) ? (u32)gt_read() : 0U;
+            mmio_wr(IDX_RV_TASK, word);
+            /* 一个轮询循环里同时记 taken 与 done（快任务可能直接看到 done） */
+            for (spin = 0U; spin < PLCLK_RT_SPIN; spin++) {
+                ack = mmio_rd(IDX_RV_ACK);
+                if ((ack & RV_ACK_TASK_MASK) != (RV_TASK_DEEPENV & RV_ACK_TASK_MASK)) {
+                    continue;
+                }
+                if (((ack >> RV_ACK_EPOCH_SHIFT) & RV_ACK_EPOCH_MASK) != ep) { continue; }
+                if ((ack & RV_ACK_ERR) != 0U) { break; }
+                if ((got_t == 0U)
+                    && ((ack & (RV_ACK_BUSY | RV_ACK_DONE)) != 0U)) {
+                    gw1   = (g_time_src == 1U) ? (u32)gt_read() : 0U;
+                    got_t = 1U;
+                }
+                if ((ack & RV_ACK_DONE) != 0U) {
+                    gwd   = (g_time_src == 1U) ? (u32)gt_read() : 0U;
+                    got_d = 1U;
+                    break;
+                }
+            }
+            if (got_d == 0U) {
+                char mbuf[64];
+                char *mp = mbuf;
+
+                mp = fmt_str(mp, "rv_timeout (PLCLK RT iter ");
+                mp = fmt_num(mp, i);
+                mp = fmt_str(mp, " no ACK done)");
+                *mp = '\0';
+                err_reply(ERR_TIMEOUT, mbuf);
+                return ERR_TIMEOUT;
+            }
+            if (got_t == 0U) { gw1 = gwd; }
+            d_t = (u64)(gw1 - gw0);
+            d_d = (u64)(gwd - gw0);
+            /* ns = 计数 × 1000 / 333.33（GT_DIV_US = 333）；u64 不会溢出
+             * （20 ms 的超时窗口只有 6.7e6 计数）。 */
+            {
+                u32 ns_t = (u32)((d_t * 1000ULL) / (u64)GT_DIV_US);
+                u32 ns_d = (u32)((d_d * 1000ULL) / (u64)GT_DIV_US);
+
+                sum_t += (u64)ns_t;
+                sum_d += (u64)ns_d;
+                if (ns_t < ns_t_min) { ns_t_min = ns_t; }
+                if (ns_t > ns_t_max) { ns_t_max = ns_t; }
+                if (ns_d < ns_d_min) { ns_d_min = ns_d; }
+                if (ns_d > ns_d_max) { ns_d_max = ns_d; }
+            }
+            wdt_feed();
+        }
+        uart_puts("# PLCLK RT n=");
+        uart_put_u32(n_rt);
+        uart_puts(" task=2 k=1 taken_min=");
+        uart_put_u32(ns_t_min);
+        uart_puts(" taken_avg=");
+        uart_put_u32((u32)(sum_t / (u64)n_rt));
+        uart_puts(" taken_max=");
+        uart_put_u32(ns_t_max);
+        uart_puts(" done_min=");
+        uart_put_u32(ns_d_min);
+        uart_puts(" done_avg=");
+        uart_put_u32((u32)(sum_d / (u64)n_rt));
+        uart_puts(" done_max=");
+        uart_put_u32(ns_d_max);
+        uart_puts((g_time_src == 1U) ? " src=gt" : " src=none");
         uart_nl();
         return 0;
     }
@@ -9188,12 +9401,8 @@ static int fn_bode(int argc, char **argv)
 
 #define RV_SPIN 200000UL       /* 每 1 次 = 一次 MMIO 读；AXI 上约 30~60 ns */
 
-/* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：FEATX 的请求序号只服务 FEATX 命令，
- *   FEATX 在产品构建里整条裁掉 ⇒ 这个变量一起不编（否则 -Wunused-variable）。
- *   测试构建（-Host）保留。 */
-#ifndef SCOPE_NO_FEATX
-static u32 g_featx_seq;        /* FEATX 请求序号（1..0xFFFF 循环） */
-#endif
+/* ★ v1.13.0（M.3）：FEATX 不再有"IROM 请求序号"了 —— 请求身份就是任务字的
+ *   epoch（旧变量 g_featx_seq 随 IROM 信箱协议一起删除）。 */
 
 /* 轮询 idx 的某些位（返回 0 = 命中，-1 = 超时） */
 static int rv_wait_mask(u32 idx, u32 mask, u32 want)
@@ -9622,96 +9831,97 @@ static int fn_rvload(int argc, char **argv)
 }
 #endif /* SCOPE_NO_RVLOAD */
 
-/* ★ v1.12.0（T5 / SCOPE_NO_FEATX）：FEATX 的 IROM 信箱协议只有 `RVLOAD` 载入的
- *   内置镜像（featver 0x46540001）实现；产品构建 RVLOAD 已 404 ⇒ FEATX 必然
- *   回 501，处理函数与 feat10()/g_featx_seq 一起裁掉（命令 404）。
- *   测试构建（-Host）不带 SCOPE_NO_FEATX（它是缺省跟随 SCOPE_NO_RVLOAD 的）⇒
- *   FEATX 命令与它的判据原样保留。 */
+/* ★ v1.13.0（M.3）：FEATX 走**任务字**（task 3），不再需要 RVLOAD builtin 镜像。
+ * 为什么必须换路（不是"顺手改改"）：
+ *   v1.12.0 把 IROM 收到 2048 字之后，旧 FEATX 的"帧缓冲 word 8192 / 特征块 9232"
+ *   全部落在 IROM 之外 —— PS 写 word 8192 会在 BRAM 地址上回卷到 word 0，把常驻
+ *   分派器镜像当场写成帧数据。也就是说旧路径在 core_v18 上**不是慢，是坏**。
+ * 新协议（RTL 不动，用的都是既有寄存器）：
+ *   1) ARM 照常取一帧，但这一次 frame_grab() **同时** arm 了 rv_zip 的 tap
+ *      （g_featx_tap，见 frame_grab 里的注释）⇒ 软核读到的就是 g_samp[] 那一帧；
+ *   2) 写 idx79 = RV_TASK_WORD(RV_TASK_FEATX, epoch, 0)，等 ACK done；
+ *   3) body 把十项特征推进 rv_zip 结果区（idx28/29/30，len=10），ARM 从
+ *      idx28/29（PS 视图）读回来，与自己的 feat10() **逐项比对**，mismatch
+ *      由 ARM 数 —— 软核只发布、不自证，错一个字就红。
+ * 帧长固定 1024 = rv_zip FRAME_N（tap 冻结的前提），NS != 1024 时明确 501。
+ * 回包格式与旧实现逐字相同（判据 #1/#22 按它取数）：
+ *   # FEATX mismatch=<0..10> items=10
+ *   # FEATX rv=0x........ featver=0x........ plseq=<n>
+ */
 #ifndef SCOPE_NO_FEATX
+#define FEATX_TASK_DONE_MS 100U   /* 台子实测 body < 1 ms；100 ms 只兜"分派器卡住" */
+
 static int fn_featx(int argc, char **argv)
 {
-    u32 n, i, f[RV_ITEM_COUNT], st, seq, v, mism, items, spin;
+    u32 n, i, f[RV_ITEM_COUNT], got[RV_FEATX_ITEMS];
+    u32 st, len, mism = 0U;
     char b[128];
     char *p;
+    int rc;
 
     (void)argc;
     (void)argv;
-    /* 软核不在跑（老位流 / 还没 RVLOAD）：回 500，让 PC 侧明确"这条判据没输入" */
+    /* 软核不在跑（老位流 / 还没 RVLOAD dispatch）：回 500，让 PC 侧明确"没输入" */
     if (mmio_rd(IDX_RV_MAGIC) != RV_MAGIC) {
         err_reply(ERR_HW, "pl_not_ready (rv magic != 0x53434f50)");
         return ERR_HW;
     }
-    /* ★ v1.4.1（A.3）：FEATX 的 IROM 信箱协议**只有内置载入镜像实现**。
-     * 为什么要显式判（v1.4.0 及以前是"撞上去再说"）：
-     *   · 深包络镜像（0x46540002）与常驻分派器（0x46540003）都**不认** 0xF00D0000
-     *     请求字 ⇒ 写完 IROM、放行软核之后，那个回执永远不会来 ⇒ 白等满
-     *     RV_SPIN（200000 次 AXI 读 ≈ 200 ms）再回 503；
-     *   · 更糟的是：这条命令**已经把 IROM 改掉了**（帧缓冲 1024 字 + 十项 + 请求字），
-     *     常驻分派器被这么写一遍就**死了**（镜像的头部/代码区被帧数据覆盖），
-     *     而现场只会看到"FEATX 超时"。
-     *   所以在这里就要说清楚：要么先 `RVLOAD`（内置镜像），要么别用 FEATX。
-     *   诚实优先：明确 501 + 该怎么做，比"超时 503"好一万倍。 */
-    if (mmio_rd(IDX_FEATVER) != RV_FEATVER_LOADED) {
-        err_reply(ERR_NOT_IMPL, "not_impl (FEATX needs RVLOAD builtin image)");
+    /* 只有"常驻分派器 + 邮箱软核可达"才有 task 3；其它镜像明确 501，不装死。
+     * ★ 消息里保留 "builtin image" 字样：设备/测试构建的 host 判据按它识别
+     *   "在错的镜像下必须 501 且一个 IROM 词都不写"（见 scope_v1.c 的 host 自测）。 */
+    if ((mmio_rd(IDX_FEATVER) != RV_DISPATCH_FEATVER)
+        || ((mmio_rd(IDX_RTL_CAPS) & RTL_CAP_RV_TASK_OK) == 0U)) {
+        err_reply(ERR_NOT_IMPL,
+                  "not_impl (FEATX needs the resident dispatcher, not the builtin image)");
+        return ERR_NOT_IMPL;
+    }
+    /* tap 帧固定 1024 点（board/rv_zip.sv FRAME_N）；NS 不是 1024 就说不出口径 */
+    if (g_ns != SCOPE_NS_MAX) {
+        err_reply(ERR_NOT_IMPL, "not_impl (FEATX needs NS 1024: tap frame length)");
         return ERR_NOT_IMPL;
     }
     blk_off();                       /* 一次性命令：退出块模式 */
 
-    /* 1) ARM 自己取一帧（与 MEAS 同一个入口，pst/alm/cnt64 观察照做） */
-    n = frame_grab(g_ns);
-    if (n < g_ns) {
+    /* 1) 取一帧 + **同时** arm tap（frame_grab 里由 g_featx_tap 触发） */
+    g_featx_tap = 1U;
+    n = frame_grab(SCOPE_NS_MAX);
+    g_featx_tap = 0U;
+    if (n < SCOPE_NS_MAX) {
         err_reply(ERR_TIMEOUT, "fifo_timeout");
         return ERR_TIMEOUT;
     }
     /* 2) ARM 自己算十项 */
     feat10(g_samp, n, f);
 
-    /* 3) 停机 → 把"同一帧"和 ARM 的十项写进 IROM */
-    if (rv_hold_enter() != 0) {
-        err_reply(ERR_HW, "hw_fail (IROM hold timeout)");
+    /* 3) 投 task 3 + 等 ACK done（失败路径 rv_task_run 自己 err_reply） */
+    rc = rv_task_run(RV_TASK_FEATX, 0U, FEATX_TASK_DONE_MS);
+    if (rc != 0) { return rc; }
+
+    /* 4) 读软核发布的结果区（PS 视图：写 idx28 = 字地址，读 idx29 = 该字）。
+     *    先判 len/st：没发布 = 503 类的 hw_fail，绝不拿旧结果冒充这一帧。 */
+    st  = mmio_rd(IDX_RV_RES_ST);
+    len = mmio_rd(IDX_RV_RES_LEN) & 0xFFFFU;
+    if (((st & RV_RES_ST_RES_DONE) == 0U) || ((st & RV_RES_ST_RES_ERR) != 0U)
+        || (len != RV_FEATX_ITEMS)) {
+        err_reply(ERR_HW, "hw_fail (FEATX result area not published)");
         return ERR_HW;
     }
-    for (i = 0U; i < n; i++) {
-        rv_irom_word(RV_FRAME_WORD + i, (u32)g_samp[i] & SCOPE_ADC_MASK);
+    for (i = 0U; i < RV_FEATX_ITEMS; i++) {
+        mmio_wr(IDX_RV_RES_ADDR, i);
+        got[i] = mmio_rd(IDX_RV_RES_DATA);
     }
-    rv_irom_word(RV_CFG_WORD, n);
     for (i = 0U; i < RV_ITEM_COUNT; i++) {
-        rv_irom_word(RV_FEAT_ARM + i, f[i]);
+        if (got[i] != f[i]) { mism++; }
     }
-    g_featx_seq = (g_featx_seq % 0xFFFFU) + 1U;
-    seq = g_featx_seq;
-    rv_irom_word(RV_REQ_WORD, 0xF00D0000UL | seq);
-
-    st = mmio_rd(IDX_IROM_W3);
-    if (((st & IROM_ST_DONE) == 0U) || ((st & IROM_ST_ERR) != 0U)) {
-        rv_hold_exit();
-        err_reply(ERR_HW, "hw_fail (FEATX mailbox write not done)");
-        return ERR_HW;
-    }
-    /* 4) 放行：软核读同一帧、自己算十项、逐项比对，回执写 idx21 */
-    rv_hold_exit();
-
-    items = 0U;
-    mism  = 0U;
-    for (spin = 0U; spin < RV_SPIN; spin++) {
-        v = mmio_rd(IDX_RV_RESULT);
-        if ((v & 0xFFFFU) == seq) {
-            mism  = (v >> 16) & 0xFFU;
-            items = (v >> 24) & 0xFFU;
-            break;
-        }
-    }
-    if ((items == 0U) && (spin >= RV_SPIN)) {
-        err_reply(ERR_TIMEOUT, "pl_timeout (no FEATX ack from softcore)");
-        return ERR_TIMEOUT;
-    }
+    /* 应答掉这一帧的结果（与 RVZ 的 rvz_ack 同一笔：清 res_done / tap_ready） */
+    mmio_wr(IDX_RV_RES_LEN, 0U);
 
     /* 5) 两行回包（字段顺序照 SPEC_v2 §2.5，逐字） */
     p = b;
     p = fmt_str(p, "# FEATX mismatch=");
     p = fmt_num(p, mism);
     p = fmt_str(p, " items=");
-    p = fmt_num(p, items);
+    p = fmt_num(p, RV_FEATX_ITEMS);
     *p = '\0';
     uart_puts(b);
     uart_nl();
@@ -11161,7 +11371,27 @@ int main(void)
                   "# PLCLK clk=0x00003c01 act=0 div0=1 div1=60 sel=0"
                   " lvl=0x00000000 rst=0x00000000 arm=0x00000000") != NULL);
     bad += hcheck("PLCLK clkoff warn", strstr(g_out, " warn=clkoff") != NULL);
-    bad += hcheck("PLCLK rc 0", g_last_rc == 0U);
+    /* ★ v1.13.0（M.7）：`PLCLK RT` 子命令的确定性回包也钉在这一条里
+     *   （**不新增判据条数** ⇒ host 总数仍 485）。host 没有时基：src=none、
+     *   min/avg/max 全 0 —— 格式/字段名/顺序必须稳定，板上同一行换成真实 ns。
+     *   先切到 dispatch 镜像 + 假位流"邮箱软核可达"，RT 才有任务可投。 */
+    g_host_rtl_caps = (19U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                    | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+    hsend("RVLOAD dispatch");
+    hsend("PLCLK RT");
+    bad += hcheck("PLCLK rc 0 + RT deterministic line",
+                  (g_last_rc == 0U)
+                  && (strstr(g_out, "# PLCLK RT n=200 task=2 k=1 "
+                                     "taken_min=0 taken_avg=0 taken_max=0 "
+                                     "done_min=0 done_avg=0 done_max=0 src=none") != NULL));
+    g_host_rtl_caps = 0U;
+    /* 把假硬件恢复到"固件从没 RVLOAD 过"的状态 —— 后面 §(10) 的第一条判据
+     * 读的就是 featver=0x46540000（boot 镜像）。RT 里的 200 次 deep 任务会把
+     * 假 DP 口的 done 置起来，这里一并清掉（MEAS 的"DP 口不许被碰"判据要用）。 */
+    g_host_rv_img      = 0U;
+    g_host_irom_loaded = 0U;
+    g_host_dp_done     = 0U;
+    g_mm[IDX_FEATVER]  = RV_FEATVER_BOOT;
 
     g_slcr[FPGA0_CLK_CTRL_OFST >> 2] = 0x01000121UL;   /* act=1 div0=33 div1=1 */
     hsend("PLCLK");
@@ -12430,14 +12660,22 @@ int main(void)
             (void)hfield(" plseq=", &pl1);
             bad += hcheck("STAT plseq grew across the two STATs (#20)", pl1 > pl0);
 
-            /* FEATX：ARM 取一帧 → 写同一帧给软核 → 软核算十项 → mismatch=0 */
+            /* ★ v1.13.0（M.3）：FEATX 现在走**常驻分派器的任务字 3**，
+             * 不再需要 builtin 镜像（旧路径在 IROM=2048 的 core_v18 上会把
+             * word 8192 回卷到 word 0、把分派器写死）。先换成 dispatch 镜像 +
+             * 让假位流报出"邮箱软核可达"（bit4），再做正判据。 */
+            g_host_rtl_caps = (19U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                            | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
+            hsend("RVLOAD dispatch");
+            /* FEATX：ARM 取一帧（同时 arm tap）→ 投 task 3 → 软核发布十项
+             * → ARM 读结果区比对 → mismatch=0 */
             host_fifo_fill(SCOPE_NS_MAX);
             hsend("FEATX");
-            bad += hcheck("FEATX reply line 1 = mismatch=0 items=10",
+            bad += hcheck("FEATX (task 3) reply line 1 = mismatch=0 items=10",
                           strstr(g_out, "# FEATX mismatch=0 items=10") != NULL);
             bad += hcheck("FEATX reply line 2 = rv/featver/plseq",
                           (strstr(g_out, "# FEATX rv=0x53434f50 "
-                                          "featver=0x46540001 plseq=") != NULL));
+                                          "featver=0x46540003 plseq=") != NULL));
             bad += hcheck("FEATX rc=0", g_last_rc == 0U);
             (void)hfield(" mismatch=", &mis);
             (void)hfield(" items=", &it);
@@ -12471,11 +12709,10 @@ int main(void)
             bad += hcheck("FEATX rejects an extra arg (arity 405)",
                           g_last_rc == (u32)ERR_ARITY);
 
-            /* ★★ v1.4.1（A.3）：FEATX 只在**内置载入镜像**下成立 ★★
-             * 深包络镜像 / 常驻分派器都**不认** 0xF00D 请求字。老固件的做法是
-             * "先写 IROM、再等回执" ⇒ 白等 200 ms 回 503，而且那一帧 1024 个字
-             * 已经把镜像改成垃圾（分派器当场死掉）。
-             * 判据两条，缺一不可：① 501（不是 503）；② IROM **一个词都不写**。 */
+            /* ★★ v1.13.0（M.3）：FEATX 只在**常驻分派器 + 邮箱软核可达**下成立 ★★
+             * 深包络镜像没有 task 3 的 body ⇒ 501，且**一个 IROM 词都不写**。
+             * 分派器下则必须真的走通 task 3（正判据），且全程不写 IROM ——
+             * "FEATX 会把分派器冲掉"那条限制到此为止。 */
             {
                 u32 iw0;
 
@@ -12488,13 +12725,15 @@ int main(void)
                 bad += hcheck("A3 the refusal writes no IROM word (deep image intact)",
                               g_host_irom_writes == iw0);
 
-                g_host_rtl_caps = (15U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
+                g_host_rtl_caps = (19U << RTL_CAPS_CORE_SHIFT) | RTL_CAP_TRIGOPEN
                                 | RTL_CAP_RV_TASK | RTL_CAP_CPU_RD_EXT | RTL_CAP_RV_TASK_OK;
                 hsend("RVLOAD dispatch");
                 iw0 = g_host_irom_writes;
+                host_fifo_fill(SCOPE_NS_MAX);
                 hsend("FEATX");
-                bad += hcheck("A3 FEATX under the dispatcher -> 501 not_impl",
-                              (g_last_rc == (u32)ERR_NOT_IMPL));
+                bad += hcheck("A3 FEATX under the dispatcher runs via task 3 (mismatch=0)",
+                              (g_last_rc == 0U)
+                              && (strstr(g_out, "# FEATX mismatch=0 items=10") != NULL));
                 bad += hcheck("A3 the dispatcher is NOT clobbered by FEATX (0 IROM writes)",
                               g_host_irom_writes == iw0);
                 g_host_rtl_caps = 0U;

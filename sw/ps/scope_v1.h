@@ -286,7 +286,8 @@ typedef signed long long   s64;
  *   连 J1 只改 4 个描述字也一样。邮箱把这条路改成"写 1 个字 + 等 ACK"。
  *
  * idx79 `RV_TASK`（PS 写 / 软核读**第二读视图**）：
- *   [15:0]  task id：0x0000 空闲 / 0x0001 RVZ 压缩 / 0x0002 深包络
+ *   [15:0]  task id：0x0000 空闲 / 0x0001 RVZ 压缩 / 0x0002 深包络 /
+ *           **0x0003 FEATX 十项特征（v1.13.0 / M.3）**
  *   [31:16] **epoch**：PS 每次请求自增（写满回绕；0 只给"空闲"用）
  *   ★ 为什么必须有 epoch：常驻分派器只在"任务字**整个 32 位**变了"时才动作。
  *     没有 epoch 的话，连着两次相同 task 的请求，第二次会被当成重复跳过 ⇒
@@ -306,6 +307,12 @@ typedef signed long long   s64;
 #define RV_TASK_IDLE      0x0000U
 #define RV_TASK_RVZ       0x0001U
 #define RV_TASK_DEEPENV   0x0002U
+/* ★ v1.13.0（M.3）：FEATX 走任务字。**不再需要** RVLOAD builtin 镜像；
+ *   body 在常驻分派器里，读 rv_zip 的冻结 tap 帧（idx26/27），把十项特征
+ *   推进结果区（idx28/29/30，len=10），PS 再读回来自己比对。
+ *   task 字 [31:24] 必须为 0（FEATX 没有 k；帧长固定 SCOPE_NS_MAX=1024）。 */
+#define RV_TASK_FEATX     0x0003U
+#define RV_FEATX_ITEMS    10U      /* 结果区里的特征字数（== RV_ITEM_COUNT） */
 
 #define RV_ACK_TASK_MASK  0x0000FFFFU
 #define RV_ACK_EPOCH_SHIFT 16
