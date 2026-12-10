@@ -6,10 +6,19 @@
 #     pwsh -NoProfile -File scripts\release.ps1 -Core core_w5ai
 #     pwsh -NoProfile -File scripts\release.ps1 -Core core_w5ai -DryRun -PrintRow
 #     pwsh -NoProfile -File scripts\release.ps1 -Core core_v1 -Tag v1.0.0
+#     pwsh -NoProfile -File scripts\release.ps1 -Core core_v18 -Tag v1.13.0 `
+#          -PcInstaller dist\EES331-Scope-Setup-1.13.0-x64.exe
 #
 #   -Core is MANDATORY and has NO default on purpose.  A tool that silently
 #   picks a bitstream already burned the wrong core twice in this project, so a
 #   missing -Core is an error (exit 2), never a guess.
+#
+#   -PcInstaller is OPTIONAL: the Windows setup is the SECOND attachment on the
+#   Release page and must NOT go into the main zip (the zip keeps its 11
+#   entries).  When given, it is copied into -OutDir and its sha256/size are
+#   printed next to the zip's.  Build it first with
+#   scripts\build_scope_installer.ps1 (Inno Setup 6.7.x + Windows x64 Python
+#   3.12); its version comes from tools\scope_desktop.py APP_VERSION.
 #
 # What goes into the zip (entry names are ASCII only -- a Chinese file name
 # makes Windows/7-Zip unpack "??????.md" because of the zip UTF-8 flag):
@@ -48,6 +57,7 @@ param(
     [string] $FwElf  = 'sw\build\v1\scope_v1.elf',
     [string] $Tag    = 'v1.0.0',
     [string] $OutDir = 'dist',
+    [string] $PcInstaller,
     [switch] $DryRun,
     [switch] $PrintRow
 )
@@ -167,11 +177,26 @@ if ([string]::IsNullOrWhiteSpace($Core)) {
     Write-Host ''
     Write-Host '  usage: pwsh -NoProfile -File scripts\release.ps1 -Core <bitstream-dir> [-FwElf <elf>]'
     Write-Host '                                            [-Tag v1.0.0] [-OutDir dist] [-DryRun] [-PrintRow]'
+    Write-Host '                                            [-PcInstaller <EES331-Scope-Setup-*.exe>]'
     Write-Host ''
     Write-Host '  e.g.   pwsh -NoProfile -File scripts\release.ps1 -Core core_w5ai'
     exit 2
 }
 if ([string]::IsNullOrWhiteSpace($Tag)) { Fail '-Tag must not be empty.' 2 }
+
+# --- 0.5 optional PC installer (the SECOND Release attachment) ---------------
+# It never enters the main zip: the zip keeps its fixed 11 entries.
+$pc = $null
+$pcItem = $null
+$pcSha = $null
+if (-not [string]::IsNullOrWhiteSpace($PcInstaller)) {
+    $pc = Resolve-Under $root $PcInstaller
+    if (-not (Test-Path -LiteralPath $pc -PathType Leaf)) {
+        Fail ('-PcInstaller not found: ' + (Get-RelPath $pc) + ' (build it with scripts\build_scope_installer.ps1 first)') 2
+    }
+    $pcItem = Get-Item -LiteralPath $pc
+    $pcSha = Get-Sha256Upper $pc
+}
 
 # --- 1. resolve the trio and require all three -------------------------------
 
@@ -245,6 +270,13 @@ Write-Dim  ('{0:N0} bytes  {1:yyyy-MM-dd HH:mm:ss}  sha256={2}' -f $elfItem.Leng
 Write-Info ('ps7   ' + $ps7Rel)
 Write-Dim  ('{0:N0} bytes  sha256={1}  (same core build as the .bit)' -f (Get-Item -LiteralPath $ps7).Length, $ps7Sha)
 
+if ($pc) {
+    Write-Info ('pc    ' + (Get-RelPath $pc) + '  (SECOND Release attachment, NOT in the zip)')
+    Write-Dim  ('{0:N0} bytes  {1:yyyy-MM-dd HH:mm:ss}  sha256={2}' -f $pcItem.Length, $pcItem.LastWriteTime, $pcSha)
+} else {
+    Write-Info 'pc    (none -- pass -PcInstaller <exe> to stage the Windows setup as the second attachment)'
+}
+
 # --- timing + DRC ------------------------------------------------------------
 
 $timing = Read-TimingSummary $tim
@@ -301,10 +333,16 @@ Write-Dim ('{0,-24} {1,12}  {2}' -f 'MANIFEST.txt', '(generated)', 'tag/core/has
 
 if ($DryRun) {
     Write-Info 'dry-run: staging and zip are NOT written.'
+    if ($pc) {
+        $pcDestDry = Join-Path (Resolve-Under $root $OutDir) (Split-Path -Leaf $pc)
+        Write-Info ('would copy pc installer -> ' + (Get-RelPath $pcDestDry) + '  (main zip entries unchanged)')
+    }
     if (-not $PrintRow) { exit 0 }
 }
 
 # --- 5. build the zip (skipped in dry-run) -----------------------------------
+
+$pcOut = $null
 
 if (-not $DryRun) {
 
@@ -426,6 +464,34 @@ if (-not $DryRun) {
             }
         }
         Write-Info ('staging removed ' + (Get-RelPath $stageAbs))
+
+        # ---- optional: stage the PC installer as the SECOND Release attachment ----
+        # It is deliberately not added to $plan: the main zip keeps its 11 entries.
+        if ($pc) {
+            $releaseDir = Resolve-Under $root $OutDir
+            $pcDest = Join-Path $releaseDir (Split-Path -Leaf $pc)
+            if ([System.IO.Path]::GetFullPath($pcDest) -ne [System.IO.Path]::GetFullPath($pc)) {
+                Copy-Item -LiteralPath $pc -Destination $pcDest -Force
+                Write-Info ('pc installer copied -> ' + (Get-RelPath $pcDest))
+            } else {
+                Write-Info ('pc installer already in ' + (Get-RelPath $pcDest))
+            }
+            $pcSidecar = $pc + '.sha256'
+            if (Test-Path -LiteralPath $pcSidecar -PathType Leaf) {
+                $sidecarDest = $pcDest + '.sha256'
+                if ([System.IO.Path]::GetFullPath($sidecarDest) -ne [System.IO.Path]::GetFullPath($pcSidecar)) {
+                    Copy-Item -LiteralPath $pcSidecar -Destination $sidecarDest -Force
+                }
+                $sidecarHash = (((Get-Content -LiteralPath $sidecarDest -TotalCount 1) -split '\s+') | Where-Object { $_ } | Select-Object -First 1)
+                if ($sidecarHash -and ($sidecarHash.ToUpperInvariant() -ne (Get-Sha256Upper $pcDest))) {
+                    throw ('PC installer sha256 sidecar does not match: ' + (Get-RelPath $sidecarDest))
+                }
+                Write-Info ('pc installer sha256 sidecar: ' + (Get-RelPath $sidecarDest))
+            }
+            $pcOut = Get-Item -LiteralPath $pcDest
+            $pcOutSha = Get-Sha256Upper $pcDest
+            Write-Info ('pc installer ' + $pcOut.Name + '  bytes=' + $pcOut.Length + '  sha256=' + $pcOutSha)
+        }
     } catch {
         Fail ('packaging failed: ' + $_.Exception.Message) 1
     }
@@ -448,7 +514,8 @@ $purposeMap = @{
     'core_v15'  = 'v1.4.0–v1.6.0（位流未变）：常驻分派器 + T4 读口扩展 + `RTL_CAPS.bit4`；IROM 固化 145 字 stub'
     'core_v16'  = 'v1.7.0：IROM 固化常驻分派器（1280 字，与 `RVLOAD dispatch` 逐字相同）⇒ 软核上电即跑；`RTL_CAPS` 核心号 16（`0x0000_101B`）'
     'core_v17'  = 'v1.11.0：T3 存储收缩（IROM 16384→8192、DRAM 32768→8192，BRAM 114.5→82.5 = **−32.0 块**；IROM 仍容得下 RVZ staging 4096..4127 与 CRC 表）；`RTL_CAPS` 核心号 16→17（`0x0000_111B`）'
-    'core_v18'  = 'v1.12.0：IROM 8192→2048（设备固件一律不编 W7 RVZ 任务 ⇒ 不再写 IROM staging）+ T5 产品固件裁掉 BODE/FEATX/RVLOAD（404；`AWG`/`DAC` 保留作 D 段激励）；`RTL_CAPS` 核心号 17→18（`0x0000_121B`）—— 当前板上这颗'
+    'core_v18'  = 'v1.12.0：IROM 8192→2048（设备固件一律不编 W7 RVZ 任务 ⇒ 不再写 IROM staging）+ T5 产品固件裁掉 BODE/FEATX/RVLOAD（404；`AWG`/`DAC` 保留作 D 段激励）；`RTL_CAPS` 核心号 17→18（`0x0000_121B`）'
+    'core_v19'  = 'v1.13.0：M.3 —— 常驻分派器加 **task 3（FEATX 十项特征）**，`FEATX` 不再需要内置镜像（改读 rv_zip tap 帧，RTL 只改核心号）；M.7 —— `PLCLK RT` 板上往返延迟实测；PC 端 Windows 安装包；`RTL_CAPS` 核心号 18→19（`0x0000_131B`）—— 当前板上这颗'
 }
 $evidenceMap = @{
     'core_e5'   = '上板记录 §10–§14'
@@ -463,6 +530,7 @@ $evidenceMap = @{
     'core_v16'  = '上板记录 §30'
     'core_v17'  = '上板记录 §34'
     'core_v18'  = '上板记录 §35'
+    'core_v19'  = '上板记录 §36'
 }
 
 if ($PrintRow) {
@@ -503,4 +571,8 @@ if ($PrintRow) {
 if ($DryRun) { exit 0 }
 
 Write-Host ('release: OK  ' + $zipPath + '  sha256=' + $zipSha)
+if ($pcOut) {
+    Write-Host ('release: PC installer (2nd attachment)  ' + $pcOut.FullName +
+                '  bytes=' + $pcOut.Length + '  sha256=' + $pcOutSha)
+}
 exit 0

@@ -3,6 +3,120 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.13.0] - 2026-12-11
+
+**文档收口 + 两件遗留功能（M.3 / M.7）+ PC 端交付 + 维护护栏**：换 `core_v19`（RTL 只改
+`board/rec_mmio.sv` 一行常量 `RTL_CAPS` 核心号 18→19 ⇒ **`0x0000_131B`**，位流内容的变化来自
+**重新生成的 `sim/prog_dispatch.hex`** —— 常驻分派器新增 **task 3（FEATX）**）；
+`FEATX` 从此走任务字、读 `rv_zip` 冻结 tap 帧（**全程 0 次 IROM 写**，不再需要"先 RVLOAD builtin 镜像"）；
+固件新增 **`PLCLK RT`** 子命令，在板上量"写 idx79 → 读到 ACK"的往返延迟；
+PC 端出 **Windows 安装包**（Release 第二附件）并完成真板 GUI 联调；
+维护护栏 M.5/M.6 把 `check_doc_counts` 扩到 **6 个量**、`check_ps1` 扫到 **12 个 `.ps1`**，
+T4c 退役 **18 个**悬空工具。
+**判据一条没动**：离线门禁 **47 项**、host **485 ok**、上板产品门槛 **13** + 段 F **3**（完整 **21**）。
+
+### 变更
+
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核心号 18→19 ⇒ 整字 **`0x0000_131B`**（低 5 位能力位一个没变）。
+  这是本版 RTL **唯一**的改动，一行常量；`sim/tb_rv_task.sv` / `sim/tb_deep_trigopen.sv` 的核心号断言
+  同步（两台实测 **7/7、6/6 PASS**）。
+- **`sim/prog_dispatch.hex` / `sw/ps/rv_dispatch_prog.h` 重新生成**（1280 字，
+  sha256 `4B051FF386B4807CB58334CA263FC10B2D5E458303A60D68BC9E525AB67B10C4`）：
+  分派器新增 **task 3 = FEATX**（`idx79[15:0] = 0x0003`，`k` 必须 0，否则 ACK `err`）。
+  布局：dispatcher **64** + zip **120** + deep **30** + featx **78** = 292 字，全部 < word 1024；
+  CRC 表 1024..1279 不变。`board_top_ps_rec.sv` 的 `IROM_INIT` 指向它 ⇒ 位流内容跟着变
+  （`core_v19` sha256 `E9D50963C658A9332BFFE3858584F2E52431231440B699A4B0E0CC6166EA8C2C`，
+  4,045,691 B，2026-12-11 02:05:58 出位流）。
+- **M.3：`FEATX` 走任务字（task 3）**：PS 先 arm `rv_zip` tap（`idx32`）再投任务；body 读
+  `idx26/27` 的**冻结 tap 帧** → 算十项特征（min/max/sum/zc/zcf/zcl/above/alm/almn/trig）→
+  逐项写 `idx29`、`idx30` 发布 `res_len=10`；PS 读回与 ARM 的 `feat10()` 比对 →
+  `# FEATX mismatch=N items=10`。**为什么改读 rv_zip tap 而不是 IROM 数据窗**：core_v18 起
+  IROM=2048 字，旧 FEATX 帧缓冲在 word 8192，会回卷覆盖 word 0 把分派器镜像写死
+  （v1.4.1「FEATX 冲掉分派器」的换皮）⇒ 现在 **FEATX 全程 0 次 IROM 写**。
+  产品固件仍无 `FEATX`（`404`）；**M.3 只对全量设备/测试构建有意义**。
+  **板上自证**（全量设备固件，mailbox 发 `FEATX`）：`# FEATX mismatch=0 items=10` /
+  `# FEATX rv=0x53434F50 featver=0x46540003 plseq=435756664` ⇒ task 3 真板跑通、十项逐项一致。
+- **M.7：固件新增 `PLCLK RT` 子命令（板上切换延迟实测）**：N=200 次
+  「`epoch++` → 写 `idx79 = RV_TASK_WORD(task 2, epoch, k=1)` → 轮询 `idx80`」，
+  记 taken（`busy|done`）与 done（`done=1`）；时基 = A9 Global Timer 333.33 MHz（1 计数 = 3 ns；
+  PMCCNTR 本固件实测不可用）。输出：
+  `# PLCLK RT n=200 task=2 k=1 taken_min=.. taken_avg=.. taken_max=.. done_min=.. done_avg=.. done_max=.. src=gt`。
+  `PLCLK` 本来 `argc=-1`（只读诊断），**命令表条数不变**（产品 **18**、全量 **21**）。
+  **指标定义（别混口径）**：这是 **PS 写 `idx79` → PS 读到 ACK 的往返**（含 AXI 写/读延迟 +
+  软核分派轮询；done 段另含任务体时间），**不是** PL 内部锁存延迟；台子的 1.02–1.35 µs
+  只是 taken 段（37..42 拍 @36.326 MHz），**不能当板上数**。
+  板上实测（见上板记录 §36.3）：taken **2,432 / 2,445 / 2,462 ns**（min/avg/max，**≈2.43–2.46 µs 往返**）、
+  done ≈ **652,288 / 652,384 / 653,600 ns**（≈0.65 ms，含任务体）——这一行就是 M.7 的"板上数"。
+- **A：PC 端交付**
+  - `tools/scope_desktop.py` 的 `APP_VERSION = "1.13.0"`（发行前与固件 `fw=` 的 major.minor 对齐）；
+    `tools/scope_serial.py` 新增 `--auto-cmd / --auto-cmd-delay`（无人值守发命令）+
+    `--shot`（打印帧数/坏帧/CRC）；`--frames` 标注为 GUI 忽略（headless 专用）。
+  - **Windows 安装包**：`dist\EES331-Scope-Setup-1.13.0-x64.exe`，**38,882,245 B**，
+    sha256 `A22524E08E289F8F30041E04FD7F1EF3B1F4083D2C802651F5BB9631304DC427`
+    （同名 `.sha256` sidecar 已写）。构建链：Inno Setup **6.7.3**（GitHub immutable release，pinned sha）
+    + Python 3.12 venv + PySide6/numpy/pyqtgraph/pyserial/PyInstaller；静默安装 → `--selftest` →
+    `--sim --shot` → 卸载，全链路 exit 0。
+  - `scripts/release.ps1` 新参数 `-PcInstaller`：主 zip 仍 **11 条目**，PC 安装包作为
+    **Release 第二附件**复制到 OutDir 并打 sha256。
+  - **真板 GUI 联调**（跑在 v1.12 全量固件上）：`--auto-cmd STAT --auto-cmd "PROD 1"` →
+    **206 帧、坏帧 0（CRC 0）、fps=20.0、seq=#207、ns=256**，截图
+    `artifacts/demo/gui_mailbox_real.png`。根因：GUI 原来**没有自动发命令入口**
+    （没人点 CAP/PROD ⇒ 板不主动出帧），mailbox 通道本身是通的。
+    真板 GUI（v1.13.0，产品固件）：**77 帧、坏帧 0（CRC 0）、fps=7.0、seq=#333、ns=1024**，
+    截图 `artifacts\demo\gui_mailbox_v1130.png`（见上板记录 §36.4；本版 mailbox 地址组换成
+    `0x9cec/0x9ce8/0x9ce4`，因为 `.bss` 变了）。
+  - 工具自测：`gui_smoke` **108 checks PASS**、`scope_serial --selftest` **39 项 PASS**、
+    真板抓包 headless 导出 CSV/PNG 通过。
+- **B：维护护栏**
+  - **T4c**：删 **18 文件 / 61,131 B**（ILA 抓取 11 + A9 调试 3 + 烧 PL/探链 2 + `fat32_verify` 1 +
+    `check_inst_ports` 1），新增 `tools/README_手工工具.md` 登记 KEEP/LABEL（含 `teach/` 说明：
+    `README.md`/`SPEC.md` 仍引用，暂不删）。
+  - **M.5**：`tools/check_doc_counts.py` 从 3 量扩到 **6 量**（门禁 47 / host 485 / 上板 21 /
+    **TB 17 套** / **命令 产品 18、全量 21**），真值运行时从 `scripts/offline_gate.ps1` 与
+    `sw/ps/scope_v1.c` 的 `CMDS[]` 现算、不写死；selftest **7/7 PASS**。
+  - **M.6**：`tools/check_ps1.py` 改为扫**所有 git 跟踪的 `.ps1`**（9 → **12**，新增
+    `sim/run_mem.ps1`、`sim/run_msim.ps1`、`sw/build_ps_app.ps1`），修复 `sim/run_mem.ps1`
+    缺 UTF-8 BOM；check_ps1 **PASS（12 个）**。
+  - 门禁仍 **47 项**（M.5/M.6 扩的是既有项内部，不加项）。
+
+### 三个固件身份（别混）
+
+| 身份 | 构建命令 | ELF sha256 | 大小 / 段 | 命令表 | 用途 |
+|---|---|---|---|---|---|
+| **产品固件** `fw=1.13.0 bit=core_v19 xdc=v1` | `build_fw.ps1 -ProdMin -FwVer 1.13.0 -BitTag core_v19` | `BAADA0DF2D7BFB3986C6A875FAC80CBFF9100877D6D49F6ACA7F08E552D997EF` | **189,792 B**；`text 40,164 / data 72 / bss 29,392`（总 69,628） | **18 条**（`RVLOAD`/`BODE`/`FEATX` → 404；`AWG`/`DAC` 保留） | 上板产品门槛 13 + 段 F 3、发版交付 |
+| **全量设备固件** | `build_fw.ps1 -FwVer 1.13.0 -BitTag core_v19`（**不带** `-ProdMin`） | `8B05DB0EEA84E16837D8103153472E9C9FF018F6601C1A8253D70709EDD4150E` | **220,744 B**；`text 53,740 / data 72 / bss 40,392` | 21 条 | **只用于板级冻结区回归（B/C/E 段）、完整 21 条整跑、以及 `FEATX`（task 3）**；仍有 `RVLOAD`，但 IROM 只有 2048 字（>2048 字的装载会回卷）——**不要当真装载通道用** |
+| **测试固件** | `build_fw.ps1 -Host` | `97099F90590AE8AE3931942E32E394D35859881EFBA5AA19ACD9442DB3A69454` | **359,424 B**（`sw\build\v1\scope_host_test.exe`） | 21 条全量 | host 自测 **485 ok / 0 fail**（逐位保留；`-Host` 与 `-ProdMin`/`-NoRvz` 互斥） |
+
+对照 v1.12.0 产品固件（185,428 B，sha `5791F6D2…7C97CD`）：本版产品 ELF **+4,364 B**
+（M.7 的 `PLCLK RT` + FEATX 固件改动）。**身份只认 sha256**；大小/text/bss 换版本必须重新读。
+
+### 验证
+
+- 位流 `core_v19`：4,045,691 B，sha256 `E9D50963…66EA8C2C`；WNS **0.983** / WHS **0.026**
+  （真实 **1.283 / 0.126**，R1 UU 0.300/0.100 已扣）、TNS/THS **0**；
+  DRC **62 条全 Warning / 0 Error**；LUT **38,264** / FF **30,462** / BRAM **76.5**
+  （RAMB36 76 + RAMB18 1）/ DSP **15**；Vivado 2025.2、`-jobs 1`、`-srcset core -stage bit`
+- 相对 `core_v18`：BRAM **不变（76.5）**、LUT 38,290→38,264（−26）、FF/DSP 不变；
+  WNS 2.461→**0.983** 是**布局布线波动**，既不是退化也不是优化成果（两颗都过门）
+- `sim/gen_rv_dispatch.py --selftest` **PASS**（task 3 判据含"k≠0 ⇒ ACK err"）；
+  `tb_rv_dispatch_prog` **75 → 81 pass**（+6 条 task 3 判据，LAT 原文
+  `# LAT ack: n=6 min=31 mean=43 max=57 (cycles) @ 36.326 MHz => 0.85/1.18/1.57 us`）；
+  `tb_rv_prog` **19**、`tb_rv_task` **7**、`tb_deep_trigopen` **6** 不变
+- 测试固件（`-Host`）：**485 ok / 0 fail**；离线门禁 **47 项**（17 套 TB + 30 项 python/其它，
+  M.4 并行后墙钟 ≈8–10 min）
+- 上板（`core_v19` + `fw=1.13.0`）：产品门槛 **13/13**、段 F **3/3**、完整 **21/21** 与 trig 值
+  见上板记录 §36.2（lead 上板后补）
+- CI：v1.12.0 提交上已全绿（Actions run 48597050889）；**v1.13.0 以 push 后 Actions 为准**
+
+### 未做 / 决策
+
+- **"更长窗口"仍不做**（用户已拍板）：131,072 点维持不变，2^18 差 6.5 块 BRAM36，两条真路都不做。
+- **`FEATX` 不产品化**：产品固件仍 `404 no_such_cmd`；M.3 只服务全量设备/测试构建。
+- **PC 安装包未代码签名、无自动更新**：下一轮评估（签名 / 自动更新 / 卸载残留）。
+- **`teach/` 目录取舍未定**：`README.md`/`SPEC.md` 仍引用，本轮只登记不删。
+- M.7 板上数字与 GUI 真板 v1.13.0 截图由 lead 上板后补（§36.3 / §36.4 占位）。
+- T4c 之后的"剩余独立工具"没有新批次；仓库清理到此为止（下一轮按需）。
+
 ## [v1.12.0] - 2026-12-11
 
 **把 v1.11.0 铺的地基花掉，并第一次"裁产品固件"**：`IROM_WORDS` 8192→**2048**

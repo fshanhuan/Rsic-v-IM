@@ -146,13 +146,13 @@ if (-not $FwVer)  { $FwVer  = [string]$env:FW_VER }
 if (-not $FwVer)  { $FwVer  = Get-GitTagVersion }
 if (-not $FwVer)  { $FwVer  = '1.0.0' }
 if (-not $BitTag) { $BitTag = [string]$env:BIT_TAG }
-# ★ v1.12.0：缺省位流标签 = **当前发行态**（`core_v18` —— IROM 2048 那颗：
-#   IROM 8192→2048、DRAM 8192 不变、`RTL_CAPS` 核心号 18；产品/设备构建一律不编
-#   W7 RVZ 任务路径，所以产品不再写 IROM staging（交接坑 #11））。
+# ★ v1.13.0：缺省位流标签 = **当前发行态**（`core_v19` —— M.3 那颗：
+#   `sim/prog_dispatch.hex` 加 task 3（FEATX 走常驻分派器，不再需要内置镜像）；
+#   `RTL_CAPS` 核心号 19；IROM 2048 与"设备构建不编 W7 RVZ"沿用 core_v18）。
 #   以前缺省是 `core_w5ai`：不带 -BitTag 编出来的固件会印 `bit=core_w5ai`，
 #   与板上那颗对不上 —— 而 `fw=/bit=` 这串正是"三件套同源"的自证（见 docs/位流与构建清单 §4）。
-#   要编历史固件仍可显式 `-BitTag core_v17`（或设 `$env:BIT_TAG`）。
-if (-not $BitTag) { $BitTag = 'core_v18' }
+#   要编历史固件仍可显式 `-BitTag core_v18`（或设 `$env:BIT_TAG`）。
+if (-not $BitTag) { $BitTag = 'core_v19' }
 if (-not $XdcVer) { $XdcVer = [string]$env:XDC_VER }
 if (-not $XdcVer) { $XdcVer = 'v1' }
 
