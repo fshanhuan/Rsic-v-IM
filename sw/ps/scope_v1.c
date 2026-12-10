@@ -4039,9 +4039,11 @@ enum {
     RVZ_ST_SKIP
 };
 
+#ifndef SCOPE_NO_RVZ   /* v1.9.0 T2: 产品构建没有 STAT rvz= 字段，这个表也不需要 */
 static const char *const rvz_names[] = {
     "none", "ok", "badcrc", "badcmp", "badlen", "skip"
 };
+#endif /* SCOPE_NO_RVZ */
 
 static u8  g_rvz_state = (u8)RVZ_ST_NONE;   /* 1 B  最近一帧的 W7 结论 */
 static u32 g_rvz_words_n;                   /* 4 B  最近一帧的 len（字数） */
@@ -5668,6 +5670,7 @@ static int fn_stat(int argc, char **argv)
      *         bit3 drop [15:8] pub_cnt [31:16] tap_seq）—— 判"软核没压"要它
      * 无 W7 时固定 none/0/00000000/0/00000000 —— PC 侧按名字取，缺字段比错值更难查。 */
 #if SCOPE_RVZIP_EN
+#ifndef SCOPE_NO_RVZ   /* v1.9.0 T2: 产品构建不再报 rvz* 五个字段 */
     p = fmt_str(p, " rvz=");
     p = fmt_str(p, rvz_names[(g_rvz_state < (u8)ARRAY_LEN(rvz_names))
                              ? g_rvz_state : (u8)RVZ_ST_NONE]);
@@ -5675,6 +5678,7 @@ static int fn_stat(int argc, char **argv)
     p = fmt_str(p, " rvzc="); p = fmt_hex8(p, g_rvz_crc);
     p = fmt_str(p, " rvzf="); p = fmt_num(p, g_rvz_frac1000);
     p = fmt_str(p, " rvzs="); p = fmt_hex8(p, g_rvz_st);
+#endif
 #else
     p = fmt_str(p, " rvz=none rvzn=0 rvzc=00000000 rvzf=0 rvzs=00000000");
 #endif
@@ -5884,8 +5888,20 @@ static int fn_env(int argc, char **argv)
     vmax = (is_fmt != 0) ? (u32)SCOPE_FMT_MAX : 1U;
     if ((argc < 2) || (parse_u32(argv[1], &v) != 0) || (v > vmax)) {
         err_reply(ERR_BAD_ARG, is_fmt ? "bad_arg (FMT 0..6)" : "bad_arg (ENV 0|1)");
+
         return ERR_BAD_ARG;
     }
+
+#ifdef SCOPE_NO_RVZ
+    /* ★ v1.9.0（T2）：**产品构建**只保留包络（`FMT 6`）。`FMT 3`（RVZ）
+     *   从产品表面撤掉。测试构建不定义这个宏 ⇒ 485 条判据原样保留。
+     *   拒绝而不是静默回落：回落成 FMT 2 会让上位机以为压缩生效了。 */
+    if ((is_fmt != 0) && (v == 3U)) {
+        err_reply(ERR_NOT_IMPL,
+                  "not_impl (FMT 3 RVZ removed from product build since v1.9.0; use FMT 6 envelope)");
+        return ERR_NOT_IMPL;
+    }
+#endif
 
     if (is_fmt != 0) {
         g_fmt     = v;                 /* 请求档（0=CSV 1=LE16 2=12bit 3=RVZ 4=DEEP 5=ETS 6=DEEPENV） */

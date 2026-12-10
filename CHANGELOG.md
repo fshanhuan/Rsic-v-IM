@@ -3,6 +3,54 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.9.0] - 2026-12-10
+
+**T2 落地：产品固件只保留包络 —— 用编译开关，而不是删代码。**
+`-DSCOPE_NO_RVZ`（`build_fw.ps1 -NoRvz`）下：
+`FMT 3`（RVZ）一律 **501 not_impl**、`STAT` 不再报 `rvz*` 五个字段。
+**测试固件不带这个宏 ⇒ 485 条判据一条不动**，RVZ 作为"历史编解码库"的回归继续存在。
+
+### 为什么用开关而不是删代码
+
+前两次尝试的实测结论（都回滚了，主分支保持绿）：
+
+1. 删"命令表 + `STAT` 五行 + `fn_rvload`(203 行)"：固件能编过，但**宿主判据跑到 277 条中止**；
+2. 再把三个 unused 辅助函数删掉：**链接失败**（`rvz_feat_forget` 被宿主模型 `host_zip_image_on` 引用）；
+3. 想把 RVZ 测试段整体 `#if 0`：**C1075 大括号不匹配**——RVZ 测试与包络测试**共用一个作用域**。
+
+⇒ 真删需要先拆作用域、再退约 100 条判据，属重构；开关能达到同样的产品效果，且**回归网零损失**。
+
+### 变更
+
+- **`sw/ps/scope_v1.c`**：三处 `#ifdef SCOPE_NO_RVZ` —— `fn_env` 里 `FMT 3` → 501、
+  `fn_stat` 的 `rvz*` 五行、`rvz_names` 表。
+- **`scripts/build_fw.ps1`** 新增 `-NoRvz`（定义 `SCOPE_NO_RVZ`）；**与 `-Host` 互斥**（测试构建必须保留 RVZ 判据）。
+- **`scripts/board_regress.ps1`**：G 段删掉 `FMT 3` 步骤与 G.5–G.7 三条（产品固件里它已不存在），
+  G 段剩 **G.1–G.4**；完整跑法 **25 → 22 条**，产品门槛**仍是 14 条**。
+- 文档：`冻结_RVZ_v1.8.0.md` 补"T2 已用开关落地"、协议/结项/README/发版检查单/产品报告同步。
+
+### 现场证据（`fw=1.9.0 bit=core_v16`，产品构建）
+
+```text
+# VER fw=1.9.0 bit=core_v16 xdc=v1
+[FMT 3]
+# ERR 501 not_impl (FMT 3 RVZ removed from product build since v1.9.0; use FMT 6 envelope)
+[FMT 2]
+# OK FMT 2
+# STAT … fmt=2 … featver=0x46540003 denv=dispatch/0     ← 没有 rvz= 字段
+```
+
+### 验证
+
+- 产品固件：编过、零告警；**上板产品门槛 14/14**、段 F **3/3**
+- 测试固件（`-Host`，不带宏）：**485 ok / 0 fail**
+- 离线门禁：**47 项 PASS**（RVZ 的 RTL 台子照跑；改的是产品固件表面，RTL 一行没动）
+
+### 未做
+
+- **RVZ 的代码/RTL/判据仍完整保留**（开关化）：要彻底删除仍是一次独立重构（拆作用域 + 退判据）。
+- `RVLOAD` 保留在命令表里（21 条）：它是装载/调试通道，不属于 RVZ 功能。
+
 ## [v1.8.0] - 2026-12-10
 
 **范围再收窄：RVZ 压缩冻结，产品只保留包络。** 压缩与包络二选一时：**包络留、压缩走**。

@@ -83,7 +83,13 @@ param(
 
     # Build twice with identical inputs and compare the ELF sha256. Prints
     # reproducible=yes|no; never fails the build on a mismatch.
-    [switch] $Twice
+    [switch] $Twice,
+
+    # ★ v1.9.0（T2）：产品固件只保留包络 —— 定义 SCOPE_NO_RVZ 后：
+    #   `FMT 3`（RVZ）一律 501、`STAT` 不再报 rvz* 五个字段。命令表仍是 21 条
+    #   （`RVLOAD` 保留：它是装载/调试通道，不属于 RVZ 功能）。
+    #   测试构建（-Host）不要带这个开关：485 条判据必须原样保留。
+    [switch] $NoRvz
 )
 
 $ErrorActionPreference = 'Continue'
@@ -142,6 +148,17 @@ $verDefs = @(
     ('-DSCOPE_BIT_TAG=\"' + $BitTag + '\"'),
     ('-DSCOPE_XDC_VER=\"' + $XdcVer + '\"')
 )
+
+# ★ v1.9.0（T2）：产品构建只保留包络 —— 加 -NoRvz 时定义 SCOPE_NO_RVZ。
+#   只有设备侧编译带它；`-Host` 的测试构建**绝不能**带（485 条判据要原样保留）。
+if ($NoRvz) {
+    if ($WithHostTest) {
+        Write-Output '[build_fw] error: -NoRvz 与 -Host 互斥（测试构建必须保留 RVZ 判据）'
+        exit 2
+    }
+    $verDefs += '-DSCOPE_NO_RVZ'
+    Write-Output '[build_fw] rvz: OFF (SCOPE_NO_RVZ — product build keeps envelope only; FMT 3 -> 501)'
+}
 
 $defaultArmGcc = 'D:\tools\arm-none-eabi\bin\arm-none-eabi-gcc.exe'
 $armGcc = $env:ARM_GCC

@@ -28,7 +28,7 @@
     缺省是**当前发行态**（v1.4.1 = `core_v15`）。
 
 .PARAMETER Only
-    A / B / C / D / E / F / G 里只跑一个（调试时用）；**只有 F 是 opt-in**（G 参与默认 24 条）。
+    A / B / C / D / E / F / G 里只跑一个（调试时用）；**只有 F 是 opt-in**（G 参与默认 21 条）。
 
     ★ **发版前必须跑一次 `-Only F`**（v1.4.2 起写进流程）：F 段是唯一验"整环 131072 点
     真触发"的判据，约 2.5 min 纯 UART，代价小到没理由漏。v1.4.1 就漏跑过一次
@@ -38,12 +38,12 @@
     某一步失败后继续跑后面的（默认失败即停）。
 
 .PARAMETER SkipFrozen
-    **v1.6.0 起的产品门槛**：跳过依赖 DAC 的 B / C / E 三段（B 与 E 要 PL 扫频器驱动 DAC，
-    C 要 AWG 自产信号给 ETS 做自证），**以及 v1.8.0 起 RVZ 的 G.5–G.7 三条**（RVZ 与包络二选一
-    时产品只保留包络）。
-    跳过**不是删除**：`-Only B/C/E` 与不带 `-SkipFrozen` 的完整跑法都能整跑，代码、RTL、判据全留在
-    "冻结区"（见 `docs/冻结_DAC_v1.6.0.md` 与 `docs/冻结_RVZ_v1.8.0.md`）。
-    产品门槛因此 = A5 + D5 + G4（G.1–G.4）= **14 条**（段 F 仍单独 `-Only F` 跑 3 条；完整跑法 25 条）。
+    **v1.6.0 起的产品门槛**：跳过 B / C / E 三段 —— 三者都依赖 DAC
+    （B 与 E 要 PL 扫频器驱动 DAC，C 要 AWG 自产信号给 ETS 做自证）。
+    跳过**不是删除**：`-Only B` / `-Only C` / `-Only E` 仍可整跑，代码、RTL、判据全留在"冻结区"
+    （见 `docs/冻结_DAC_v1.6.0.md`）。
+    产品门槛因此 = A5 + D5 + G4 = **14 条**（段 F 仍单独 `-Only F` 跑 3 条；不带 -SkipFrozen 的完整跑法 22 条）。
+    ★ v1.9.0（T2）：RVZ 的 G.5–G.7 已从全部跑法里**删除**（产品固件里 `FMT 3` 回 501），不再是冻结而是不存在。
 
 .EXAMPLE
     powershell -NoProfile -File scripts\board_regress.ps1
@@ -549,7 +549,7 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
         $c = Invoke-Capture -Tag 'rv-dispatch' -CapSec 70 `
             -Cmds ('AWG 200 200 128 tri,RVLOAD dispatch,PRE 2,STAT,' +
                    'FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,FMT 4,CAP,FMT 6,CAP,STAT,' +
-                   'STAT,FMT 3,CAP,STAT')
+                   'STAT')
         $text = Get-CapText $c.Txt
 
         $rvl = Get-ReplyLine $text 'RVLOAD\s'
@@ -589,51 +589,6 @@ if (($Only -eq '' -or $Only -eq 'G') -and -not $stop) {
             Fail 'G.4 切换后结果' (($vio | Select-Object -Last 3) -join ' | ')
         }
 
-        if (-not $frozenSkip) {
-            # ★ v1.4.1（B.1/B2）：整轮功能切换之后，最后再来一条 `FMT 3` + `CAP` ——
-            #   RVZ 也必须走**任务字**（task 1），不再靠"软核自己轮询 idx32"。
-            #   两条判据各管一半：
-            #     G.5 `STAT rvz=ok`：软核发布的流解出来与同一帧 ARM 样本**逐点相等**
-            #         （固件 rvz_fetch 的判据；失败会是 badcmp/skip，绝不含糊）；
-            #     G.6 独立解码：串口上那帧 payload 用 protocol.py 自己的解码器也能解成
-            #         1024 点 12 位码（两份独立实现互证 —— 只信固件的 rvz=ok 是自证）。
-            $stat3 = [regex]::Matches($text, '#\s?STAT[^\r\n]*')
-            $lastStat = if ($stat3.Count -gt 0) { $stat3[$stat3.Count - 1].Value } else { '' }
-            if ($lastStat -match '\brvz=ok\b') {
-                Pass 'G.5 分派器下 FMT 3 的 RVZ 走任务字（STAT rvz=ok）'
-            } else {
-                Fail 'G.5 分派器下 rvz=ok' ("最后一条 STAT: " + $lastStat)
-            }
-            $vrvz = & $py 'tools\verify_rvz.py' $c.Bin 2>&1
-            if ($LASTEXITCODE -eq 0 -and ($vrvz -join "`n") -match 'RESULT: PASS') {
-                Pass 'G.6 抓包里那帧 FMT 3 独立解码成 1024 点（protocol.py）' 'verify_rvz'
-            } else {
-                Fail 'G.6 FMT 3 独立解码' (($vrvz | Select-Object -Last 3) -join ' | ')
-            }
-
-            # ★ v1.4.2（J.2）：G.6 再进一步 —— 拿**软核自己发布的** rvzn/rvzc 去硬判线上 payload。
-            #   `frame_bin_rvz()` 是把结果区 `g_rvz_words[0..4*len)` 逐字节原样发出去的，
-            #   所以"线上 payload 的字节数/crc32"必须与 idx30/idx31 发布的值**完全一致**。
-            #   这一条把三方钉死：结果区快照（软核发布） == 线上字节流 == 协议解码器。
-            $mL = [regex]::Match($lastStat, 'rvzn=(\d+)')
-            $mC = [regex]::Match($lastStat, 'rvzc=([0-9a-fA-F]{8})')
-            if ($mL.Success -and $mC.Success) {
-                $vpay = & $py 'tools\verify_rvz.py' $c.Bin `
-                    --expect-len $mL.Groups[1].Value `
-                    --expect-crc ('0x' + $mC.Groups[1].Value) 2>&1
-                if ($LASTEXITCODE -eq 0 -and ($vpay -join "`n") -match 'RESULT: PASS') {
-                    Pass 'G.7 线上 payload == 结果区快照（payload 字节数与 crc32 对上 rvzn/rvzc）' `
-                        ('rvzn=' + $mL.Groups[1].Value + ' rvzc=' + $mC.Groups[1].Value)
-                } else {
-                    Fail 'G.7 payload 对账' (($vpay | Select-Object -Last 3) -join ' | ')
-                }
-            } else {
-                Fail 'G.7 payload 对账' ('最后一条 STAT 里没有 rvzn=/rvzc=: ' + $lastStat)
-            }
-        } else {
-            Say '[FREEZE] G.5-G.7（RVZ 三条）跳过：RVZ 已与 DAC 一起冻结（产品只保留包络）。' 'DarkGray'
-            Say '[FREEZE] 要整跑：不带 -SkipFrozen 就跑完整 25 条。' 'DarkGray'
-        }
     } catch {
         Fail 'G 常驻分派器' $_.Exception.Message
         if (-not $KeepGoing) { $stop = $true }
