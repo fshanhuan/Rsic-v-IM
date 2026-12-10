@@ -399,7 +399,7 @@ module rec_mmio (
      *   bit2 = IROM 在 HOLD 释放瞬间的读数据已确定化（R14）          —— **未做，恒 0**
      *   bit3 = 软核读口扩展（idx≥64 只读白名单）支持                 —— core_v13 T4
      *   bit[7:4] = 0（保留）
-     *   bit[15:8] = core 序号 = 17（core_v17 = 存储收缩；core_v16 是 16、core_v15 是 15）
+     *   bit[15:8] = core 序号 = 18（core_v18 = IROM 2048；core_v17 是 17、core_v16 是 16）
      *   bit[31:16] = 0（保留；将来若扩就往上加，0x4654_xxxx 留给 RV 发布寄存器）
      *   ★ 各提交的实测值：T1 = 0x0000_0D01、T2 = 0x0000_0D03、T4 = 0x0000_0D0B、
      *     **core_v14 = 0x0000_0E0B**（T4 的读口扩展 + core 号升到 14）、
@@ -415,7 +415,7 @@ module rec_mmio (
  *   字段必须是 **5 位**；写成 `4'b1_1011` 会被截断成 `1011`，bit4 **静默消失**
  *   （iverilog 只给一句 `extra digits ... truncated to 4 bits` 的警告，
  *   读回 0x0F0B 而不是 0x0F1B —— `tb_rv_task` 就是这么抓到的）。 */
-localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd17, 3'h0, 5'b1_1011};  // = 0x0000_111B（core_v17）
+localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd18, 3'h0, 5'b1_1011};  // = 0x0000_121B（core_v18）
 
     /* ------------------------------ S2：DAC / XADC ------------------------------
      * ★ 读 ADC_DATA 只是"窥视队头"，不会弹出 —— 和其它只读寄存器一致。
