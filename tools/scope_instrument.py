@@ -343,6 +343,19 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 box.setCurrentIndex(index)
             return box
 
+
+        def set_amplitude_label(self, plot, unit):
+            # ★ 用 pyqtgraph 的 units 参数而不是把单位写进文本：V 档它会自动选 SI 前缀
+            #   （0.2…0.8 V 显示成 200…800 mV，标签写「幅度 (mV)」），而不是
+            #   「幅度 (V)(x0.001)」这种要用户自己换算的写法。LSB 档关掉自动前缀，
+            #   免得出「4.1 kLSB」。
+            if unit == "V":
+                plot.setLabel("left", "幅度", units="V")
+                plot.getAxis("left").enableAutoSIPrefix(True)
+            else:
+                plot.setLabel("left", "幅度 (LSB)")
+                plot.getAxis("left").enableAutoSIPrefix(False)
+
         def plot(self, name, ylabel="幅度 (LSB)", xlabel="时间 (s)"):
             plot = pg.PlotWidget(background="#0b1420")
             plot.setObjectName(name)
@@ -575,8 +588,17 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
 
         def record_hint(self):
             if self.record is not None:
+                # 记录已经画出来了：参数改动只对下一次采集生效 —— 说清楚，
+                # 否则用户会以为"改了边沿/电平，图上怎么没变"。
+                self.record_info.setToolTip("修改记录参数后，点「单次触发」或「立即记录」重新采集才会生效。")
+                changed = (self.depth.currentData() != len(self.record.samples)
+                           or self.record_edge.currentData() != self.record.settings.get("edge")
+                           or self.record_level.value() != self.record.settings.get("level_code"))
+                if changed:
+                    self.notice.setText("记录参数已修改 · 重新采集后生效")
                 return
             depth = self.depth.currentData()
+            self.record_info.setToolTip("")
             self.record_info.setText(f"单次触发保留 {depth - RECORD_FRAME:,} 个触发前样点和 1,024 个触发后样点。")
 
         def toggle_diagnostics(self):
@@ -995,7 +1017,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             frame, fs = self.frame, self.frame_fs
             values = frame["values"]
             gain, zero, unit = self.active_units(frame["ch"])
-            self.wave.setLabel("left", f"幅度 ({unit})")
+            self.set_amplitude_label(self.wave, unit)
             for index in range(1, self.amplitude.count()):
                 division = self.amplitude.itemData(index)
                 text = f"{division * gain:.4g} {unit}/格"
@@ -1085,7 +1107,7 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
                 return
             freqs, amps = scope.fft_spectrum(self.frame["values"], self.frame_fs)
             gain, _, unit = self.active_units(self.frame["ch"])
-            self.spectrum.setLabel("left", f"幅度 ({unit})")
+            self.set_amplitude_label(self.spectrum, unit)
             peak, _ = scope.fft_peak(freqs, amps)
             self.spectrum.setTitle("上位机 FFT · 主峰 " + scope.fmt_si(peak))
             self.fft_curve.setData(freqs, amps * gain)
@@ -1264,8 +1286,8 @@ def run_instrument(args, pg, QtCore, QtGui, QtWidgets):
             x = (np.arange(len(record.samples)) - origin) / fs
             gain, zero, unit = self.active_units(record.channel)
             y = np.asarray(record.samples) * gain + zero
-            self.detail.setLabel("left", f"幅度 ({unit})")
-            self.overview.setLabel("left", f"幅度 ({unit})")
+            self.set_amplitude_label(self.detail, unit)
+            self.set_amplitude_label(self.overview, unit)
             self.detail_curve.setData(x, y)
             new_record = getattr(self, "displayed_record", None) is not record
             self.displayed_record = record

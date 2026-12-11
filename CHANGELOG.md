@@ -3,6 +3,64 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.14.1] - 2026-12-12
+
+**PC 上位机补丁：修掉「FPGA 未配置时自动下载」在 Windows 上的假失败，补 `run_tcl` 自测。**
+位流 `core_v20`、三个固件 ELF、门禁/上板判据**全部与 v1.14.0 相同**（sha 不变），所以本版
+**没有重跑上板门槛**；只改 PC 侧 `tools/` 与版本号。离线门禁 **47 PASS**、host **485 ok**、
+`test_scope_instrument.py` **6/6 PASS**。
+
+### 修复
+
+- **`tools/scope_board_boot.py` `run_tcl()`（坑 #27）**：原来用
+  `TemporaryDirectory(...)` + `cwd=临时目录` + `stdout=PIPE` 跑 `vivado`/`xsdb`。
+  - `hw_server` 被 vivado/xsdb 拉起后**长期存活并继承 cwd** ⇒ 临时目录删不掉，
+    `TemporaryDirectory` 退出抛 `PermissionError [WinError 32]`。**实测 DONE 探针已经跑完，
+    却因为清理失败把整条检查变成"无法确认板卡状态"** —— 也就是 v1.14.0 安装包里
+    「FPGA 未配置时自动下载」会假失败。
+  - `hw_server` 还继承 `stdout` 管道 ⇒ 超时后 `subprocess.run` 再 `communicate()` 等不到 EOF
+    （与 v1.14.0 坑 #25 同一类）。
+  - 现在：`tempfile.mkdtemp()` + `shutil.rmtree(ignore_errors=True)`、`stdout/stderr` 写临时文件、
+    `Popen` + `wait(timeout)`（超时 `kill()` 后立即抛错，不再阻塞）。
+- **`tools/scope_instrument.py` `record_hint()`**：深记录页已有记录时再改「记录深度 / 触发边沿 /
+  触发电平」，现在给 `记录参数已修改 · 重新采集后生效` 的提示 + tooltip（记录图不会即时变，
+  以前没有反馈）。纯 UI 文案，不影响判据。
+- **`tools/scope_instrument.py` 纵轴单位**：电压校准打开后，原来标签是
+  `幅度 (V)(x0.001)`（把单位写进文本 + pyqtgraph 自动 SI 前缀，用户要自己换算）。
+  改成用 pyqtgraph 的 `setLabel(..., units="V")`：0.2…0.8 V 显示为 **`幅度 (mV)` + 200…800**，
+  LSB 档关掉自动前缀（否则会出现 `4.1 kLSB`）。波形/频谱/深记录/全览四个纵轴统一。
+
+### 新增自测
+
+- `tools/test_scope_instrument.py`：新增 `test_run_tcl_captures_output_and_times_out`
+  （正常捕获输出 / 超时快速返回 / `EES331_ERROR=` 行提取）⇒ **6/6 PASS**。
+- 本轮另做了**不进 gate** 的上位机无头驱动（脚本在 `artifacts/gui_check/`）：
+  demo 模式 **19 项**（游标/FFT/显示同步/校准/保存波形/深记录/选区/保存记录/立即记录）、
+  抓包回放 **4 项**、保存包回放 **2 项**、**真板端到端 6 项**（数据源对话框 → 自检/下载 →
+  「● 板卡在线 1.14.0 / core_v20」→ 连续采集 8 帧，采样率 116.53 kSa/s）。
+
+### 真实板上验证（v1.14.1 的修复本身）
+
+| 检查 | 结果 |
+|---|---|
+| 冷启动 `pl_configured(xsdb)`（先杀掉 hw_server，3121 无人监听） | **True**，31 s |
+| `download_release(xsdb, <发布目录>)`（真实 `rst -system → fpga → dow → con`） | **7.2 s**，`board_flash: done` |
+| 下载后回读 | `# VER fw=1.14.0 bit=core_v20 xdc=v1` |
+
+### 身份（v1.14.1）
+
+| 项 | 值 |
+|---|---|
+| 位流 `core_v20` | 与 v1.14.0 **相同**：4,045,691 B，sha256 `086CDA1F6D873D522EE51730AB6373AA249CDAEC01A155CDD33B1C766195A3BF` |
+| 产品固件 `fw=1.14.0 bit=core_v20 xdc=v1` | 与 v1.14.0 **相同**：ELF sha256 `D86CBB56AB690CC6E77EBED34A576F7ADDEC06BC16867C58AB51684AEF33FD71`（189,792 B） |
+| 全量设备固件 | 与 v1.14.0 **相同**：`8A1B56A6FB4DAC153B1F2316F010ED0A7D263BAC602723ADC7B87836CE9FF424`（220,744 B） |
+| PC 安装包 | `EES331-Scope-Setup-1.14.1-x64.exe`，**40,759,593 B**，sha256 `EBC5EAECBA1F2C4402ADD87170183983C385EDE4E47D244E647AC248C417B706` |
+
+### 未做
+
+- 同 v1.14.0：冻结区 B/C/E 整跑与完整 21 条、M.7 抖动复测、PC 安装包签名/自动更新评估、
+  `teach/` 取舍（见 [`docs/交接_v1.14.0_与_后续计划.md`](docs/交接_v1.14.0_与_后续计划.md) §5 与 §9）。
+
 ## [v1.14.0] - 2026-12-12
 
 **B 档：删掉「ARM → DRAM」的 AXI 死路径**。换 `core_v20`：`board_top_ps_rec.sv` 的

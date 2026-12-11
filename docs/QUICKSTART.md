@@ -1,4 +1,4 @@
-# QUICKSTART —— 三条命令上手（v1.14.0）
+# QUICKSTART —— 三条命令上手（v1.14.1）
 
 > 目标：**5 分钟内看到波形**，或者在没有板子的机器上**确认仓库是绿的**。
 > 细节都指向别的文档，这里只给最短路径。文档地图见 [`README.md`](README.md)。
@@ -109,7 +109,7 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 
 ## 6. PC 上位机（Windows 安装包，无板也能看波形）
 
-Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.14.0-x64.exe`（附同名 `.sha256`；
+Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.14.1-x64.exe`（附同名 `.sha256`；
 **不进主 zip**）。双击安装到当前用户（`PrivilegesRequired=lowest`，不需要管理员）→ 开始菜单
 「EES331 示波器」→「模拟演示」可以练习运行、停止、时基和触发，也可以回放 `.bin` 抓包。
 连板用「USB-JTAG 与串口」或「PL UART」。看到「板卡在线」后，点「运行」开始采集。

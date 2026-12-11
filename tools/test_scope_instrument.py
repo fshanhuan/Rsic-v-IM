@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import random
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -327,6 +328,25 @@ class InstrumentTests(unittest.TestCase):
                 self.assertLess(script.index("Expected exactly one"), script.index("rst -system\n"))
                 self.assertLess(script.index("fpga -file $bit_file"), script.index("ps7_post_config\n"))
                 self.assertLess(script.index("ps7_post_config\n"), script.index("dow $elf_file"))
+
+    def test_run_tcl_captures_output_and_times_out(self):
+        # 坑 #27：run_tcl 不能用 TemporaryDirectory + cwd=临时目录 + stdout=PIPE
+        # （hw_server 继承 cwd/stdout ⇒ 清理报 WinError 32、超时后等不到 EOF）。
+        text = boot.run_tcl(sys.executable, "print('EES331_PL_DONE=1')",
+                            ("-c", "import sys; print('EES331_PL_DONE=1')"), 20)
+        self.assertIn("EES331_PL_DONE=1", text)
+        with self.assertRaises(RuntimeError) as raised:
+            boot.run_tcl(sys.executable, "print('never')",
+                         ("-c", "import time; time.sleep(30)"), 1.5)
+        self.assertIn("超过", str(raised.exception))
+        error = None
+        try:
+            boot.run_tcl(sys.executable, "print('x')",
+                         ("-c", "import sys; print('EES331_ERROR=boom'); sys.exit(1)"), 20)
+        except RuntimeError as exc:
+            error = str(exc)
+        self.assertIsNotNone(error)
+        self.assertIn("boom", error)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -53,20 +54,44 @@ def files_from_release(folder):
 
 
 def run_tcl(program, script, arguments, timeout):
-    with tempfile.TemporaryDirectory(prefix="ees331-jtag-") as folder:
-        path = Path(folder) / "board.tcl"
-        wrapped = ("if {[catch {\n" + script + "\n} detail]} {\n"
-                   "    puts stderr \"EES331_ERROR=$detail\"\n    exit 1\n}\nexit 0\n")
-        board_flash.write_tcl(path, wrapped)
-        result = subprocess.run([str(program), *arguments, str(path)], cwd=folder,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                encoding=board_flash.tcl_encoding(), errors="replace",
-                                timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    output = result.stdout
-    if result.returncode or re.search(r"(?mi)^\s*(?:ERROR:|EES331_ERROR=)", output):
-        lines = [line for line in output.splitlines() if "error" in line.lower()]
-        raise RuntimeError("\n".join(lines[-4:]) or output[-1200:] or f"JTAG 工具退出码 {result.returncode}")
-    return output
+    # ★ 2026-12-12（坑 #27）：**不要**用 TemporaryDirectory + cwd=该目录 + stdout=PIPE。
+    #   1) hw_server 由 xsdb/vivado 拉起后会**存活**，并继承 cwd —— 临时目录删不掉，
+    #      TemporaryDirectory 退出时报 PermissionError [WinError 32]（实测：DONE 探针
+    #      实际已经跑完，却因为清理失败整条检查变红）。
+    #   2) hw_server 还会继承 stdout 管道；timeout 之后 subprocess.run 里的 communicate()
+    #      可能等不到 EOF（同 capture.py 的坑 #25）。
+    #   所以：临时目录用 mkdtemp + 忽略清理错误；stdout/stderr 写文件，用 Popen+wait 控超时。
+    folder = Path(tempfile.mkdtemp(prefix="ees331-jtag-"))
+    path = folder / "board.tcl"
+    out_path = folder / "board.log"
+    wrapped = ("if {[catch {\n" + script + "\n} detail]} {\n"
+               "    puts stderr \"EES331_ERROR=$detail\"\n    exit 1\n}\nexit 0\n")
+    board_flash.write_tcl(path, wrapped)
+    output = ""
+    try:
+        with open(out_path, "wb") as log:
+            proc = subprocess.Popen([str(program), *arguments, str(path)],
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                returncode = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise RuntimeError(f"JTAG 工具 {Path(str(program)).name} 超过 {timeout} s 没有返回。")
+        try:
+            output = out_path.read_text(encoding=board_flash.tcl_encoding(), errors="replace")
+        except OSError:
+            output = ""
+        if returncode or re.search(r"(?mi)^\s*(?:ERROR:|EES331_ERROR=)", output):
+            lines = [line for line in output.splitlines() if "error" in line.lower()]
+            raise RuntimeError("\n".join(lines[-4:]) or output[-1200:] or f"JTAG 工具退出码 {returncode}")
+        return output
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def pl_configured(xsdb):
