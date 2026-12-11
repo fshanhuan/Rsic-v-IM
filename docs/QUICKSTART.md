@@ -111,8 +111,11 @@ python diag\accept.py --transport raw --replay-file diag\fixtures\real_20261129_
 
 Release 页的**第二个附件**是 Windows 安装包 `EES331-Scope-Setup-1.13.0-x64.exe`（附同名 `.sha256`；
 **不进主 zip**）。双击安装到当前用户（`PrivilegesRequired=lowest`，不需要管理员）→ 开始菜单
-「EES331 示波器」→「模拟演示」即可看波形、拖游标、算 FFT、导出 CSV / 截图；也可回放 `.bin` 抓包。
-连板用「JTAG 邮箱」或「PL UART」，按键与读数说明见
+「EES331 示波器」→「模拟演示」可以练习运行、停止、时基和触发，也可以回放 `.bin` 抓包。
+连板用「USB-JTAG 与串口」或「PL UART」。看到「板卡在线」后，点「运行」开始采集。
+用 USB-JTAG 时，可勾选「FPGA 未配置时自动下载」并选择解压后的板卡发布目录。程序用 Vivado 检查 FPGA 的 DONE 状态，确认未配置后才通过 XSDB 下载位流和 ARM 固件。
+自由采集时可勾选「显示同步」，让上位机把周期波形的上升沿对齐到画面起点。原始样点和导出时间轴保留原样。
+「深记录」页可单次触发、浏览全览包络和原始波形，并把抓包、CSV、截图和设置保存到同一目录。按键与读数说明见
 [`../tools/windows/UserGuide.txt`](../tools/windows/UserGuide.txt)。
 
 不装包的源码跑法：

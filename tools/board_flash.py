@@ -78,7 +78,7 @@ PS7_INIT = None  # 可选：ps7_init.tcl 路径，由 --ps7-init 设置。
 # 串口 0 字节）。ps7_init 负责 MIO/时钟/DDR；ps7_post_config 负责 PL 重配后重开 level shifter。
 
 
-def build_tcl(bit, elf, banner_note=True):
+def build_tcl(bit, elf, banner_note=True, *, ps7_init=None, require_single_target=False):
     """生成完整 Tcl 脚本（字符串）。四步 + 每步 echo，便于看日志断点。"""
     bit_q = tcl_quote(bit)
     elf_q = tcl_quote(elf)
@@ -118,11 +118,18 @@ def build_tcl(bit, elf, banner_note=True):
         "",
         'puts "board_flash: done (bit+elf downloaded, waiting for UART banner)"',
     ]
-    if PS7_INIT:
+    if require_single_target:
+        at = lines.index('puts "board_flash: 0/4 select APU"')
+        lines[at:at] = [
+            'set apus [targets -target-properties -filter {name =~ "APU*"}]',
+            'if {[llength $apus] != 1} { error "Expected exactly one Zynq APU" }',
+        ]
+    init_file = PS7_INIT if ps7_init is None else ps7_init
+    if init_file:
         at = lines.index('puts "board_flash: 3/4 dow $elf_file"')
         lines[at:at] = [
             'puts "board_flash: 2.5/4 ps7_init (MIO/clock/DDR) + ps7_post_config"',
-            "source %s" % tcl_quote(PS7_INIT),
+            "source %s" % tcl_quote(init_file),
             "ps7_init",
             "ps7_post_config",
             "",

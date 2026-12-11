@@ -646,6 +646,14 @@ class MailboxTransport(Transport):
         self._event("info", None,
                     "从串口 banner 抓到邮箱地址 line=0x%x len=0x%x req=0x%x" % addr)
 
+    def wait_for_new_banner(self):
+        """Discard addresses from the old firmware before flashing a new image."""
+        with self._lock:
+            if self._thread is not None:
+                raise RuntimeError("邮箱命令已开始发送，需重新连接后下载。")
+            self._addr = self._addr_source = None
+            self._rxbuf.clear()
+
     # ---- 事件（GUI 显示用）-----------------------------------------------
     def _event(self, kind, cmd, text="", data=None):
         ev = {"kind": kind, "cmd": cmd, "text": text, "data": data,
@@ -1071,11 +1079,12 @@ class ScopeModel(object):
         return self.decoder.bad_crc
 
     # -- 入口 --
-    def feed(self, data):
+    def feed(self, data, on_event=None):
         """喂字节，返回本次新增的帧列表（可能为空）。"""
         new_frames = []
         for ev in self.decoder.feed(data):
             kind = ev["type"]
+            frame = None
             if kind == "frame":
                 frame = ev["frame"]
                 frame["source"] = "bin"
@@ -1095,6 +1104,8 @@ class ScopeModel(object):
                 self._on_reply(ev)
             elif kind == "text":
                 self.replies.append(ev.get("text", ""))
+            if on_event is not None:
+                on_event(frame, ev)
         return new_frames
 
     def _on_frame(self, frame):
@@ -2016,6 +2027,10 @@ def run_gui(args):
     pg, QtCore, QtGui, QtWidgets = _load_qt()
 
     desktop = getattr(args, "desktop", False)
+    if desktop:
+        from scope_instrument import run_instrument
+
+        return run_instrument(args, pg, QtCore, QtGui, QtWidgets)
     source = make_source(args)
     model = ScopeModel(fs=args.fs)
     try:

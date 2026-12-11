@@ -39,7 +39,7 @@ def create_source_dialog(settings):
     class DataSourceDialog(QtWidgets.QDialog):
         MODES = (
             ("模拟演示", "demo", "生成模拟波形，可试用游标、FFT、CSV 导出和截图。"),
-            ("连接板卡 · JTAG 邮箱", "mailbox", "选择板卡的控制台串口。波形和回复走串口，命令走 Vivado XSDB。"),
+            ("连接板卡 · USB-JTAG 与串口", "mailbox", "选择控制台串口和 Vivado XSDB。冷启动时可由软件检查并下载板卡程序。"),
             ("连接板卡 · PL UART", "serial", "选择接到板卡 PL UART（J8）的串口，由该端口收发数据。"),
             ("连接板卡 · 只读", "dry", "从控制台串口读取板卡正在发送的波形和状态。"),
             ("回放原始抓包", "replay", "打开串口采集工具保存的 .bin 文件，查看波形并导出数据。"),
@@ -95,6 +95,15 @@ def create_source_dialog(settings):
             self.xsdb.setText(settings.value("xsdb", "", str) or find_xsdb())
             self.xsdb.setPlaceholderText("Vivado 安装目录中的 bin\\xsdb.bat")
             self.form.addRow("XSDB 路径", self.xsdb_row)
+
+            self.auto_boot = QtWidgets.QCheckBox("FPGA 未配置时自动下载")
+            self.auto_boot.setChecked(settings.value("auto_boot", False, bool))
+            self.form.addRow("上电启动", self.auto_boot)
+            self.boot_dir = QtWidgets.QLineEdit(settings.value("boot_dir", "", str))
+            self.boot_dir.setPlaceholderText("解压后的板卡发布目录")
+            self.boot_row = self._row_with_button(self.boot_dir, "选择…", self._select_boot_dir)
+            self.form.addRow("板卡发布包", self.boot_row)
+            self.auto_boot.toggled.connect(self._update_form)
 
             self.mailbox_capture, self.mailbox_row = self._file_row(
                 "浏览…", "选择本次固件的启动抓包", "抓包文本 (*.txt)")
@@ -165,6 +174,12 @@ def create_source_dialog(settings):
             match = re.fullmatch(r"(COM[1-9]\d*)(?:\s+·.*)?", text, flags=re.IGNORECASE)
             return match[1].upper() if match else text
 
+        def _select_boot_dir(self):
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "选择解压后的板卡发布目录",
+                                                                self.boot_dir.text())
+            if folder:
+                self.boot_dir.setText(os.path.normpath(folder))
+
         def _update_form(self):
             mode = self.mode.currentData()
             hardware = mode in ("mailbox", "serial", "dry")
@@ -172,12 +187,15 @@ def create_source_dialog(settings):
             self.form.setRowVisible(self.port_row, hardware)
             self.form.setRowVisible(self.baud, hardware)
             self.form.setRowVisible(self.xsdb_row, mode == "mailbox")
+            self.form.setRowVisible(self.auto_boot, mode == "mailbox")
+            boot = mode == "mailbox" and self.auto_boot.isChecked()
+            self.form.setRowVisible(self.boot_row, boot)
             self.form.setRowVisible(self.mailbox_row, mode == "mailbox")
             self.form.setRowVisible(self.replay_row, mode == "replay")
             self.form.labelForField(self.port_row).setText("PL 串口" if mode == "serial" else "控制台串口")
             self.help_text.setText(self.MODES[self.mode.currentIndex()][2])
             labels = {"demo": "开始演示", "replay": "开始回放"}
-            self.start_button.setText(labels.get(mode, "打开串口"))
+            self.start_button.setText(labels.get(mode, "连接，必要时下载" if boot else "连接"))
 
         def _start(self):
             mode = self.mode.currentData()
@@ -206,6 +224,10 @@ def create_source_dialog(settings):
                     if args.mb_from_capture and not Path(args.mb_from_capture).is_file():
                         self._warning("无法读取所选抓包文本。")
                         return
+                    args.auto_boot = self.auto_boot.isChecked()
+                    args.boot_dir = self.boot_dir.text().strip().strip('"')
+                    self.settings.setValue("auto_boot", args.auto_boot)
+                    self.settings.setValue("boot_dir", args.boot_dir)
                     self.settings.setValue("xsdb", args.xsdb)
                 self.settings.setValue("port", args.port)
                 self.settings.setValue("baud", args.baud)
@@ -259,7 +281,9 @@ def main(argv=None):
         args.replay_path = launch.replay
         args.shot = launch.shot
         args.autoquit = launch.autoquit
-        return scope.run_gui(args)
+        result = scope.run_gui(args)
+        if not args.change_source:
+            return result
 
     settings = QtCore.QSettings("EES331", "Scope")
     dialog = create_source_dialog(settings)
