@@ -1335,8 +1335,17 @@ if {$SRCSET in {axil gpio}} {
         lappend _map [list 0x40010000 4K $_m00_intf "SEG_M00"]
     }
 } else {
-    lappend _map [list 0x40000000 64K $_m00_intf "SEG_DRAM"]
+    # ★ 2026-12-11（B 档）：**不再映射 0x4000_0000**（SEG_DRAM 摘除）。
+    #   board_top 的 AXIL_EN=0 之后 M00 从口永不响应；若仍留着这段地址，
+    #   PS 一旦读 0x4000_0000 就会把 AXI 互连锁死（只能断电，见 §5.7 的坑）。
+    #   现在访问该地址由互连直接回 DECERR → A9 data abort，可恢复。
     lappend _map [list 0x40010000 4K  $_mmio_intf "SEG_MMIO"]
+    # 说明：M00（s_axil）不分配任何地址段，Vivado 会报一条
+    #   [BD 41-1356] CRITICAL WARNING「Slave segment ... is not assigned」。
+    #   试过脚本化 exclude_bd_addr_seg：未映射的段不在 Data 空间里，
+    #   get_bd_addr_segs -of_objects 取不到；直接传段名又要求 address space。
+    #   结论：这条 CRITICAL WARNING 保留（validate 仍 passed），
+    #   需要在 GUI 的 Address Editor 里手工点 Exclude 才能消掉。
 }
 foreach _e $_map {
     lassign $_e _off _rng _intf _segname

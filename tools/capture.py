@@ -397,23 +397,44 @@ def main(argv=None):
 
     cp = None
     launch_error = None
+    cp_out_path = tcl_path + ".out"
+    cp_out = open(cp_out_path, "w", encoding="utf-8", errors="replace")
     try:
         try:
-            cp = subprocess.run([xsdb, tcl_path], capture_output=True, text=True,
-                                errors="replace", timeout=300)
-        except subprocess.TimeoutExpired:
-            launch_error = "xsdb timed out after 300 s"
+            # ★ 2026-12-11（坑 #25）：**不要**把 xsdb 的 stdout 接成匿名管道。
+            #   xsdb.bat 在 3121 没人监听时会自己拉一个 hw_server；该子进程继承
+            #   stdout 管道并长期存活，subprocess.run 的超时只 kill 掉 cmd 包装，
+            #   随后它内部再 communicate() 等管道 EOF 就**永久阻塞**（实测卡 20+ 分钟，
+            #   板上什么都没坏，是 Python 侧等一个永远不关的管道）。
+            #   改成输出写临时文件：没有管道就没有 EOF 依赖，超时 kill 完立即返回。
+            cp = subprocess.Popen([xsdb, tcl_path], stdin=subprocess.DEVNULL,
+                                  stdout=cp_out, stderr=subprocess.STDOUT)
+            try:
+                cp.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                launch_error = "xsdb timed out after 300 s"
+                cp.kill()
+                try:
+                    cp.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
         except OSError as exc:
             launch_error = "cannot run xsdb: %r" % exc
-        if cp is not None:
-            for line in (cp.stdout or "").splitlines():
-                if line.startswith("FL:"):
-                    say("   " + line)
-            if cp.returncode != 0:
-                say("[capture] warning: xsdb rc=%d" % cp.returncode)
-                for line in (cp.stderr or "").splitlines()[-5:]:
-                    say("[xsdb] " + line)
-            time.sleep(max(args.cap, 0.0))
+        cp_out.close()
+        xsdb_text = ""
+        try:
+            with open(cp_out_path, "r", encoding="utf-8", errors="replace") as handle:
+                xsdb_text = handle.read()
+        except OSError:
+            pass
+        for line in xsdb_text.splitlines():
+            if line.startswith("FL:"):
+                say("   " + line)
+        if cp is not None and cp.returncode not in (0, None):
+            say("[capture] warning: xsdb rc=%d" % cp.returncode)
+            for line in xsdb_text.splitlines()[-5:]:
+                say("[xsdb] " + line)
+        time.sleep(max(args.cap, 0.0))
     finally:
         stop.set()
         thread.join(timeout=2.0)
@@ -424,10 +445,11 @@ def main(argv=None):
         if args.keep_script_path:
             say("[capture] tcl kept: %s" % tcl_path)
         else:
-            try:
-                os.remove(tcl_path)
-            except OSError:
-                pass
+            for _p in (tcl_path, cp_out_path):
+                try:
+                    os.remove(_p)
+                except OSError:
+                    pass
 
     if launch_error:
         say("error: %s" % launch_error)

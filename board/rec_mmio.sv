@@ -399,7 +399,8 @@ module rec_mmio (
      *   bit2 = IROM 在 HOLD 释放瞬间的读数据已确定化（R14）          —— **未做，恒 0**
      *   bit3 = 软核读口扩展（idx≥64 只读白名单）支持                 —— core_v13 T4
      *   bit[7:4] = 0（保留）
-     *   bit[15:8] = core 序号 = 19（core_v19 = M.3 FEATX 走任务字 + M.7 不含 RTL 改动；
+     *   bit[15:8] = core 序号 = 20（core_v20 = B 档：删掉 ARM→DRAM 的 AXI 死路径
+     *                —— `AXIL_EN` 1→0 + BD 摘 `SEG_DRAM`；core_v19 是 19、
      *                core_v18 是 18、core_v17 是 17、core_v16 是 16）
      *   bit[31:16] = 0（保留；将来若扩就往上加，0x4654_xxxx 留给 RV 发布寄存器）
      *   ★ 各提交的实测值：T1 = 0x0000_0D01、T2 = 0x0000_0D03、T4 = 0x0000_0D0B、
@@ -408,6 +409,9 @@ module rec_mmio (
      *     ⇒ 这才让 bit1 名副其实；固件只认新立的 bit4）。
      *     bit2 恒 0（R14 只做了分析、没改 RTL，理由见交接报告）⇒ 固件只按
      *     bit0/bit1/bit3 分支，**不要**因为 bit2=0 判"位流不可用"。
+     *     **core_v19 = 0x0000_131B**（M.3 FEATX 走任务字 + M.7 不含 RTL 改动）、
+     *     **core_v20 = 0x0000_141B**（B 档删 ARM→DRAM：AXIL_EN=0 + BD 无 SEG_DRAM；
+     *     低 5 位能力位一个没变）。
      * ★ 为什么 bit0 必须是常量 1 而不是 `deep_trigopen_r` 的回读：能力是"这颗位流
      *   有没有这段电路"，不是"现在这个位开没开"。回读电平会让固件在"PS 刚写
      *   ABORT 把电平清 0"之后误判成"位流没有这个能力"，直接退回 force。
@@ -416,7 +420,7 @@ module rec_mmio (
  *   字段必须是 **5 位**；写成 `4'b1_1011` 会被截断成 `1011`，bit4 **静默消失**
  *   （iverilog 只给一句 `extra digits ... truncated to 4 bits` 的警告，
  *   读回 0x0F0B 而不是 0x0F1B —— `tb_rv_task` 就是这么抓到的）。 */
-localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd19, 3'h0, 5'b1_1011};  // = 0x0000_131B（core_v19）
+localparam logic [31:0] RTL_CAPS = {16'h0000, 8'd20, 3'h0, 5'b1_1011};  // = 0x0000_141B（core_v20）
 
     /* ------------------------------ S2：DAC / XADC ------------------------------
      * ★ 读 ADC_DATA 只是"窥视队头"，不会弹出 —— 和其它只读寄存器一致。

@@ -239,7 +239,9 @@ module board_top_ps_rec #(
         .DRAM_WORDS (DRAM_WORDS),
         .IROM_INIT  (IROM_INIT),
         .IROM_BOOT  (IROM_BOOT),
-        .AXIL_EN    (1),        // 打开 DRAM 的 AXI 从口
+        .AXIL_EN    (0),        // ★ 2026-12-11（B 档）：关掉 DRAM 的 AXI 从口。
+                                //   ARM 侧从不访问 0x4000_0000（产品固件 MMIO 基址是
+                                //   0x4001_0000），BD 的 SEG_DRAM 已同时摘掉。
         .EXT_MMIO   (1),        // ★ v2.3：软核要读 idx40/54、写 idx55/56/57/59/21
         .PS_HOLD_INIT (1'b0)    // ★ v2.3：IROM 里的软核程序上电就跑（#20 靠它）
     ) u_top (

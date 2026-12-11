@@ -3,6 +3,91 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号从 `0.1.0`
 重建基线起算。每个版本单列"未做"，避免把 SKIP 当成 PASS。
 
+## [v1.14.0] - 2026-12-12
+
+**B 档：删掉「ARM → DRAM」的 AXI 死路径**。换 `core_v20`：`board_top_ps_rec.sv` 的
+`AXIL_EN` **1→0**（DRAM 不再走 `dram_shared` 的 AXI 借用口，`axil_slave` / `ps_ctrl` 不再例化）
+\+ `fpga/build_min.tcl` 的 `core` 分支 `_map` **摘掉 `SEG_DRAM 0x4000_0000 64K`**（只留
+`SEG_MMIO 0x40010000 4K`）+ `RTL_CAPS` 核心号 **19→20**（整字 **`0x0000_141B`**，低 5 位能力位不变）。
+两处必须**成对**改：只关 `AXIL_EN` 而留地址段会得到"映射了但永不响应"的从口，PS 一读
+`0x4000_0000` 就把 AXI 互连锁死（只能断电）；摘掉地址段后该地址由互连直接回 **DECERR →
+A9 data abort**，可恢复（审计见 [`docs/死路径审计_AXI到DRAM.md`](docs/死路径审计_AXI到DRAM.md)）。
+**固件代码一行没动**：三个固件与 v1.13.0 逐字节只差编译进去的 `bit=` 标签字符串
+（大小 / text / data / bss **逐项相同**）。
+**判据一条没动**：离线门禁 **47 项**、host **485 ok**、上板产品门槛 **13/13**、段 F **3/3**。
+资源：LUT 38,264→**38,229**（−35）、FF 30,462→**30,455**（−7）、BRAM **76.5** / DSP **15** 不变；
+WNS 0.983→**1.309**、WHS 0.026→**0.007**（真实 **1.609 / 0.107**），路径来自布局布线，
+**不单独当优化成果**；DRC **62 条全 Warning、0 Error**。
+
+### 变更
+
+- **`board/board_top_ps_rec.sv`**：`.AXIL_EN (1)` → **`(0)`**。改后 `board_top` 走 `g_dram_single`
+  支路：DRAM 只保留 CPU 读写口，AXI 侧输出钉 0（`ps_hold` / `ps_irq_to_cpu` / `alive_clr` /
+  `irq_ps_clr` 恒 0）。功能等价性：`PS_HOLD_INIT=1'b0` 且无主机会写 HOLD ⇒ `cpu_rst_eff`
+  退化为 `cpu_rst | boot_busy | cpu_hold`，与改前一致；产品固件不用 PLIC、不读这两个标志。
+- **`fpga/build_min.tcl`**：`core` 分支 `_map` 摘掉 `SEG_DRAM`，只留 `SEG_MMIO`。
+  遗留一条 `CRITICAL WARNING: [BD 41-1356] Slave segment </slave_0/s_axil/reg0> is not assigned`
+  —— 这正是本改动的目的（该从口不占地址），`bd_validate` 仍 **passed**；
+  脚本化 `exclude_bd_addr_seg` 两种写法都不成立（未映射的段不在 Data 空间里），
+  要消掉只能在 GUI Address Editor 手工点 Exclude ⇒ **决定保留提示、不动 BD 结构**。
+- **PC 上位机工作流升级（并入分支上的 `180b0d5`）**：数据源新增「连接板卡 · USB-JTAG 与串口」
+  \+「FPGA 未配置时自动下载」（用 Vivado 检查 FPGA 的 `DONE`，确认未配置才经 XSDB 下位流 +
+  ARM 固件，选解压后的板卡发布目录）；新增「显示同步」（周期波形上升沿对齐画面起点）、
+  「深记录」页（单次触发 / 全览包络 / 原始波形 / 一键把 CSV+包络+抓包+截图+设置存进同一目录）；
+  新增 `tools/scope_instrument.py`（1390 行仪表盘）与 `tools/test_scope_instrument.py`
+  （334 行，PySide6 venv 下 **5/5 PASS**）。`tools/scope_serial.py` / `tools/windows/UserGuide.txt`
+  同步改写按键说明。**这组改动不改协议、不改固件、不改判据。**
+- **`board/rec_mmio.sv`**：`RTL_CAPS` 核心号 19→20 ⇒ 整字 **`0x0000_141B`**；注释同步。
+  `sim/tb_rv_task.sv`（F/G 两处核心号断言）与 `sim/tb_deep_trigopen.sv`（T7）同步 ⇒ 实测
+  **7/7、6/6 PASS**。
+- **`sw/ps/ps_axil_test.c` / `ps_irq_test.c` / `riscv_loader.c`**：文件头加 `@dead` 注记
+  （窗口已移除，**不要再烧到板上**；`sw/build_ps_app.ps1` 的缺省 `-App` 仍是 `ps_axil_test`，
+  所以只标注不删文件）。
+- **`tools/capture.py`**（坑 #25 的修复）：`xsdb` 的 stdout/stderr 不再接匿名管道，改写临时文件。
+  原因：`xsdb.bat` 在 3121 没人监听时会自己拉一个 `hw_server`，该子进程继承 stdout 管道并长期存活；
+  `subprocess.run(..., capture_output=True, timeout=300)` 超时后只 kill 掉 `cmd` 包装，
+  随后内部 `communicate()` 等管道 EOF 会**永久阻塞**（实测卡 20+ 分钟，板上什么都没坏）。
+  现在 `Popen`+`wait(timeout)`，超时 kill 后立即收尾，`FL:` 行仍照常打印。
+- **`scripts/build_fw.ps1` / `scripts/board_regress.ps1` / `scripts/release.ps1`**：缺省位流标签
+  与位流/`ps7_init` 路径切到 **`core_v20`**；`release.ps1` 的 purpose/evidence 映射补 `core_v20`。
+- **`tools/scope_desktop.py`**：`APP_VERSION = "1.14.0"`（与固件 `fw=1.14.0` 的 major.minor 对齐）。
+- **文档**：新增 [`docs/死路径审计_AXI到DRAM.md`](docs/死路径审计_AXI到DRAM.md) 与本版交接；
+  `位流与构建清单`（十四颗 + `core_v20` 行 + 三个固件新身份）、`上板记录_v1.md` **§37**、
+  `寄存器表_v1.md`、`README` / `docs/README` / `QUICKSTART` / `发版检查单` 同步到 v1.14.0。
+
+### 身份（v1.14.0）
+
+| 项 | 值 |
+|---|---|
+| 位流 `core_v20` | 4,045,691 B，sha256 `086CDA1F6D873D522EE51730AB6373AA249CDAEC01A155CDD33B1C766195A3BF`（2026-12-11 23:23:03 出位流） |
+| 产品固件 `fw=1.14.0 bit=core_v20 xdc=v1` | 189,792 B，ELF sha256 `D86CBB56AB690CC6E77EBED34A576F7ADDEC06BC16867C58AB51684AEF33FD71`（18 条） |
+| 全量设备固件 | 220,744 B，ELF sha256 `8A1B56A6FB4DAC153B1F2316F010ED0A7D263BAC602723ADC7B87836CE9FF424`（21 条） |
+| 测试固件（host） | `scope_host_test.exe` 359,424 B，sha256 `EC3F032F1D33595B0CAC1BADCC22C4E8B352D59E66BBE9918D66A59F172042A1`；**485 ok / 0 fail** |
+| PC 安装包 | `EES331-Scope-Setup-1.14.0-x64.exe`，40,758,570 B，sha256 `73B88D516E3A48EB76B0D1D51389B586EF2FE8FBCFC8FEC4D0A0FA3BD2646094` |
+
+**邮箱地址组（产品固件）**：`# MB line=0x00009cec len=0x00009ce8 req=0x00009ce4` —— 与 v1.13.0
+产品固件**相同**（B 档不改 `.bss` 布局）。★ 这组地址是**按 ELF 走**的：全量设备固件是
+`0xd1f4/0xd1f0/0xd1ec`（v1.13.0 那份抓包就是它），两版一直不矛盾，只是固件身份不同
+（见交接坑 #21 的补充说明）。
+
+### 上板证据（`core_v20` + `fw=1.14.0` 产品固件）
+
+- **产品门槛 13/13 PASS**（`board_regress.ps1 -SkipFrozen`）：A.1 `# VER fw=1.14.0 bit=core_v20 xdc=v1`、
+  A.2 上电即跑分派器（`featver=0x46540003`，未 RVLOAD）、A.3/A.4/A.5 整环 131072 点 / 128 帧 /
+  逐桶 1024 比对；D.2 `# DEEP n=3072 frames=3 trig=15934 mode=t`、D.3 接缝真跨越、
+  D.4 force `trig=8710 mode=f`、D.5 反面对照；G.1 `plseq 8866819→24061886` 单调、G.2/G.3 三轮
+  FMT 4/6 各 1024 桶正确。
+- **段 F 3/3 PASS**（`-Only F`）：F.1 `# DEEP n=131072 frames=128 trig=57606 mode=t`、
+  F.2 整环接缝真跨越（pre=130048 ±2）、F.3 `FMT 6` 逐桶 1024/1024（见上板记录 §37.3）。
+- **B/C/E 冻结区本版未整跑**（需要 DAC 回环 + 外部条件，产品口径不含它们）。
+
+### 未做
+
+- **冻结区 B / C / E 整跑**与**完整 21 条**（`-Elf` 全量设备固件）：本版只按产品口径验收
+  （13 + F3），与 v1.6.0 起的冻结口径一致；要做用 `-Only B/C/E`、`board_regress.ps1`（缺省 `-Elf`
+  仍是产品 ELF，整跑 21 条要显式给全量 ELF）。
+- **M.7 抖动复测**、PC 安装包签名/自动更新评估、`teach/` 取舍：仍挂在后续计划里（见交接 §5）。
+
 ## [v1.13.0] - 2026-12-11
 
 **文档收口 + 两件遗留功能（M.3 / M.7）+ PC 端交付 + 维护护栏**：换 `core_v19`（RTL 只改
